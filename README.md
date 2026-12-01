@@ -165,7 +165,21 @@ So one core carries about 4,000 devices all talking at once, at about 5 µs a da
 
 **Cost per datagram at lower load** (`./run moqt-relay-test`, median of 5 runs): 4.0 µs at 3,000 and 4,000 devices, 7.8 µs at 1,000, with 99.9 % or more delivered and a p99 latency under 3 ms. With four subscribers taking every device, a datagram out costs 2.2 µs.
 
-Still being measured for this page: what idle devices cost a relay, and the location service at a million devices.
+**Idle devices** (`./run moqt-idle-test`, one relay on one thread, median of 5 runs): each device holds one connection and sends keep-alives.
+
+| Devices connected | Memory a device | Relay CPU while idle | New connections a second |
+|---|---|---|---|
+| 1,000 | 43 KB | 0.3 % of a core | 7,500 |
+| 10,000 | 42 KB | 3 % | 7,700 |
+| 30,000 | 42 KB | 7 % | 7,800 |
+
+A device that also waits on a subscription costs 62 KB. Reaching a waiting device takes 0.2 ms at the median and 0.4 ms at p99, and a new connection costs the relay about 130 µs of CPU. Of the five runs with 30,000 devices that each wait on a subscription, two failed or timed out and are not in these figures; the cause is not yet known.
+
+**The location service at a million devices** (`./run moqt-location-test`, 3 runs, all alike):
+
+- A location server holds a million devices in about 130 to 165 bytes each, and one that starts empty has caught up with all of them in 0.14 s.
+- With 100,000 devices changing relay every second, a location server uses 15 to 21 % of a core and is at most 1.4 ms behind at p99.
+- Finding a device takes 54 to 60 ns in memory. Over the network one server answers about 430,000 lookups a second at 71 % of a core, each within 0.26 ms at p99.
 
 ## How it is checked
 
