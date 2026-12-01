@@ -1,0 +1,775 @@
+//! Following a device that moves, over real QUIC on
+//! loopback: a location server; core relays c1, c2 and c3, each finding
+//! devices through it and knowing the others; l2 and l4 below c1, l3
+//! below c2. A callee at l2 waits for, or hears, a caller that moves:
+//! between core relays, below the callee's own, or with its relay.
+
+use moqt::session::Role;
+use moqt::{
+    KeyValue, Message, Namespace, ObjectContent, ObjectDatagram, Parameters, SubgroupHeader,
+    SubgroupId, SubgroupObject,
+};
+use moqt_location::lookup::{self, LookupClient};
+use moqt_location::{device_options, LocationServer};
+use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_relay::links::{HopRules, Link};
+use moqt_relay::{Drain, Limits, Locator, Relay};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::task::{spawn_local, LocalSet};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+async fn until(check: impl Fn() -> bool) {
+    within(async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+}
+
+async fn run<F: Future>(test: F) -> F::Output {
+    LocalSet::new().run_until(test).await
+}
+
+fn loopback() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+
+/// One certificate for every server here, so trust is simple.
+struct Pki {
+    certificate: CertificateDer<'static>,
+    key: Vec<u8>,
+}
+
+impl Pki {
+    fn new() -> Pki {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        Pki {
+            certificate: CertificateDer::from(generated.cert.der().to_vec()),
+            key: generated.key_pair.serialize_der(),
+        }
+    }
+
+    fn key(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
+    }
+
+    fn roots(&self) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        roots
+    }
+
+    fn client(&self) -> quinn::ClientConfig {
+        client_config(
+            self.roots(),
+            transport(64, 64, WAIT, Some(Duration::from_millis(50))).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn server(&self) -> quinn::ServerConfig {
+        let limits = transport(8, 8, WAIT, None).unwrap();
+        server_config(vec![self.certificate.clone()], self.key(), limits).unwrap()
+    }
+}
+
+struct Locations {
+    server: LocationServer,
+    pushed: SocketAddr,
+    lookups: SocketAddr,
+}
+
+fn location_server(pki: &Pki) -> Locations {
+    let server = LocationServer::new();
+    let pushed = Endpoint::server(pki.server(), loopback()).unwrap();
+    let pushed_at = pushed.local_addr().unwrap();
+    let lookups = Endpoint::server(
+        lookup::server_config(vec![pki.certificate.clone()], pki.key()).unwrap(),
+        loopback(),
+    )
+    .unwrap();
+    let lookups_at = lookups.local_addr().unwrap();
+    let serving = server.clone();
+    spawn_local(async move { serving.serve(pushed).await });
+    let serving = server.clone();
+    spawn_local(async move { serving.serve_lookups(lookups, 100).await });
+    Locations {
+        server,
+        pushed: pushed_at,
+        lookups: lookups_at,
+    }
+}
+
+struct Named {
+    relay: Relay,
+    address: SocketAddr,
+}
+
+fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
+    let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let relay = Relay::with_locations(Limits::default(), name);
+    let serving = relay.clone();
+    spawn_local(async move { serving.serve(endpoint).await });
+    if let Some(locations) = locations {
+        relay.push_locations(
+            Endpoint::client(loopback()).unwrap(),
+            pki.client(),
+            &[locations.pushed],
+            "localhost",
+        );
+    }
+    Named { relay, address }
+}
+
+async fn link(pki: &Pki, below: &Named, above: &Named) {
+    let relay = below.relay.clone();
+    let (config, address) = (pki.client(), above.address);
+    spawn_local(async move {
+        let endpoint = Endpoint::client(loopback()).unwrap();
+        let _ = relay
+            .connect_upstream(&endpoint, config, address, "localhost")
+            .await;
+    });
+    until(|| below.relay.upstream_connected()).await;
+}
+
+fn locator(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named)]) {
+    let lookups = LookupClient::new(
+        Endpoint::client(loopback()).unwrap(),
+        lookup::client_config(pki.roots()).unwrap(),
+        vec![locations.lookups],
+        "localhost",
+    );
+    let peers: HashMap<String, SocketAddr> = peers
+        .iter()
+        .map(|(name, relay)| (name.to_string(), relay.address))
+        .collect();
+    core.relay.set_locator(Locator {
+        lookups,
+        peers,
+        endpoint: Endpoint::client(loopback()).unwrap(),
+        config: pki.client(),
+        server_name: "localhost".to_string(),
+    });
+}
+
+/// A device's session at a relay, with its connect count.
+async fn device(pki: &Pki, at: &Named, name: &str, count: u64) -> Session {
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(pki.client(), at.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut options = device_options(name.as_bytes(), count);
+    options.push(implementation_option());
+    within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap()
+}
+
+fn ns(name: &str) -> Namespace {
+    Namespace::new(name.split('/'))
+}
+
+fn waiting() -> Parameters {
+    Parameters {
+        rendezvous_timeout: Some(1 << 40),
+        ..Parameters::default()
+    }
+}
+
+fn properties() -> Vec<KeyValue> {
+    vec![KeyValue::Int(0x3800, 7)]
+}
+
+async fn signal(session: &Session, track_alias: u64, group: u64, bytes: &[u8]) {
+    let header = SubgroupHeader {
+        track_alias,
+        group,
+        subgroup: SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: true,
+        first_object: true,
+    };
+    let mut writer = within(session.open_subgroup(header)).await.unwrap();
+    let object = SubgroupObject {
+        object: 0,
+        properties: None,
+        content: ObjectContent::Payload(bytes),
+    };
+    writer.write(&object).await.unwrap();
+    writer.finish();
+}
+
+async fn received(session: &Session) -> Vec<u8> {
+    let mut stream = within(session.accept_subgroup()).await.unwrap();
+    let object = within(stream.next()).await.unwrap().unwrap();
+    match object.object.content {
+        ObjectContent::Payload(bytes) => bytes.to_vec(),
+        other => panic!("not a payload: {other:?}"),
+    }
+}
+
+const CALLER: &str = "xx/acme/site7/b";
+
+struct Network {
+    pki: Pki,
+    locations: Locations,
+    c1: Named,
+    c2: Named,
+    c3: Named,
+    l2: Named,
+    l3: Named,
+    l4: Named,
+}
+
+async fn network() -> Network {
+    let pki = Pki::new();
+    let locations = location_server(&pki);
+    let c1 = relay(&pki, Some(&locations), "c1");
+    let c2 = relay(&pki, Some(&locations), "c2");
+    let c3 = relay(&pki, Some(&locations), "c3");
+    locator(&pki, &locations, &c1, &[("c2", &c2), ("c3", &c3)]);
+    locator(&pki, &locations, &c2, &[("c1", &c1), ("c3", &c3)]);
+    locator(&pki, &locations, &c3, &[("c1", &c1), ("c2", &c2)]);
+    let l2 = relay(&pki, None, "l2");
+    let l3 = relay(&pki, None, "l3");
+    let l4 = relay(&pki, None, "l4");
+    link(&pki, &l2, &c1).await;
+    link(&pki, &l3, &c2).await;
+    link(&pki, &l4, &c1).await;
+    until(|| locations.server.stats().devices == 3).await;
+    Network {
+        pki,
+        locations,
+        c1,
+        c2,
+        c3,
+        l2,
+        l3,
+        l4,
+    }
+}
+
+impl Network {
+    /// Whether the location server places the caller at core relay `top`.
+    fn caller_at(&self, top: &str) -> bool {
+        self.locations
+            .server
+            .locate(CALLER.as_bytes())
+            .is_some_and(|located| &*located.relay == top)
+    }
+}
+
+/// The callee at l2 waits for the caller's track to it.
+async fn callee_waiting(
+    net: &Network,
+) -> (
+    Session,
+    tokio::task::JoinHandle<Result<moqt_quic::Subscription, moqt_quic::Error>>,
+) {
+    let callee = device(&net.pki, &net.l2, "xx/acme/site7/a", 1).await;
+    let holding = callee.clone();
+    let held = spawn_local(async move {
+        holding
+            .subscribe(ns(CALLER), b"to-a".to_vec(), waiting())
+            .await
+    });
+    (callee, held)
+}
+
+async fn publish(caller: &Session) -> moqt_quic::Publication {
+    within(caller.publish(
+        ns(CALLER),
+        b"to-a".to_vec(),
+        6,
+        Parameters::default(),
+        properties(),
+    ))
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_idle_device_that_moves_to_another_core_relay_is_found_there() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.l3, CALLER, count).await;
+        until(|| net.caller_at("c2")).await;
+        let (callee, held) = callee_waiting(&net).await;
+        // c1 found the caller at c2 and waits there.
+        until(|| net.c2.relay.stats().waiting == 1).await;
+
+        // The caller moves to c3, make before break.
+        let new = device(&net.pki, &net.c3, CALLER, count + 1).await;
+        until(|| net.caller_at("c3")).await;
+        old.close(0, "moved");
+        // c2 sends c1 away, and c1 waits at c3 instead.
+        until(|| net.c2.relay.stats().waiting == 0).await;
+        until(|| net.c3.relay.stats().waiting == 1).await;
+        assert!(!held.is_finished());
+
+        let _publication = publish(&new).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&new, 6, 0, b"found you at c3").await;
+        assert_eq!(received(&callee).await, b"found you at c3");
+        assert_eq!(net.c1.relay.stats().rerouted, 1);
+        let _ = &net.l4;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_idle_device_that_moves_below_the_callees_core_relay_is_served_from_below() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.l3, CALLER, count).await;
+        until(|| net.caller_at("c2")).await;
+        let (callee, held) = callee_waiting(&net).await;
+        until(|| net.c2.relay.stats().waiting == 1).await;
+
+        // The caller moves to l4, below c1, and publishes there at once:
+        // c1 takes the track from below, whatever c2 says meanwhile.
+        let new = device(&net.pki, &net.l4, CALLER, count + 1).await;
+        until(|| net.caller_at("c1")).await;
+        old.close(0, "moved");
+        let _publication = publish(&new).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&new, 6, 0, b"now next door").await;
+        assert_eq!(received(&callee).await, b"now next door");
+        until(|| net.c2.relay.stats().waiting == 0).await;
+        // Nothing goes over c2 any more.
+        until(|| net.c2.relay.stats().tracks == 0).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_device_that_leaves_the_callees_core_relay_is_followed() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.l4, CALLER, count).await;
+        until(|| net.caller_at("c1")).await;
+        let (callee, held) = callee_waiting(&net).await;
+        // c1 found the caller below itself: it waits here.
+        until(|| net.c1.relay.stats().waiting == 1).await;
+
+        // The caller moves under c2: c1 sees it leave and finds it there.
+        let new = device(&net.pki, &net.l3, CALLER, count + 1).await;
+        until(|| net.caller_at("c2")).await;
+        old.close(0, "moved");
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let _publication = publish(&new).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&new, 6, 0, b"followed to c2").await;
+        assert_eq!(received(&callee).await, b"followed to c2");
+    })
+    .await;
+}
+
+/// Answers one SUBSCRIBE at a publisher with the given alias.
+async fn answer_subscribe(publisher: &Session, track_alias: u64) -> moqt_quic::Responder {
+    let incoming = within(publisher.accept_request()).await.unwrap();
+    let request = within(incoming.request())
+        .await
+        .unwrap()
+        .expect("a request");
+    assert!(
+        matches!(request.message, Message::Subscribe { .. }),
+        "{:?}",
+        request.message
+    );
+    let accepted = Message::SubscribeOk {
+        track_alias,
+        parameters: Parameters::default(),
+        properties: properties(),
+    };
+    within(request.accept(accepted)).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_call_follows_a_device_that_reconnects_under_another_core_relay() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.l3, CALLER, count).await;
+        until(|| net.caller_at("c2")).await;
+        let (callee, held) = callee_waiting(&net).await;
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let _publication = publish(&old).await;
+        let mut subscription = within(held).await.unwrap().unwrap();
+        signal(&old, 6, 0, b"before").await;
+        assert_eq!(received(&callee).await, b"before");
+
+        // The caller's network fails: its session is gone. It reconnects
+        // under c3 and announces its namespace there.
+        old.close(0, "network lost");
+        let new = device(&net.pki, &net.c3, CALLER, count + 1).await;
+        let _announced = within(new.publish_namespace(ns(CALLER), Parameters::default()))
+            .await
+            .unwrap();
+        // c1 kept the callee's subscription, looked again, and asks c3,
+        // which asks the caller.
+        let _serving = answer_subscribe(&new, 16).await;
+        signal(&new, 16, 1, b"after").await;
+        assert_eq!(received(&callee).await, b"after");
+        // The callee never heard the track end.
+        let done = tokio::time::timeout(Duration::from_millis(100), subscription.done()).await;
+        assert!(done.is_err(), "{done:?}");
+        assert_eq!(net.c1.relay.stats().rerouted, 1);
+    })
+    .await;
+}
+
+/// Sends voice: one datagram every 5 ms, the sequence number as group,
+/// until told to stop. Returns how many it sent.
+fn speak(
+    session: &Session,
+    track_alias: u64,
+    stop: Rc<Cell<bool>>,
+) -> tokio::task::JoinHandle<u64> {
+    let session = session.clone();
+    spawn_local(async move {
+        let mut sent = 0;
+        let mut ticks = tokio::time::interval(Duration::from_millis(5));
+        while !stop.get() {
+            ticks.tick().await;
+            let mut out = Vec::new();
+            ObjectDatagram {
+                track_alias,
+                group: sent,
+                object: 0,
+                priority: None,
+                properties: None,
+                end_of_group: false,
+                content: ObjectContent::Payload(b"voice"),
+            }
+            .encode(&mut out)
+            .unwrap();
+            if session.send_datagram(out.into()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    })
+}
+
+/// Counts each sequence number received.
+fn listen(session: &Session) -> Rc<RefCell<BTreeMap<u64, u32>>> {
+    let heard = Rc::new(RefCell::new(BTreeMap::new()));
+    let (session, counting) = (session.clone(), heard.clone());
+    spawn_local(async move {
+        while let Ok(datagram) = session.read_datagram().await {
+            let object = ObjectDatagram::decode(&datagram).unwrap();
+            *counting.borrow_mut().entry(object.group).or_insert(0) += 1;
+        }
+    });
+    heard
+}
+
+fn heard_all(heard: &RefCell<BTreeMap<u64, u32>>, sent: u64) -> Result<(), String> {
+    let heard = heard.borrow();
+    let missing: Vec<u64> = (0..sent).filter(|seq| !heard.contains_key(seq)).collect();
+    let twice: Vec<u64> = heard
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(seq, _)| *seq)
+        .collect();
+    if missing.is_empty() && twice.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("of {sent}: missing {missing:?}, twice {twice:?}"))
+    }
+}
+
+fn hop_rules() -> HopRules {
+    HopRules {
+        sample: Duration::from_millis(50),
+        drain: Duration::from_millis(200),
+        settle: Duration::from_secs(2),
+        retry: Duration::from_millis(100),
+        ..HopRules::default()
+    }
+}
+
+fn uplink(pki: &Pki, name: &str, to: &Named) -> Link {
+    Link {
+        name: name.to_string(),
+        endpoint: Endpoint::client(loopback()).unwrap(),
+        config: pki.client(),
+        address: to.address,
+        server_name: "localhost".to_string(),
+    }
+}
+
+/// Relay l5, holding a link to c2, active, and one to c1, standby. The
+/// first link up becomes active; if that was the one to c1, l5 hops to c2
+/// before anything runs. Returns l5 and the hops it made so far.
+async fn dual_homed(net: &Network) -> (Named, u64) {
+    let l5 = relay(&net.pki, None, "l5");
+    l5.relay.hold_links(
+        vec![
+            uplink(&net.pki, "to-c2", &net.c2),
+            uplink(&net.pki, "to-c1", &net.c1),
+        ],
+        hop_rules(),
+    );
+    until(|| l5.relay.links().iter().all(|link| link.up)).await;
+    if !l5.relay.links()[0].active {
+        assert!(l5.relay.hop_to("to-c2"));
+        until(|| l5.relay.stats().hops == 1).await;
+        until(|| l5.relay.links().iter().all(|link| link.up)).await;
+    }
+    let hops = l5.relay.stats().hops;
+    (l5, hops)
+}
+
+#[tokio::test]
+async fn a_dual_homed_relay_that_hops_to_another_core_relay_keeps_its_calls() {
+    run(async {
+        let net = network().await;
+        let (l5, hops) = dual_homed(&net).await;
+        let caller = device(&net.pki, &l5, CALLER, moqt_location::next_connect_count(0)).await;
+        until(|| net.caller_at("c2")).await;
+
+        // A call: c1 found the caller at c2, so the voice goes l5, c2, c1,
+        // l2.
+        let (callee, held) = callee_waiting(&net).await;
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let _publication = publish(&caller).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        let heard = listen(&callee);
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&caller, 6, stop.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // l5 hops to c1, which takes the track from below, make before
+        // break; c2 lets go.
+        assert!(l5.relay.hop_to("to-c1"));
+        until(|| l5.relay.stats().hops == hops + 1).await;
+        until(|| net.caller_at("c1")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.set(true);
+        let sent = within(speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        heard_all(&heard, sent).expect("the call");
+        assert_eq!(l5.relay.stats().hops_unsettled, 0);
+        assert_eq!(net.c1.relay.stats().taken_over, 1);
+        until(|| net.c2.relay.stats().tracks == 0).await;
+        let _ = &net.l3;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn draining_a_core_relay_moves_a_relay_below_with_its_call_and_loses_nothing() {
+    run(async {
+        let net = network().await;
+        let (l5, hops) = dual_homed(&net).await;
+        let caller = device(&net.pki, &l5, CALLER, moqt_location::next_connect_count(0)).await;
+        until(|| net.caller_at("c2")).await;
+        let (callee, held) = callee_waiting(&net).await;
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let _publication = publish(&caller).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        let heard = listen(&callee);
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&caller, 6, stop.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // c2 drains: l5, told GOAWAY on its active link, hops to c1, which
+        // takes the call from below, make before break.
+        let draining = {
+            let relay = net.c2.relay.clone();
+            let plan = Drain {
+                elsewhere: net.c1.address.to_string().into_bytes(),
+                per_second: 100,
+                within: WAIT,
+            };
+            spawn_local(async move { relay.drain(plan).await })
+        };
+        until(|| l5.relay.stats().hops == hops + 1).await;
+        until(|| net.caller_at("c1")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.set(true);
+        let sent = within(speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        heard_all(&heard, sent).expect("the call");
+        let _ = within(draining).await.unwrap();
+        // Nothing is left at c2 but its peer link.
+        until(|| net.c2.relay.stats().tracks == 0).await;
+        assert!(l5
+            .relay
+            .links()
+            .iter()
+            .any(|link| link.active && link.name == "to-c1"));
+        let _ = &net.l3;
+    })
+    .await;
+}
+
+fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * fraction) as usize]
+}
+
+/// Measurement, not run by default: `MOVES` devices move one after
+/// another. Prints, for an idle device that moves from c2 to c3, the time
+/// from its old session closing to the callee's subscription waiting at
+/// c3; for a device in a call that reconnects under c3, the time from its
+/// announcement there to the callee hearing it again; and, for a
+/// dual-homed relay hopping from c2 to c1 during a call, the voice lost
+/// and doubled. `cargo test --release -p moqt-relay --test moves --
+/// --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn measure_moves() {
+    run(async {
+        let moves: u64 = std::env::var("MOVES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(100);
+        let net = network().await;
+        let placed = |name: &str, top: &str| {
+            net.locations
+                .server
+                .locate(name.as_bytes())
+                .is_some_and(|located| &*located.relay == top)
+        };
+        let mut idle = Vec::new();
+        let mut live = Vec::new();
+        let mut sessions = Vec::new();
+        for number in 0..moves {
+            // Idle: the callee waits at c2 for a caller that moves to c3.
+            let caller = format!("xx/acme/idle/b{number}");
+            let count = moqt_location::next_connect_count(0);
+            let old = device(&net.pki, &net.l3, &caller, count).await;
+            until(|| placed(&caller, "c2")).await;
+            let callee = device(&net.pki, &net.l2, &format!("xx/acme/idle/a{number}"), 1).await;
+            let waiting_before = net.c2.relay.stats().waiting;
+            let holding = callee.clone();
+            let namespace = ns(&caller);
+            let held = spawn_local(async move {
+                holding
+                    .subscribe(namespace, b"to-a".to_vec(), waiting())
+                    .await
+            });
+            until(|| net.c2.relay.stats().waiting > waiting_before).await;
+            let new = device(&net.pki, &net.c3, &caller, count + 1).await;
+            until(|| placed(&caller, "c3")).await;
+            let at_c3 = net.c3.relay.stats().waiting;
+            let started = std::time::Instant::now();
+            old.close(0, "moved");
+            within(async {
+                while net.c3.relay.stats().waiting == at_c3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            idle.push(started.elapsed().as_secs_f64() * 1e6);
+            sessions.push((callee, new, held));
+
+            // Live: the caller's network fails during a call; it comes back
+            // under c3 and announces itself.
+            let caller = format!("xx/acme/live/b{number}");
+            let count = moqt_location::next_connect_count(0);
+            let old = device(&net.pki, &net.l3, &caller, count).await;
+            until(|| placed(&caller, "c2")).await;
+            let callee = device(&net.pki, &net.l2, &format!("xx/acme/live/a{number}"), 1).await;
+            let waiting_before = net.c2.relay.stats().waiting;
+            let holding = callee.clone();
+            let namespace = ns(&caller);
+            let held = spawn_local(async move {
+                holding
+                    .subscribe(namespace, b"to-a".to_vec(), waiting())
+                    .await
+            });
+            until(|| net.c2.relay.stats().waiting > waiting_before).await;
+            let _publication = within(old.publish(
+                ns(&caller),
+                b"to-a".to_vec(),
+                6,
+                Parameters::default(),
+                properties(),
+            ))
+            .await
+            .unwrap();
+            let subscription = within(held).await.unwrap().unwrap();
+            signal(&old, 6, 0, b"before").await;
+            assert_eq!(received(&callee).await, b"before");
+            old.close(0, "network lost");
+            let new = device(&net.pki, &net.c3, &caller, count + 1).await;
+            let started = std::time::Instant::now();
+            let _announced = within(new.publish_namespace(ns(&caller), Parameters::default()))
+                .await
+                .unwrap();
+            let serving = answer_subscribe(&new, 16).await;
+            signal(&new, 16, 1, b"after").await;
+            assert_eq!(received(&callee).await, b"after");
+            live.push(started.elapsed().as_secs_f64() * 1e6);
+            sessions.push((callee, new, spawn_local(async { Err(moqt_quic::Error::Cancelled) })));
+            drop((subscription, serving));
+        }
+        idle.sort_by(f64::total_cmp);
+        live.sort_by(f64::total_cmp);
+        println!(
+            "RESULT moves={moves} idle_rewait_p50_us={:.0} p99_us={:.0} live_resume_p50_us={:.0} p99_us={:.0} rerouted_at_c1={}",
+            percentile(&idle, 0.5),
+            percentile(&idle, 0.99),
+            percentile(&live, 0.5),
+            percentile(&live, 0.99),
+            net.c1.relay.stats().rerouted,
+        );
+        drop(sessions);
+
+        // A dual-homed relay hops from c2 to c1 during a call.
+        let (l5, hops) = dual_homed(&net).await;
+        let caller = device(&net.pki, &l5, CALLER, moqt_location::next_connect_count(0)).await;
+        until(|| net.caller_at("c2")).await;
+        let waiting_before = net.c2.relay.stats().waiting;
+        let (callee, held) = callee_waiting(&net).await;
+        until(|| net.c2.relay.stats().waiting > waiting_before).await;
+        let _publication = publish(&caller).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        let heard = listen(&callee);
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&caller, 6, stop.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        assert!(l5.relay.hop_to("to-c1"));
+        until(|| l5.relay.stats().hops == hops + 1).await;
+        let hop = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.set(true);
+        let sent = within(speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let heard = heard.borrow();
+        let lost = (0..sent).filter(|seq| !heard.contains_key(seq)).count();
+        let doubled = heard.values().filter(|count| **count > 1).count();
+        println!(
+            "RESULT hop_to_other_core sent={sent} lost={lost} doubled={doubled} old_link_closed_ms={:.0} duplicates_dropped_at_c1={}",
+            hop.as_secs_f64() * 1e3,
+            net.c1.relay.stats().duplicates_dropped,
+        );
+    })
+    .await;
+}

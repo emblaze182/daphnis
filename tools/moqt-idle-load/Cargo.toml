@@ -1,0 +1,18 @@
+[package]
+name = "moqt-idle-load"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Measures what idle MoQT devices cost the relay, and how long it takes to reach one"
+
+[dependencies]
+device-auth = { path = "../../crates/device-auth" }
+libc = "0.2"
+moqt = { path = "../../crates/moqt" }
+moqt-location = { path = "../../crates/moqt-location" }
+moqt-quic = { path = "../../crates/moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

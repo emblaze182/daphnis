@@ -1,0 +1,17 @@
+[package]
+name = "moqt"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "MoQT wire format and session rules without I/O, draft-ietf-moq-transport-18: our own code, no third-party MoQT crate"
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "wire"
+harness = false

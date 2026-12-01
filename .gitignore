@@ -1,0 +1,11 @@
+# Rust build output
+target/
+
+# macOS
+.DS_Store
+
+# Cargo.lock hash of the last ./run fetch
+.fetched-lock
+
+# Raw benchmark data
+bench-raw/

@@ -1,0 +1,65 @@
+# Certificate services operations
+
+[Back to the certificate services manual](README.md)
+
+## The issuer's directory
+
+| File | What it is |
+|---|---|
+| `issuer.der` | The working issuer's certificate. Every device and server trusts it |
+| `issuer.key.pem` | Its key. The most valuable file. Back it up and keep it private |
+| `inventory.txt` | What each server's certificate says. See [Enrollment](enrollment.md#the-inventory) |
+| `servers/<role>/` | The last certificate given to each server, which renewals copy |
+| `blocked.txt` | Names and serials never given a certificate again |
+| `enrolled.log` | Every certificate given at the door |
+| `alerts.log` | Alerts, read by `status` |
+| `codes.key` | The key that signs enrollment codes |
+
+There is no database. Everything the issuer keeps is in these files.
+
+## Checking with status
+
+```sh
+issuer status --network relay-net --dir issuer
+```
+
+It prints how many certificates the issuer gave, and what needs a look:
+
+- a certificate with less than `--left` percent (25) of its life left
+  and no renewal;
+- one that ended and is not blocked;
+- an alert of the last `--alert-hours` (24): a name renewing from two
+  places, a code used again, the door's limit reached, an inventory that
+  could not be read;
+- a server in the inventory with no certificate yet.
+
+Run it from monitoring: exit status `2` means something needs a look.
+
+## Blocking
+
+```sh
+issuer block --network relay-net --dir issuer --reason "lost" xx/acme/site1/d7
+```
+
+- The name, or serial, goes on `blocked.txt` with the reason and the
+  date.
+- Its certificate is renewed no more, and ends by itself. `block` prints
+  when.
+- Running sessions go on until then. With short server lifetimes that is
+  at most 7 days for most servers.
+- Blocking twice changes nothing.
+- To lift a block, delete its line from `blocked.txt`.
+
+This is also how a server is taken out of service: block it, and its
+certificate runs out.
+
+## Common problems
+
+| What you see | Likely cause |
+|---|---|
+| A new server does not get a certificate with its code | The code is used, or older than 15 minutes, or its role and name are not the server's inventory line |
+| `... is not in the inventory` | Add the server's line before asking for its code |
+| Devices are not renewed | The issuer does not watch the core relay they are on (`--relay`), or not their prefix (`--watch`) |
+| A server's change in the inventory does not show | It takes effect at the server's next renewal, after a third of its certificate's life |
+| `status` shows a name renewing from two places | Two machines use one name, or a key was copied. Block it if in doubt |
+| The door's limit alert | More connections than `--door-per-second`, such as after a large outage, or a flood. The rest are refused before the handshake |

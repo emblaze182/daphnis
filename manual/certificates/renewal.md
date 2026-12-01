@@ -1,0 +1,76 @@
+# Renewal
+
+[Back to the certificate services manual](README.md)
+
+Certificates are renewed over the relays, before they end, without
+anyone's help. Nothing needs to reach the issuer's door for it.
+
+## How it works
+
+1. A device or server makes a new key and publishes its request on the
+   track `cert-request` of its own namespace, then waits for the answer
+   on `cert`:
+   - a device in its own name, when its software decides;
+   - a server on `.relay/<role>/<name>`, once a third of its
+     certificate's life has passed.
+2. The request goes up to the core relay.
+3. The issuer, connected to every core relay, watches for requests and
+   answers each with a new certificate for the new key.
+4. The device or server writes it and takes it at once. Its running
+   connections are moved over without a gap, and no call is cut.
+
+## Setting the issuer to watch
+
+`issuer serve` takes:
+
+- `--relay NAME=ADDRESS`, once for every core relay of the region. A
+  device's requests go up to its own core relay only, so the issuer must
+  watch every one.
+- `--watch PREFIX`, once for each part of the name tree to watch: the
+  devices' prefixes, such as `xx`, and `.relay` for servers.
+
+```sh
+issuer serve ... \
+  --relay c1=10.0.0.10:17443 --relay c2=10.0.1.10:17443 \
+  --watch xx --watch .relay
+```
+
+The issuer connects to each core relay as `NAME.core-relay.NETWORK`,
+showing a certificate it gives itself, `door.enroll.NETWORK`. It
+connects again a second after a session ends. A relay with several
+cores tells the issuer how many it has, and the issuer watches each core.
+
+## What a renewal gives
+
+- **A device:** a new certificate for its name, valid `--days` (30).
+- **A server with an inventory line:** what the line says now, valid
+  `--relay-days` (30) for a local relay, and `--server-days` (7) for
+  every other server.
+- **A server with no line:** what its last certificate said.
+- **A name you blocked:** nothing. Its certificate ends by itself.
+
+## The servers' side
+
+| Program | Option |
+|---|---|
+| `moqt-relay` | `--renew SECONDS`, with `--device-issuer`, `--cert` and `--key`. A relay below renews through the relay above, a core relay through itself |
+| `location-server` | `--renew SECONDS --renew-at ADDRESS --renew-name NAME`, through a core relay |
+
+`SECONDS` is how soon a failed try is retried. Both write the new
+certificate into their `--cert` and `--key` files.
+
+## The deployment automation
+
+The provisioner's certificate is renewed at the door, not over the
+relays. Run this daily:
+
+```sh
+issuer renew --network relay-net --at 10.0.0.20:17443 \
+  --door door.enroll.relay-net --trust issuer.der \
+  --cert certs/deploy.der --key certs/deploy.key.der
+```
+
+Once a third of its life has passed, or at once with `--force yes`, it
+makes a new key, asks with its current certificate, and writes the new
+key to `--key`, then the certificate to `--cert`. Before then it prints
+when it is due.

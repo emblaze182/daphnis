@@ -1,0 +1,227 @@
+//! The director as a program.
+//!
+//! Usage: director --network NAME --cert FILE --key FILE
+//!                 --issuer FILE --factory FILE --plan FILE
+//!                 [--listen ADDRESS] [--reload SECONDS]
+//!                 [--per-address N] [--per-second N]
+//!                 [--renew SECONDS --renew-at ADDRESS --renew-name NAME]
+//!                 [--enroll-code FILE --enroll-at ADDRESS
+//!                  --enroll-name NAME --name NAME]
+//!
+//! Answers on `--listen` (`[::]:17443`, the one port) with the
+//! protocol `<network>-direct-1`. `--cert` and `--key` are its own
+//! certificate, `<name>.director.<network>`, and PKCS#8 key, in DER.
+//! Askers show a certificate from the working issuer (`--issuer`) or a
+//! birth certificate from the factory CA (`--factory`), both in DER.
+//! `--plan` lists the relays, the enrollment service and the directors
+//! (`director::Plan::read`); it is read again every `--reload` seconds
+//! (10) when it has changed. The time goes into an answer only while the
+//! kernel says this host's clock is synchronised. New
+//! connections beyond `--per-address` (60) a minute from one address or
+//! `--per-second` (1000) in all are refused before the handshake.
+//!
+//! Its certificate is renewed as every server's is: a `--cert`
+//! file written anew is taken while it runs, looked at every `--reload`
+//! seconds (the key written first); an asker's connection lasts one
+//! answer, so none outlives the old one. `--renew SECONDS` renews it over
+//! MoQT once a third of its life has passed, retrying within SECONDS,
+//! through the core relay at `--renew-at` whose certificate names
+//! `--renew-name`, on `.relay/director/<name>`; the new certificate is
+//! written to the `--cert` and `--key` files and taken at once.
+//! `--enroll-code FILE` enrolls a new director once with a code from the
+//! provisioner, at the enrollment service at `--enroll-at` whose
+//! certificate names `--enroll-name`, as `--name`, when the `--cert` file
+//! is not there yet.
+
+use director::{Director, Plan};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+fn main() -> Result<(), Failure> {
+    // A panic ends the program at once.
+    moqt_quic::panics::end_program();
+    let mut network_given = false;
+    let mut listen = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, device_auth::PORT));
+    let (mut cert, mut key, mut issuer, mut factory, mut plan_file) =
+        (None, None, None, None, None);
+    let mut reload = 10u64;
+    let mut limits = director::Limits::default();
+    let mut renew: Option<Duration> = None;
+    let mut renew_at: Option<SocketAddr> = None;
+    let mut renew_name = None;
+    let mut enroll_code: Option<PathBuf> = None;
+    let mut enroll_at: Option<SocketAddr> = None;
+    let mut enroll_name = None;
+    let mut name = None;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{option} needs a value"))?;
+        match option.as_str() {
+            "--network" => {
+                device_auth::set_network(value)?;
+                network_given = true;
+            }
+            "--listen" => listen = value.parse()?,
+            "--cert" => cert = Some(PathBuf::from(value)),
+            "--key" => key = Some(PathBuf::from(value)),
+            "--issuer" => issuer = Some(PathBuf::from(value)),
+            "--factory" => factory = Some(PathBuf::from(value)),
+            "--plan" => plan_file = Some(PathBuf::from(value)),
+            "--reload" => reload = value.parse()?,
+            "--per-address" => limits.per_address = value.parse()?,
+            "--per-second" => limits.per_second = value.parse()?,
+            "--renew" => renew = Some(Duration::from_secs(value.parse()?)),
+            "--renew-at" => renew_at = Some(value.parse()?),
+            "--renew-name" => renew_name = Some(value.clone()),
+            "--enroll-code" => enroll_code = Some(PathBuf::from(value)),
+            "--enroll-at" => enroll_at = Some(value.parse()?),
+            "--enroll-name" => enroll_name = Some(value.clone()),
+            "--name" => name = Some(value.clone()),
+            _ => return Err(format!("unknown option {option}").into()),
+        }
+    }
+    if !network_given {
+        return Err(device_auth::NETWORK_NEEDED.into());
+    }
+    let read = |file: Option<PathBuf>, option: &str| -> Result<Vec<u8>, Failure> {
+        let file = file.ok_or_else(|| format!("{option} FILE is needed"))?;
+        std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()).into())
+    };
+    let issuer = read(issuer, "--issuer")?;
+    let certificate_file = cert.ok_or("--cert FILE is needed")?;
+    let key_file = key.ok_or("--key FILE is needed")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let trusted = || -> Result<quinn::rustls::RootCertStore, Failure> {
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(issuer.clone()))?;
+        Ok(roots)
+    };
+
+    // A new director enrolls once with its code.
+    if let Some(code_file) = &enroll_code {
+        if !certificate_file.exists() {
+            let at = enroll_at.ok_or("--enroll-code needs --enroll-at")?;
+            let door = enroll_name
+                .clone()
+                .ok_or("--enroll-code needs --enroll-name")?;
+            let name = name.clone().ok_or("--enroll-code needs --name")?;
+            let common_name = device_auth::server_name(device_auth::ServerRole::Director, &name);
+            let code = std::fs::read_to_string(code_file)?;
+            let (certificate_der, key_der) = runtime.block_on(moqt_location::renewal::enroll(
+                at,
+                &door,
+                trusted()?,
+                &code,
+                &common_name,
+            ))?;
+            moqt_location::renewal::write_files(
+                &certificate_file,
+                &key_file,
+                &certificate_der,
+                &key_der,
+            )?;
+            println!("enrolled with a code as {common_name}");
+        }
+    }
+    let certificate = read(Some(certificate_file.clone()), "--cert")?;
+    let key = read(Some(key_file.clone()), "--key")?;
+    let credentials = moqt_quic::Credentials::new(
+        CertificateDer::from(certificate),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+    )?;
+    let renewing = match renew {
+        Some(retry) => {
+            let to = renew_at.ok_or("--renew needs --renew-at")?;
+            let server_name = renew_name.clone().ok_or("--renew needs --renew-name")?;
+            let limits = moqt_quic::transport(8, 8, Duration::from_secs(30), None)?;
+            Some(moqt_location::renewal::Renewal {
+                credentials: credentials.clone(),
+                to,
+                server_name,
+                config: moqt_quic::client_config_from(trusted()?, limits, &credentials)?,
+                files: Some((certificate_file.clone(), key_file.clone())),
+                retry,
+                issuer: CertificateDer::from(issuer.clone()),
+            })
+        }
+        None => None,
+    };
+    let factory = read(factory, "--factory")?;
+    let plan_file = plan_file.ok_or("--plan FILE is needed")?;
+    let plan_text = std::fs::read_to_string(&plan_file)?;
+    let plan = Plan::read(&plan_text).map_err(|why| format!("{}: {why}", plan_file.display()))?;
+    println!(
+        "plan: {} relays in {} regions, {} directors, enrollment {}",
+        plan.relays.len(),
+        plan.regions.len(),
+        plan.directors.len(),
+        if plan.enroll.is_some() {
+            "given"
+        } else {
+            "not given"
+        }
+    );
+    let config = director::server_config(
+        &credentials,
+        CertificateDer::from(issuer),
+        CertificateDer::from(factory.clone()),
+    )?;
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async move {
+        let endpoint = quinn::Endpoint::server(config, listen)?;
+        println!("director listening on {}", endpoint.local_addr()?);
+        let director = Director::new(plan, &factory, moqt_quic::Clock::Kernel, limits)?;
+        tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
+        tokio::task::spawn_local(director.clone().serve(endpoint.clone()));
+        tokio::task::spawn_local(moqt_location::renewal::take_renewed_files(
+            credentials.clone(),
+            certificate_file.clone(),
+            key_file.clone(),
+            reload,
+        ));
+        if let Some(renewal) = renewing {
+            println!(
+                "renewing the certificate over MoQT through {} at {}",
+                renewal.server_name, renewal.to
+            );
+            tokio::task::spawn_local(moqt_location::renewal::keep_renewed(renewal));
+        }
+        let mut last = plan_text;
+        let mut tick = tokio::time::interval(Duration::from_secs(reload.max(1)));
+        let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = stop.recv() => break,
+                _ = tokio::signal::ctrl_c() => break,
+            }
+            let Ok(text) = std::fs::read_to_string(&plan_file) else {
+                continue;
+            };
+            if text == last {
+                continue;
+            }
+            match Plan::read(&text) {
+                Ok(plan) => {
+                    println!("plan: {} relays", plan.relays.len());
+                    director.set_plan(plan);
+                }
+                Err(why) => println!("plan not changed: {why}"),
+            }
+            last = text;
+        }
+        endpoint.close(0u32.into(), b"director stopping");
+        endpoint.wait_idle().await;
+        println!("director stopped");
+        Ok::<(), Failure>(())
+    })
+}

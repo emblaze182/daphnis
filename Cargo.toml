@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+# Patched copies of dependencies, see vendor/README.md; not members.
+exclude = ["vendor"]
+members = [
+  "crates/device-auth",
+  "crates/director",
+  "crates/issuer",
+  "crates/moqt",
+  "crates/moqt-location",
+  "crates/moqt-quic",
+  "crates/moqt-relay",
+  "tools/device-handshake-bench",
+  "tools/moqt-fetch-load",
+  "tools/moqt-idle-load",
+  "tools/moqt-location-load",
+  "tools/moqt-relay-load",
+  "tools/quic-idle",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/emblaze182/daphnis"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+# quinn-proto 0.11.19 with one upstream change that is in no release yet:
+# a run of PADDING bytes is read as one frame (vendor/README.md).
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }

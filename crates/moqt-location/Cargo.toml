@@ -1,0 +1,30 @@
+[package]
+name = "moqt-location"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Location updates from relays and the location service that keeps them"
+
+[dependencies]
+device-auth = { path = "../device-auth" }
+moqt = { path = "../moqt" }
+moqt-quic = { path = "../moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+# Only for the program's --self-signed certificate.
+rcgen = "0.13"
+ring = "0.17"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+x509-parser = { version = "0.16", features = ["verify"] }
+
+[[bin]]
+name = "location-server"
+path = "src/bin/location-server.rs"
+
+[dev-dependencies]
+# The program's renewal test runs a core relay and the issuer service.
+issuer = { path = "../issuer" }
+moqt-relay = { path = "../moqt-relay" }
+# Certificates of a given lifetime in the renewal test.
+time = "0.3"

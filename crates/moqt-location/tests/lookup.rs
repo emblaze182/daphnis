@@ -1,0 +1,349 @@
+//! Lookups over the network: a location server filled by a relay's
+//! pushed track, and an asker such as telesto, over real QUIC on
+//! loopback.
+
+use moqt::session::Role;
+use moqt_location::lookup::{self, Answer, LookupClient};
+use moqt_location::{Feed, LocationServer};
+use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::task::{spawn_local, LocalSet};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+async fn run<F: Future>(test: F) -> F::Output {
+    LocalSet::new().run_until(test).await
+}
+
+fn loopback() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+
+/// A location server with its two endpoints, a relay pushing its feed to
+/// it, and an asker.
+struct Setup {
+    server: LocationServer,
+    feed: Feed,
+    asker: LookupClient,
+}
+
+/// Must be called inside a `LocalSet`. `before` are lookup addresses tried
+/// before the real one.
+async fn setup(max_waiting: usize, before: Vec<SocketAddr>) -> Setup {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key_der = generated.key_pair.serialize_der();
+    let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.clone()));
+    let server = LocationServer::new();
+
+    let limits = transport(4, 4, Duration::from_secs(10), None).unwrap();
+    let pushed = Endpoint::server(
+        server_config(vec![certificate.clone()], key(), limits).unwrap(),
+        loopback(),
+    )
+    .unwrap();
+    let pushed_at = pushed.local_addr().unwrap();
+    {
+        let server = server.clone();
+        spawn_local(async move { server.serve(pushed).await });
+    }
+    let lookups = Endpoint::server(
+        lookup::server_config(vec![certificate.clone()], key()).unwrap(),
+        loopback(),
+    )
+    .unwrap();
+    let lookups_at = lookups.local_addr().unwrap();
+    {
+        let server = server.clone();
+        spawn_local(async move { server.serve_lookups(lookups, max_waiting).await });
+    }
+
+    // The relay pushes its feed.
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let feed = Feed::new();
+    let relay_end = Endpoint::client(loopback()).unwrap();
+    let connection = relay_end
+        .connect_with(
+            client_config(roots.clone(), transport(4, 4, WAIT, None).unwrap()).unwrap(),
+            pushed_at,
+            "localhost",
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    let session = Session::start(connection, Role::Client, vec![implementation_option()])
+        .await
+        .unwrap();
+    {
+        let feed = feed.clone();
+        spawn_local(async move {
+            let _keep = relay_end;
+            let _ = feed.push(&session, "r1").await;
+        });
+    }
+
+    let mut servers = before;
+    servers.push(lookups_at);
+    let asker = LookupClient::new(
+        Endpoint::client(loopback()).unwrap(),
+        lookup::client_config(roots).unwrap(),
+        servers,
+        "localhost",
+    );
+    Setup {
+        server,
+        feed,
+        asker,
+    }
+}
+
+async fn until(check: impl Fn() -> bool) {
+    within(async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+}
+
+fn found(connect_count: u64) -> Answer {
+    Answer::Found {
+        relay: "r1".into(),
+        local: None,
+        connect_count,
+        core: None,
+    }
+}
+
+#[tokio::test]
+async fn a_device_is_found_where_its_relay_says() {
+    run(async {
+        let setup = setup(100, Vec::new()).await;
+        setup.feed.arrived(b"xx/acme/4711", 3, 1);
+        until(|| setup.server.lookup(b"xx/acme/4711").is_some()).await;
+        let answer = within(setup.asker.lookup(b"xx/acme/4711", Duration::ZERO)).await;
+        assert_eq!(answer, Ok(found(3)));
+        let answer = within(setup.asker.lookup(b"xx/acme/0000", Duration::ZERO)).await;
+        assert_eq!(answer, Ok(Answer::NotFound));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_waiting_lookup_is_answered_when_the_device_arrives_or_gives_up() {
+    run(async {
+        let setup = setup(100, Vec::new()).await;
+        let asker = setup.asker.clone();
+        let waiting =
+            spawn_local(async move { asker.lookup(b"xx/acme/4711", Duration::from_secs(5)).await });
+        until(|| setup.server.waiting() == 1).await;
+        setup.feed.arrived(b"xx/acme/4711", 9, 1);
+        assert_eq!(within(waiting).await.unwrap(), Ok(found(9)));
+
+        let gone = within(
+            setup
+                .asker
+                .lookup(b"xx/acme/0000", Duration::from_millis(30)),
+        )
+        .await;
+        assert_eq!(gone, Ok(Answer::NotFound));
+        assert_eq!(setup.server.waiting(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn waiting_lookups_beyond_the_limit_are_answered_busy() {
+    run(async {
+        let setup = setup(2, Vec::new()).await;
+        for number in 0..2 {
+            let asker = setup.asker.clone();
+            spawn_local(async move {
+                asker
+                    .lookup(format!("xx/acme/{number}").as_bytes(), WAIT)
+                    .await
+            });
+        }
+        until(|| setup.server.waiting() == 2).await;
+        let third = within(setup.asker.lookup(b"xx/acme/2", WAIT)).await;
+        assert_eq!(third, Ok(Answer::Busy));
+        // An immediate lookup is not limited.
+        let now = within(setup.asker.lookup(b"xx/acme/3", Duration::ZERO)).await;
+        assert_eq!(now, Ok(Answer::NotFound));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn many_lookups_in_flight_get_their_own_answers() {
+    run(async {
+        let setup = setup(1000, Vec::new()).await;
+        for number in 0..200u64 {
+            setup
+                .feed
+                .arrived(format!("xx/acme/{number}").as_bytes(), number + 1, number);
+        }
+        until(|| setup.server.stats().devices == 200).await;
+        let lookups: Vec<_> = (0..400u64)
+            .map(|number| {
+                let asker = setup.asker.clone();
+                // Half wait briefly for devices that never come.
+                let wait = if number >= 200 {
+                    Duration::from_millis(20)
+                } else {
+                    Duration::ZERO
+                };
+                spawn_local(async move {
+                    let answer = asker
+                        .lookup(format!("xx/acme/{number}").as_bytes(), wait)
+                        .await;
+                    (number, answer)
+                })
+            })
+            .collect();
+        for lookup in lookups {
+            let (number, answer) = within(lookup).await.unwrap();
+            let expected = if number < 200 {
+                found(number + 1)
+            } else {
+                Answer::NotFound
+            };
+            assert_eq!(answer, Ok(expected), "device {number}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_second_location_server_answers_when_the_first_is_away() {
+    run(async {
+        // An address where nothing answers.
+        let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+        let setup = setup(100, vec![silent.local_addr().unwrap()]).await;
+        setup.feed.arrived(b"xx/acme/4711", 1, 1);
+        until(|| setup.server.lookup(b"xx/acme/4711").is_some()).await;
+        let answer = within(setup.asker.lookup(b"xx/acme/4711", Duration::ZERO)).await;
+        assert_eq!(answer, Ok(found(1)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_askers_waiting_lookups_end_with_it() {
+    run(async {
+        let setup = setup(100, Vec::new()).await;
+        let asker = setup.asker.clone();
+        let asking = spawn_local(async move {
+            asker
+                .lookup(b"xx/acme/never", Duration::from_secs(3600))
+                .await
+        });
+        until(|| setup.server.waiting() == 1).await;
+        // The asker goes away, as a core relay that died: its connection
+        // closes, and the lookup it left waiting goes with it.
+        asking.abort();
+        drop(setup.asker);
+        until(|| setup.server.waiting() == 0).await;
+    })
+    .await;
+}
+
+/// A certificate for `localhost`, the lookup endpoint that shows it, and
+/// an asker's configuration that trusts it.
+fn lookup_end() -> (Endpoint, quinn::ClientConfig) {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let endpoint = Endpoint::server(
+        lookup::server_config(vec![certificate], key).unwrap(),
+        loopback(),
+    )
+    .unwrap();
+    (endpoint, lookup::client_config(roots).unwrap())
+}
+
+/// Lookups that find no link share one try to connect. Before,
+/// each waited for the one before it and then tried for itself, 3 s
+/// each at a server that is away.
+#[tokio::test]
+async fn lookups_share_one_connect_to_a_server_that_is_away() {
+    run(async {
+        let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+        let (_unused, config) = lookup_end();
+        let asker = LookupClient::new(
+            Endpoint::client(loopback()).unwrap(),
+            config,
+            vec![silent.local_addr().unwrap()],
+            "localhost",
+        );
+        let started = std::time::Instant::now();
+        let lookups: Vec<_> = (0..5)
+            .map(|_| {
+                let asker = asker.clone();
+                spawn_local(async move { asker.lookup(b"xx/acme/4711", Duration::ZERO).await })
+            })
+            .collect();
+        for lookup in lookups {
+            let answer = tokio::time::timeout(Duration::from_secs(20), lookup).await;
+            assert_eq!(
+                answer.unwrap().unwrap(),
+                Err(lookup::LookupError::Unavailable)
+            );
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(4_500), "took {took:?}");
+    })
+    .await;
+}
+
+/// A lookup has a time limit of its own. A server that takes the
+/// request and never answers no longer holds it for ever, and the next
+/// lookup connects anew.
+#[tokio::test]
+async fn a_lookup_never_answered_ends_in_time() {
+    run(async {
+        let (endpoint, config) = lookup_end();
+        let address = endpoint.local_addr().unwrap();
+        let connections = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let connections = connections.clone();
+            spawn_local(async move {
+                let mut held = Vec::new();
+                while let Some(incoming) = endpoint.accept().await {
+                    let Ok(connection) = incoming.await else {
+                        continue;
+                    };
+                    connections.set(connections.get() + 1);
+                    // Takes the request stream and says nothing.
+                    let stream = connection.accept_bi().await;
+                    held.push((connection, stream));
+                }
+            });
+        }
+        let asker = LookupClient::new(
+            Endpoint::client(loopback()).unwrap(),
+            config,
+            vec![address],
+            "localhost",
+        )
+        .answer_within(Duration::from_millis(300));
+        for round in 1..=2 {
+            let answer = within(asker.lookup(b"xx/acme/4711", Duration::from_millis(100))).await;
+            assert_eq!(answer, Err(lookup::LookupError::Unavailable));
+            assert_eq!(connections.get(), round, "a link of its own each time");
+        }
+    })
+    .await;
+}

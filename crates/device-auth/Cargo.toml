@@ -1,0 +1,15 @@
+[package]
+name = "device-auth"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Device certificates: the device's name from its certificate, and certificates for tests and measurements"
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+# Only for `pki`: certificates for tests and measurements.
+rcgen = "0.13"
+# Only for `pki`: an exact expiry, for tests of expired certificates.
+time = "0.3"

@@ -1,0 +1,202 @@
+# daphnis
+
+A relay network for devices over QUIC and MoQT (Media over QUIC Transport), written from scratch in Rust. Devices connect to the nearest relay; the network finds every device wherever it is, carries its calls, messages and firmware, and gives every device and server a short-lived certificate.
+
+The name is that of the small moon that keeps a gap open in Saturn's rings.
+
+> **Status: work in progress, nowhere near a release.** Parts are missing, interfaces, options and the wire extensions change without notice, and nothing here has run in production. It follows an IETF draft that is itself still changing. It is published to be read, tried and measured.
+
+## Why it exists
+
+Devices in the field sit behind NAT, on mobile links and on networks nobody controls. Reaching one from a server is the hard part. daphnis turns that around:
+
+- **The device connects out, once, over QUIC.** One UDP port, one connection, kept alive cheaply. No inbound ports at the device, no port mapping.
+- **Everything is publish and subscribe.** A device publishes under its own name and subscribes to what it needs. A server that wants a device subscribes to its name, even before the device is online.
+- **Relays find each other's devices.** A device may connect to any relay. Whoever asks for it is led to where it is.
+- **Identity is a certificate, checked on every connection.** No passwords and no shared secrets, and certificates so short-lived that blocking a device needs no revocation list.
+
+## The network
+
+```mermaid
+flowchart TB
+    subgraph field["In the field"]
+        d1["devices"]
+        d2["devices"]
+        d3["devices"]
+    end
+
+    subgraph edge["Relays below: a site or an access network"]
+        l1["relay l1"]
+        l2["relay l2"]
+    end
+
+    subgraph core["Core"]
+        c1["core relay c1"]
+        c2["core relay c2"]
+        loc[("location servers<br/>where is every device?")]
+    end
+
+    subgraph services["Services"]
+        dir["director<br/>where do I connect?"]
+        iss["issuer<br/>certificates"]
+        cs["call server<br/>or any other server"]
+    end
+
+    d1 -->|"QUIC"| l1
+    d2 -->|"QUIC"| l2
+    d3 -->|"QUIC"| c2
+    l1 -->|"link up"| c1
+    l2 -->|"link up"| c1
+    c1 <-->|"peers, linked on demand"| c2
+    c1 -->|"pushes its devices"| loc
+    c2 -->|"pushes its devices"| loc
+    cs -->|"lookup"| loc
+    cs -->|"subscribes to a device"| c1
+    iss -->|"renewals, over the relays"| c1
+    d1 -.->|"asks first"| dir
+```
+
+| Part | Program | What it does |
+|---|---|---|
+| **Relay below** | `moqt-relay --upstream` | Serves the devices of a site or access network. A call between two of its devices stays local. Links up to one or more relays above for everything else |
+| **Core relay** | `moqt-relay` | The top of the network. Tells the location servers which devices it has, looks up devices it does not have, and links to the core relay that has them |
+| **Location server** | `location-server` | Keeps where every device is, in memory, from what the core relays push. No database and no list of relays |
+| **Director** | `director` | Tells a device or relay where to connect, and a new device where to enroll |
+| **Issuer** | `issuer` | Gives every device and server its certificate, renews it before it ends, and stops renewing what is blocked |
+
+Everything listens on one port, UDP 17443.
+
+## A device's first day
+
+```mermaid
+sequenceDiagram
+    participant D as device
+    participant Dir as director
+    participant I as issuer (the door)
+    participant R as relay
+    participant L as location server
+    participant S as a server
+
+    Note over D: has only its birth certificate, from the factory
+    D->>Dir: where do I go?
+    Dir-->>D: enroll there, then these relays
+    D->>I: birth certificate + a new key
+    I-->>D: working certificate, 30 days
+    D->>R: connect, with its certificate
+    R->>L: this device is here
+    Note over S: wants to reach the device
+    S->>L: where is it?
+    L-->>S: at relay R
+    S->>R: subscribe to the device's tracks
+    R-->>S: the device's signals and voice
+    Note over D,I: before 30 days are over, the device renews over the relay
+```
+
+## What a relay does
+
+- **Names.** A device has a name on a name tree, such as `xx/acme/site1/d7`. It may always publish and subscribe under its own name. A rules file allows more.
+- **Waiting subscriptions.** A subscriber can wait for a device that is not connected yet. The relay serves it the moment the device appears, on any relay of the network.
+- **Datagrams and streams.** Objects travel as the publisher sends them: voice as datagrams, larger things on streams.
+- **Firmware and other large objects** are fetched through the relays. A relay can keep them, so many devices fetching one image cost one fetch upstream. Only a few fetches are served at once, so that calls keep their latency while thousands of devices fetch.
+- **Failover without losing a call.** A relay below with several links up moves to a better one before the current one fails. A device can move to another relay "make before break": its new session takes over while the old one still carries the call.
+- **Local discovery.** A relay answers devices on its local network that look for a relay nearby.
+- **One relay per core.** A relay server runs one relay on each core, all on the one port. The cores share only the register of verified devices.
+- **Draining.** A relay being stopped sends its devices elsewhere at a set pace, so a restart is not a storm.
+- **Limits before the handshake.** Connections beyond the limits per address and per second are refused before any cryptography is done.
+
+## Certificates
+
+```mermaid
+flowchart LR
+    subgraph offline["Factory station, offline"]
+        fca["factory CA"]
+    end
+    subgraph online["Issuer, online"]
+        wi["working issuer"]
+        door["the door:<br/>first certificates"]
+        ren["renewals,<br/>watching the core relays"]
+    end
+    fca -->|"birth certificate, 20 years"| dev["device"]
+    dev -->|"shows its birth certificate"| door
+    srv["new server"] -- "shows a single-use code" --> door
+    door --> wi
+    ren --> wi
+    wi -->|"device: 30 days"| dev
+    wi -->|"server: 7 days"| srv
+```
+
+- **Two authorities.** The factory CA signs one long-lived birth certificate per device and stays offline. The working issuer signs every certificate in use.
+- **A name and a role in every certificate.** A server is `NAME.ROLE.NETWORK`, such as `l3.relay.relay-net`, and a relay accepts each peer only in the role its certificate names.
+- **Short lifetimes in place of revocation.** A device's certificate lives 30 days and a server's 7. What is blocked is renewed no more and ends by itself.
+- **Renewal over the network itself.** A device or server asks for its next certificate through the relays, with a new key, before the old one ends. No connection outlives the certificate it was opened with, except that a call in progress is never cut.
+- **Mutual TLS 1.3 inside QUIC** on every connection, once certificates are turned on. For trying it out, a relay also runs with a self-signed certificate and no checks.
+
+## Built on MoQT, written from the draft
+
+The wire format and the session are this project's own code for `draft-ietf-moq-transport-18`, on the `quinn` QUIC library. Each part names the draft section it implements.
+
+| Crate | What it holds |
+|---|---|
+| `moqt` | the wire format, with no I/O: messages, object datagrams, subgroup and fetch streams, session rules |
+| `moqt-quic` | the session over one QUIC connection, as requester and as responder |
+| `moqt-relay` | the relay and the `moqt-relay` program |
+| `moqt-location` | the location service, lookups, and the `location-server` program |
+| `device-auth` | certificates on connections: who a peer is, and in which role |
+| `issuer` | the certificate services and the `issuer` program |
+| `director` | the director and its program |
+
+Where the draft leaves room, the project adds its own small extensions, in the namespaces and option numbers the draft reserves. They are named as such in the code.
+
+## Results
+
+Measured on an Apple M4 Max (arm64, Linux in Docker), over loopback, with the commands named. Loopback is not a network: these figures show what the code costs, not what a deployment will carry.
+
+**One relay core under voice** (`./run moqt-saturation`): every device sends a datagram every 20 ms, and one subscriber takes every device. Median of 3 runs.
+
+| Devices talking | Datagrams a second | Relay core | Delivered | Latency p50 | p99 |
+|---|---|---|---|---|---|
+| 3,000 | 150,000 | 75 % | 99.98 % | 1.0 ms | 2.3 ms |
+| 4,000 | 200,000 | 96 % | 99.98 % | 1.4 ms | 10 ms |
+| 4,500 | | 100 % | 83 % | 78 ms | 90 ms |
+
+So one core carries about 4,000 devices all talking at once, at about 5 µs a datagram. At 4,500 the core is full and voice is lost; that is past the limit on this machine.
+
+**Cost per datagram at lower load** (`./run moqt-relay-test`, median of 5 runs): 4.0 µs at 3,000 and 4,000 devices, 7.8 µs at 1,000, with 99.9 % or more delivered and a p99 latency under 3 ms. With four subscribers taking every device, a datagram out costs 2.2 µs.
+
+Still being measured for this page: what idle devices cost a relay, and the location service at a million devices.
+
+## How it is checked
+
+- **390 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
+- **A chaos test for a whole relay network** over real QUIC: paths are cut and slowed, relays shut down, die without a word and renew their certificates, and devices move and drop off, all while a call runs and firmware is fetched. Afterwards every device must be where the location service says, the call must carry voice again without a datagram carried twice, and no relay may hold anything left over.
+- **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
+
+## Not built yet
+
+- The director is a first version: it takes its relays from a plan file and chooses by region order. Relays reporting to it, round-trip times and load are not built.
+- With more than one core, a relay cannot yet link up to a relay above or answer local discovery.
+- Priorities, delivery timeouts and authorization tokens of MoQT are not handled.
+- A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side of the connection is not built.
+
+## Building and testing
+
+Everything runs inside Docker through one script, so Rust need not be installed. Builds and tests run with no network and a read-only project folder.
+
+```
+./run test               all saved tests, most of them over real QUIC on loopback
+./run lint               formatting, clippy and the dependency checks
+./run moqt-relay-test    load test of one relay core with voice
+./run moqt-location-test the location service at device scale
+```
+
+`./run` alone lists every command. The manuals are in [manual/relay](manual/relay/README.md) and [manual/certificates](manual/certificates/README.md).
+
+One dependency, `quinn-proto`, is used as a patched copy with a single upstream change that is in no release yet; see [vendor/README.md](vendor/README.md).
+
+## Authorship
+
+The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

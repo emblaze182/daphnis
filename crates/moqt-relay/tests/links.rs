@@ -1,0 +1,1302 @@
+//! Several links upward, over real QUIC on loopback: a
+//! local relay holding two links, each through a path that can be slowed
+//! down or cut, to one core relay or to two.
+
+use moqt::session::Role;
+use moqt::{KeyValue, Message, Namespace, ObjectContent, ObjectDatagram, Parameters};
+use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_relay::links::{HopRules, Link};
+use moqt_relay::{Drain, Limits, Relay};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::task::{spawn_local, LocalSet};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+async fn until(check: impl Fn() -> bool) {
+    within(async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+}
+
+async fn run<F: Future>(test: F) -> F::Output {
+    LocalSet::new().run_until(test).await
+}
+
+fn loopback() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+
+/// One certificate for every server here.
+struct Pki {
+    certificate: CertificateDer<'static>,
+    key: Vec<u8>,
+}
+
+impl Pki {
+    fn new() -> Pki {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        Pki {
+            certificate: CertificateDer::from(generated.cert.der().to_vec()),
+            key: generated.key_pair.serialize_der(),
+        }
+    }
+
+    fn client(&self, keep_alive: Duration) -> quinn::ClientConfig {
+        self.client_idle(WAIT, keep_alive)
+    }
+
+    fn client_idle(&self, idle: Duration, keep_alive: Duration) -> quinn::ClientConfig {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        client_config(roots, transport(64, 64, idle, Some(keep_alive)).unwrap()).unwrap()
+    }
+
+    fn server(&self) -> quinn::ServerConfig {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()));
+        let limits = transport(8, 8, WAIT, None).unwrap();
+        server_config(vec![self.certificate.clone()], key, limits).unwrap()
+    }
+}
+
+/// A named relay on loopback.
+struct Named {
+    relay: Relay,
+    address: SocketAddr,
+}
+
+fn relay(pki: &Pki, name: &str) -> Named {
+    let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let relay = Relay::with_locations(Limits::default(), name);
+    let serving = relay.clone();
+    spawn_local(async move { serving.serve(endpoint).await });
+    Named { relay, address }
+}
+
+async fn client(pki: &Pki, at: &Named) -> Session {
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(pki.client(WAIT / 5), at.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    within(Session::start(
+        connection,
+        Role::Client,
+        vec![implementation_option()],
+    ))
+    .await
+    .unwrap()
+}
+
+/// A path between a link and its relay above: UDP passed through, each
+/// way delayed by `delay`, or dropped while `cut`.
+struct Path {
+    address: SocketAddr,
+    delay: Rc<Cell<Duration>>,
+    cut: Rc<Cell<bool>>,
+}
+
+fn path(to: SocketAddr) -> Path {
+    let bind = || {
+        let socket = std::net::UdpSocket::bind(loopback()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Rc::new(UdpSocket::from_std(socket).unwrap())
+    };
+    let (front, back) = (bind(), bind());
+    let address = front.local_addr().unwrap();
+    let delay = Rc::new(Cell::new(Duration::ZERO));
+    let cut = Rc::new(Cell::new(false));
+    let client: Rc<Cell<Option<SocketAddr>>> = Rc::new(Cell::new(None));
+    let pass = {
+        let (delay, cut) = (delay.clone(), cut.clone());
+        move |socket: Rc<UdpSocket>, to: SocketAddr, bytes: Vec<u8>| {
+            if cut.get() {
+                return;
+            }
+            let wait = delay.get();
+            spawn_local(async move {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                let _ = socket.send_to(&bytes, to).await;
+            });
+        }
+    };
+    {
+        let (front, back, client, pass) =
+            (front.clone(), back.clone(), client.clone(), pass.clone());
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, from)) = front.recv_from(&mut buffer).await {
+                client.set(Some(from));
+                pass(back.clone(), to, buffer[..length].to_vec());
+            }
+        });
+    }
+    spawn_local(async move {
+        let mut buffer = vec![0; 65536];
+        while let Ok((length, _)) = back.recv_from(&mut buffer).await {
+            if let Some(client) = client.get() {
+                pass(front.clone(), client, buffer[..length].to_vec());
+            }
+        }
+    });
+    Path {
+        address,
+        delay,
+        cut,
+    }
+}
+
+fn rules() -> HopRules {
+    HopRules {
+        sample: Duration::from_millis(50),
+        drain: Duration::from_millis(200),
+        settle: Duration::from_secs(2),
+        retry: Duration::from_millis(100),
+        ..HopRules::default()
+    }
+}
+
+fn link(pki: &Pki, name: &str, path: &Path) -> Link {
+    Link {
+        name: name.to_string(),
+        endpoint: Endpoint::client(loopback()).unwrap(),
+        config: pki.client(Duration::from_millis(50)),
+        address: path.address,
+        server_name: "localhost".to_string(),
+    }
+}
+
+/// Which link carries everything now.
+fn active(relay: &Relay) -> Option<String> {
+    relay
+        .links()
+        .into_iter()
+        .find(|link| link.active)
+        .map(|link| link.name)
+}
+
+fn both_up(relay: &Relay) -> bool {
+    relay.links().iter().all(|link| link.up)
+}
+
+/// A local relay `l` holding links `a` and `b`, each through its own path,
+/// to core relay `c`, or `a` to `c` and `b` to `c2`. Link `b` is cut until
+/// `a` is active, so `a` starts as the active one.
+struct Setup {
+    pki: Pki,
+    core: Named,
+    other: Option<Named>,
+    local: Named,
+    a: Path,
+    b: Path,
+}
+
+async fn setup(dual_homed: bool, a_delay: Duration) -> Setup {
+    setup_with(dual_homed, a_delay, rules()).await
+}
+
+async fn setup_with(dual_homed: bool, a_delay: Duration, rules: HopRules) -> Setup {
+    let rules_on_demand = rules.on_demand.is_some();
+    let pki = Pki::new();
+    let core = relay(&pki, "c");
+    let other = dual_homed.then(|| relay(&pki, "c2"));
+    let local = relay(&pki, "l");
+    let a = path(core.address);
+    let b = path(other.as_ref().unwrap_or(&core).address);
+    a.delay.set(a_delay);
+    b.cut.set(true);
+    local
+        .relay
+        .hold_links(vec![link(&pki, "a", &a), link(&pki, "b", &b)], rules);
+    until(|| active(&local.relay).as_deref() == Some("a")).await;
+    b.cut.set(false);
+    if rules_on_demand {
+        // A mobile relay closes the standby it opened while it had no link:
+        // b's handshake, held up by the cut, completes, then b goes idle.
+        until(|| local.relay.links()[1].up).await;
+        until(|| !local.relay.links()[1].up).await;
+    } else {
+        until(|| both_up(&local.relay)).await;
+    }
+    Setup {
+        pki,
+        core,
+        other,
+        local,
+        a,
+        b,
+    }
+}
+
+fn device(number: u32) -> Namespace {
+    Namespace::new(["rs", "site1", &format!("dev{number}")])
+}
+
+fn waiting() -> Parameters {
+    Parameters {
+        rendezvous_timeout: Some(1 << 40),
+        ..Parameters::default()
+    }
+}
+
+fn properties() -> Vec<KeyValue> {
+    vec![KeyValue::Int(0x3800, 7)]
+}
+
+/// Sends voice: one datagram every 5 ms, the sequence number as group,
+/// until told to stop. Returns how many it sent.
+fn speak(
+    session: &Session,
+    track_alias: u64,
+    stop: Rc<Cell<bool>>,
+) -> tokio::task::JoinHandle<u64> {
+    let session = session.clone();
+    spawn_local(async move {
+        let mut sent = 0;
+        let mut ticks = tokio::time::interval(Duration::from_millis(5));
+        while !stop.get() {
+            ticks.tick().await;
+            let mut out = Vec::new();
+            ObjectDatagram {
+                track_alias,
+                group: sent,
+                object: 0,
+                priority: None,
+                properties: None,
+                end_of_group: false,
+                content: ObjectContent::Payload(b"voice"),
+            }
+            .encode(&mut out)
+            .unwrap();
+            if session.send_datagram(out.into()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    })
+}
+
+/// Counts each sequence number received.
+fn listen(session: &Session) -> Rc<RefCell<BTreeMap<u64, u32>>> {
+    let heard = Rc::new(RefCell::new(BTreeMap::new()));
+    let (session, counting) = (session.clone(), heard.clone());
+    spawn_local(async move {
+        while let Ok(datagram) = session.read_datagram().await {
+            let object = ObjectDatagram::decode(&datagram).unwrap();
+            *counting.borrow_mut().entry(object.group).or_insert(0) += 1;
+        }
+    });
+    heard
+}
+
+/// Every sequence number below `sent` heard exactly once.
+fn heard_all(heard: &RefCell<BTreeMap<u64, u32>>, sent: u64) -> Result<(), String> {
+    let heard = heard.borrow();
+    let missing: Vec<u64> = (0..sent).filter(|seq| !heard.contains_key(seq)).collect();
+    let twice: Vec<u64> = heard
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(seq, _)| *seq)
+        .collect();
+    if missing.is_empty() && twice.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("of {sent}: missing {missing:?}, twice {twice:?}"))
+    }
+}
+
+#[tokio::test]
+async fn one_link_carries_everything_and_the_other_stands_by() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let announcing = client(&net.pki, &net.local).await;
+        let _announced = within(announcing.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        until(|| net.core.relay.stats().namespaces == 1).await;
+        // Both links are sessions at the core relay; the announcement went
+        // over the active one only.
+        assert_eq!(net.core.relay.stats().sessions, 2);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(net.core.relay.stats().namespaces, 1);
+        assert_eq!(net.local.relay.stats().hops, 0);
+        let _ = (&net.a, &net.b, &net.other);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closed_active_link_fails_over_to_the_standby_at_once() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let device_session = client(&net.pki, &net.local).await;
+        let server = client(&net.pki, &net.core).await;
+        let holding = device_session.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+
+        net.local.relay.close_upstream();
+        until(|| active(&net.local.relay).as_deref() == Some("b")).await;
+        // The waiting subscription waits above again, over link b.
+        until(|| net.core.relay.stats().waiting == 1).await;
+        assert!(!held.is_finished());
+
+        let _publication = within(server.publish(
+            device(1),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+        // Link a comes back, as standby.
+        until(|| both_up(&net.local.relay)).await;
+        assert_eq!(active(&net.local.relay).as_deref(), Some("b"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_degraded_link_hops_make_before_break_and_calls_lose_nothing() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let server = client(&net.pki, &net.core).await;
+        let site = Namespace::new(["rs", "site1"]);
+        let _tracks = within(server.subscribe_tracks(site, Parameters::default()))
+            .await
+            .unwrap();
+
+        // Down: the server speaks to device 1, whose subscription went up.
+        let listener = client(&net.pki, &net.local).await;
+        let holding = listener.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+        let _down = within(server.publish(
+            device(1),
+            b"in".to_vec(),
+            1,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _held = within(held).await.unwrap().unwrap();
+        let heard_down = listen(&listener);
+
+        // Up, offered: device 2 publishes; the server asked for the
+        // site's tracks.
+        let speaker = client(&net.pki, &net.local).await;
+        let publishing = speaker.publish(
+            device(2),
+            b"out".to_vec(),
+            2,
+            Parameters::default(),
+            properties(),
+        );
+        let taking = async {
+            let incoming = within(server.accept_request()).await.unwrap();
+            let request = within(incoming.request()).await.unwrap().unwrap();
+            assert!(matches!(request.message, Message::Publish { .. }));
+            request.accept_publish(Parameters::default()).await.unwrap()
+        };
+        let (up, _up_taken) = within(async { tokio::join!(publishing, taking) }).await;
+        let _up = up.unwrap();
+
+        // Up, asked for: device 3 announces; another server session
+        // subscribes to its track at the core relay.
+        let announcer = client(&net.pki, &net.local).await;
+        let _announced = within(announcer.publish_namespace(device(3), Parameters::default()))
+            .await
+            .unwrap();
+        until(|| net.core.relay.stats().namespaces == 1).await;
+        let asker = client(&net.pki, &net.core).await;
+        let subscribing = asker.subscribe(device(3), b"status".to_vec(), Parameters::default());
+        let answering = async {
+            let incoming = within(announcer.accept_request()).await.unwrap();
+            let request = within(incoming.request()).await.unwrap().unwrap();
+            let accepted = Message::SubscribeOk {
+                track_alias: 3,
+                parameters: Parameters::default(),
+                properties: properties(),
+            };
+            request.accept(accepted).await.unwrap()
+        };
+        let (asked, _answered) = within(async { tokio::join!(subscribing, answering) }).await;
+        let _asked = asked.unwrap();
+        let heard_asked = listen(&asker);
+        // The server hears device 2 on its datagrams too.
+        let heard_up = listen(&server);
+
+        let stop = Rc::new(Cell::new(false));
+        let speaking = [
+            speak(&server, 1, stop.clone()),
+            speak(&speaker, 2, stop.clone()),
+            speak(&announcer, 3, stop.clone()),
+        ];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Link a slows down: 60 ms each way. The relay hops to b.
+        net.a.delay.set(Duration::from_millis(60));
+        until(|| active(&net.local.relay).as_deref() == Some("b")).await;
+        // The old link closes once nothing is left on it, well within the
+        // settle time, then comes back as standby.
+        let hopped = tokio::time::Instant::now();
+        until(|| net.local.relay.stats().hops == 1).await;
+        let closed = hopped.elapsed();
+        assert!(closed < Duration::from_secs(1), "{closed:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.set(true);
+        let mut sent = Vec::new();
+        for speaking in speaking {
+            sent.push(within(speaking).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        heard_all(&heard_down, sent[0]).expect("down");
+        // The server hears device 2 (alias chosen by the core relay) and
+        // the asker device 3.
+        heard_all(&heard_up, sent[1]).expect("up, offered");
+        heard_all(&heard_asked, sent[2]).expect("up, asked for");
+        // Everything moved over before the old link closed, and what came
+        // both ways while it moved was dropped once.
+        assert_eq!(net.local.relay.stats().hops_unsettled, 0);
+        assert!(net.local.relay.stats().duplicates_dropped > 0);
+        assert!(net.core.relay.stats().duplicates_dropped > 0);
+        until(|| both_up(&net.local.relay)).await;
+        assert_eq!(active(&net.local.relay).as_deref(), Some("b"));
+
+        // Held down: b degrades, a is fine again, but the relay does not
+        // hop back to the link it just left.
+        net.a.delay.set(Duration::ZERO);
+        net.b.delay.set(Duration::from_millis(60));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(net.local.relay.stats().hops, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_hop_while_the_active_link_does_the_job() {
+    run(async {
+        // Link a is slower than b, but steady: it does the job.
+        let net = setup(false, Duration::from_millis(15)).await;
+        let device_session = client(&net.pki, &net.local).await;
+        let _announced = within(device_session.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let links = net.local.relay.links();
+        assert_eq!(net.local.relay.stats().hops, 0, "{links:?}");
+        assert_eq!(active(&net.local.relay).as_deref(), Some("a"));
+        let a = &net.local.relay.links()[0];
+        let b = &net.local.relay.links()[1];
+        assert!(a.rtt > b.rtt * 5, "{a:?} {b:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_silent_path_is_left_before_the_link_times_out() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let device_session = client(&net.pki, &net.local).await;
+        let server = client(&net.pki, &net.core).await;
+        let holding = device_session.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+
+        // Link a goes silent. Its idle timeout is 10 s; the relay leaves it
+        // long before.
+        let started = tokio::time::Instant::now();
+        net.a.cut.set(true);
+        until(|| net.local.relay.stats().hops == 1).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        until(|| active(&net.local.relay).as_deref() == Some("b")).await;
+
+        let _publication = within(server.publish(
+            device(1),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dual_homed_relay_moves_to_the_other_core_relay() {
+    run(async {
+        let net = setup(true, Duration::ZERO).await;
+        let other = net.other.as_ref().unwrap();
+        let device_session = client(&net.pki, &net.local).await;
+        let holding = device_session.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+        // The standby link reports nothing: c2 does not know l.
+        until(|| net.core.relay.stats().located == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(other.relay.stats().located, 0);
+        assert_eq!(other.relay.stats().waiting, 0);
+
+        assert!(net.local.relay.hop_to("b"));
+        until(|| other.relay.stats().waiting == 1).await;
+        until(|| other.relay.stats().located == 1).await;
+        // c lets go of l once the old link closes.
+        until(|| net.core.relay.stats().waiting == 0).await;
+        until(|| net.core.relay.stats().located == 0).await;
+
+        let server = client(&net.pki, other).await;
+        let _publication = within(server.publish(
+            device(1),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hop_to_a_link_that_just_closed_leaves_the_relay_with_a_link() {
+    // A closed session stays in its slot until its link loop
+    // notices. A hop to it in that moment made the closed session the
+    // relay above for good: its loss was handled before the hop began,
+    // and no link that came up later was taken.
+    run(async {
+        let net = setup(true, Duration::ZERO).await;
+        assert!(net.local.relay.close_link("b"));
+        let hopped = net.local.relay.hop_to("b");
+        // The time a hop takes, and the links to come up again.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        until(|| active(&net.local.relay).is_some()).await;
+        until(|| both_up(&net.local.relay)).await;
+        assert!(!hopped, "a hop to a closed link began");
+    })
+    .await;
+}
+
+fn mobile() -> HopRules {
+    HopRules {
+        on_demand: Some(Duration::from_millis(300)),
+        ..rules()
+    }
+}
+
+/// A call over the active link: the server at the core relay speaks to a
+/// listener at the local relay. It lasts as long as what is returned.
+async fn call(
+    net: &Setup,
+    number: u32,
+) -> (
+    Session,
+    Session,
+    moqt_quic::Publication,
+    moqt_quic::Subscription,
+) {
+    let server = client(&net.pki, &net.core).await;
+    let listener = client(&net.pki, &net.local).await;
+    let holding = listener.clone();
+    let held = spawn_local(async move {
+        holding
+            .subscribe(device(number), b"in".to_vec(), waiting())
+            .await
+    });
+    let publication = loop {
+        let published = within(server.publish(
+            device(number),
+            b"in".to_vec(),
+            1,
+            Parameters::default(),
+            properties(),
+        ))
+        .await;
+        // Until the subscription has gone up, nobody listens.
+        match published {
+            Ok(publication) => break publication,
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let subscription = within(held).await.unwrap().unwrap();
+    (server, listener, publication, subscription)
+}
+
+#[tokio::test]
+async fn a_mobile_relay_keeps_no_standby_while_idle_and_opens_one_for_a_call() {
+    run(async {
+        let net = setup_with(false, Duration::ZERO, mobile()).await;
+        let standby_up = || net.local.relay.links()[1].up;
+        // Idle: a device waiting is no call.
+        let device_session = client(&net.pki, &net.local).await;
+        let holding = device_session.clone();
+        let _held = spawn_local(async move {
+            holding
+                .subscribe(device(9), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!standby_up());
+
+        // A call: the standby opens within a sample and a handshake.
+        let started = tokio::time::Instant::now();
+        let ongoing = call(&net, 1).await;
+        until(standby_up).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // The call ends: the standby goes after the linger.
+        drop(ongoing);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(standby_up(), "still within the linger");
+        until(|| !standby_up()).await;
+        assert_eq!(active(&net.local.relay).as_deref(), Some("a"));
+        let _ = (&net.a, &net.b);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mobile_relay_opens_its_standby_when_its_link_degrades_and_hops() {
+    run(async {
+        let net = setup_with(false, Duration::ZERO, mobile()).await;
+        let device_session = client(&net.pki, &net.local).await;
+        let server = client(&net.pki, &net.core).await;
+        let holding = device_session.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+        assert!(!net.local.relay.links()[1].up);
+
+        net.a.delay.set(Duration::from_millis(60));
+        until(|| net.local.relay.stats().hops == 1).await;
+        assert_eq!(active(&net.local.relay).as_deref(), Some("b"));
+        // The link left behind stays down: b does the job, no call runs.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!net.local.relay.links()[0].up);
+
+        let _publication = within(server.publish(
+            device(1),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_mobile_relay_without_standby_connects_again_when_its_link_closes() {
+    run(async {
+        let net = setup_with(false, Duration::ZERO, mobile()).await;
+        let device_session = client(&net.pki, &net.local).await;
+        let holding = device_session.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| net.core.relay.stats().waiting == 1).await;
+        net.local.relay.close_upstream();
+        until(|| active(&net.local.relay).is_some() && net.core.relay.stats().waiting == 1).await;
+        assert!(!held.is_finished());
+    })
+    .await;
+}
+
+/// Measurement, not run by default: `TRACKS` live voice tracks (one
+/// datagram every 20 ms each) from the core relay down to a listener at
+/// the local relay, and `WAITING` subscriptions waiting above, when the
+/// local relay hops from link a to link b (make before break), then when
+/// link b is closed and a takes over (failover). Prints how long the hop
+/// took until the old link closed, voice lost or doubled, the time until
+/// every waiting subscription was back above after the failover, and the
+/// cost of reading one link's figures. `cargo test --release -p
+/// moqt-relay --test links -- --ignored --nocapture measure`
+#[tokio::test]
+#[ignore]
+async fn measure_hops_and_failover() {
+    run(async {
+        let number = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let (tracks, waiting_count) = (number("TRACKS", 500), number("WAITING", 5000));
+        // Everything runs on one thread here: under this load the relay's
+        // own delays raise the round-trip times it measures, and it would
+        // hop by itself. Only the hop asked for is measured.
+        let manual = HopRules {
+            degraded_for: u32::MAX,
+            ..rules()
+        };
+        let net = setup_with(false, Duration::ZERO, manual).await;
+        let server = client(&net.pki, &net.core).await;
+        let listener = client(&net.pki, &net.local).await;
+        let waiter = client(&net.pki, &net.local).await;
+
+        // Waiting subscriptions, each for its own device.
+        for number in 0..waiting_count {
+            let session = waiter.clone();
+            spawn_local(async move {
+                let name = Namespace::new(["rs", "wait", &format!("dev{number}")]);
+                session.subscribe(name, b"in".to_vec(), waiting()).await
+            });
+        }
+        until(|| net.core.relay.stats().waiting == waiting_count).await;
+
+        // Live voice tracks down.
+        let mut held = Vec::new();
+        for number in 0..tracks {
+            let session = listener.clone();
+            held.push(spawn_local(async move {
+                let name = Namespace::new(["rs", "talk", &format!("dev{number}")]);
+                session.subscribe(name, b"in".to_vec(), waiting()).await
+            }));
+        }
+        until(|| net.core.relay.stats().waiting == waiting_count + tracks).await;
+        let mut publications = Vec::new();
+        for number in 0..tracks {
+            let name = Namespace::new(["rs", "talk", &format!("dev{number}")]);
+            publications.push(
+                within(server.publish(name, b"in".to_vec(), number + 1, Parameters::default(), properties()))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut subscriptions = Vec::new();
+        for holding in held {
+            subscriptions.push(within(holding).await.unwrap().unwrap());
+        }
+        // Received per track alias at the listener: sequence numbers.
+        let heard: Rc<RefCell<std::collections::HashMap<u64, BTreeMap<u64, u32>>>> = Rc::default();
+        {
+            let (session, heard) = (listener.clone(), heard.clone());
+            spawn_local(async move {
+                while let Ok(datagram) = session.read_datagram().await {
+                    let object = ObjectDatagram::decode(&datagram).unwrap();
+                    *heard
+                        .borrow_mut()
+                        .entry(object.track_alias)
+                        .or_default()
+                        .entry(object.group)
+                        .or_insert(0) += 1;
+                }
+            });
+        }
+        let stop = Rc::new(Cell::new(false));
+        let sent = Rc::new(Cell::new(0u64));
+        {
+            let (session, stop, sent) = (server.clone(), stop.clone(), sent.clone());
+            spawn_local(async move {
+                let mut ticks = tokio::time::interval(Duration::from_millis(20));
+                let mut round = 0;
+                while !stop.get() {
+                    ticks.tick().await;
+                    for alias in 1..=tracks {
+                        let mut out = Vec::new();
+                        ObjectDatagram {
+                            track_alias: alias,
+                            group: round,
+                            object: 0,
+                            priority: None,
+                            properties: None,
+                            end_of_group: false,
+                            content: ObjectContent::Payload(&[0; 80]),
+                        }
+                        .encode(&mut out)
+                        .unwrap();
+                        let _ = session.send_datagram(out.into());
+                    }
+                    round += 1;
+                    sent.set(round);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let started = std::time::Instant::now();
+        assert!(net.local.relay.hop_to("b"));
+        within(async {
+            while net.local.relay.stats().hops == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let hop = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.set(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rounds = sent.get();
+        let (mut lost, mut doubled) = (0u64, 0u64);
+        for (_, seen) in heard.borrow().iter() {
+            lost += (0..rounds).filter(|round| !seen.contains_key(round)).count() as u64;
+            doubled += seen.values().filter(|count| **count > 1).count() as u64;
+        }
+        let tracks_heard = heard.borrow().len();
+        let unsettled = net.local.relay.stats().hops_unsettled;
+        println!(
+            "RESULT tracks={tracks} waiting={waiting_count} hop_ms={:.1} rounds={rounds} tracks_heard={tracks_heard} lost={lost} doubled={doubled} unsettled={unsettled} dropped_at_switch={}",
+            hop.as_secs_f64() * 1e3,
+            net.local.relay.stats().duplicates_dropped,
+        );
+
+        // Failover: link b closes; a, up as standby again, takes over at
+        // once and every waiting subscription goes back above.
+        until(|| both_up(&net.local.relay)).await;
+        let sessions = net.core.relay.stats().sessions;
+        let started = std::time::Instant::now();
+        net.local.relay.close_upstream();
+        until(|| active(&net.local.relay).as_deref() == Some("a")).await;
+        let switched = started.elapsed();
+        // The core relay has dropped link b and what waited over it.
+        until(|| net.core.relay.stats().sessions < sessions).await;
+        within(async {
+            while net.core.relay.stats().waiting < waiting_count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let back = started.elapsed();
+        println!(
+            "RESULT failover_switch_us={:.0} waiting_back_ms={:.1}",
+            switched.as_secs_f64() * 1e6,
+            back.as_secs_f64() * 1e3
+        );
+
+        // Reading one link's figures.
+        let connection = listener.connection().clone();
+        let rounds = 100_000u32;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(moqt_relay::links::Sample::of(&connection));
+        }
+        println!(
+            "RESULT sample_ns={:.0}",
+            started.elapsed().as_secs_f64() * 1e9 / f64::from(rounds)
+        );
+        drop((publications, subscriptions));
+    })
+    .await;
+}
+
+/// Measurement, not run by default: a mobile relay with the default hop
+/// rules (a sample every 250 ms) and a linger of 300 ms; `CALLS` calls one
+/// after another, each waiting for the standby to close before the next.
+/// Prints the time from a call being up to its standby link being up.
+/// `cargo test --release -p moqt-relay --test links -- --ignored
+/// --nocapture measure_mobile`
+#[tokio::test]
+#[ignore]
+async fn measure_mobile_standby() {
+    run(async {
+        let calls: u32 = std::env::var("CALLS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(20);
+        let rules = HopRules {
+            on_demand: Some(Duration::from_millis(300)),
+            retry: Duration::from_millis(100),
+            ..HopRules::default()
+        };
+        let net = setup_with(false, Duration::ZERO, rules).await;
+        let standby_up = || net.local.relay.links()[1].up;
+        let mut taken = Vec::new();
+        for number in 0..calls {
+            // Calls start at any time, not in step with the samples.
+            tokio::time::sleep(moqt_location::jitter(Duration::from_millis(250))).await;
+            let ongoing = call(&net, number).await;
+            let started = std::time::Instant::now();
+            within(async {
+                while !standby_up() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            taken.push(started.elapsed().as_secs_f64() * 1e3);
+            drop(ongoing);
+            until(|| !standby_up()).await;
+        }
+        taken.sort_by(f64::total_cmp);
+        let at = |fraction: f64| taken[((taken.len() - 1) as f64 * fraction) as usize];
+        println!(
+            "RESULT calls={calls} standby_ready_p50_ms={:.1} p90_ms={:.1} max_ms={:.1}",
+            at(0.5),
+            at(0.9),
+            at(1.0)
+        );
+    })
+    .await;
+}
+
+/// A relay serving at `address` once its port is free, as a core relay
+/// that starts again where it was.
+async fn relay_at(pki: &Pki, name: &str, address: SocketAddr) -> Named {
+    let endpoint = within(async {
+        loop {
+            match Endpoint::server(pki.server(), address) {
+                Ok(endpoint) => break endpoint,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await;
+    let relay = Relay::with_locations(Limits::default(), name);
+    let serving = relay.clone();
+    spawn_local(async move { serving.serve(endpoint).await });
+    Named { relay, address }
+}
+
+/// A relay below with one link, whose core relay shuts down and
+/// starts again at the same address 8 s later, has it above again soon
+/// after it is back, whether the core relay drained first, telling it
+/// GOAWAY, or not. The wait between tries must not have grown meanwhile
+/// to many seconds, and a try while it is down must not wait for an
+/// answer as long as the link's idle timeout, 30 s in the program: once
+/// the old socket is gone, a try gets no refusal, only silence.
+#[tokio::test]
+async fn a_relay_below_links_again_soon_after_its_core_relay_restarts() {
+    for drained in [false, true] {
+        restart_below(drained).await;
+    }
+}
+
+async fn restart_below(drained: bool) {
+    run(async {
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let local = relay(&pki, "l");
+        let direct = Link {
+            name: "a".to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: pki.client_idle(Duration::from_secs(30), Duration::from_millis(50)),
+            address: core.address,
+            server_name: "localhost".to_string(),
+        };
+        local.relay.hold_links(vec![direct], rules());
+        until(|| local.relay.upstream_connected()).await;
+
+        if drained {
+            let plan = Drain {
+                elsewhere: b"moqt://elsewhere".to_vec(),
+                per_second: 1000,
+                within: Duration::from_millis(500),
+            };
+            within(core.relay.drain(plan)).await;
+        }
+        core.relay.shutdown();
+        until(|| !local.relay.upstream_connected()).await;
+        // Down long enough for the relay below to try many times.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let address = core.address;
+        let _core = relay_at(&pki, "c", address).await;
+        let back = tokio::time::Instant::now();
+        until(|| local.relay.upstream_connected()).await;
+        let took = back.elapsed();
+        eprintln!("linked again {took:?} after the core relay was back (drained first: {drained})");
+        // A try lasts at most 2 s and the wait after it at most 2 s.
+        assert!(
+            took < Duration::from_secs(4),
+            "linked again {took:?} after the core relay was back (drained first: {drained})"
+        );
+    })
+    .await;
+}
+
+/// A concentrator `k` below core relay `c1` loses its path
+/// up; local relay `l` below it has a standby link straight to core relay
+/// `c2`. Prints how long the device behind `l` is out of reach of every
+/// core relay, though its own link to `l` and `l`'s to `k` are healthy.
+/// Run with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn measure_cut_off_below_a_concentrator() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, "c1");
+        let c2 = relay(&pki, "c2");
+        let k = relay(&pki, "k");
+        let local = relay(&pki, "l");
+        let up = path(c1.address);
+        // The program's defaults: told after 5 s.
+        let rules = HopRules {
+            silence: Duration::from_millis(200),
+            ..rules()
+        };
+        k.relay
+            .hold_links(vec![link(&pki, "up", &up)], rules.clone());
+        until(|| active(&k.relay).as_deref() == Some("up")).await;
+        let (to_k, to_c2) = (path(k.address), path(c2.address));
+        to_c2.cut.set(true);
+        local.relay.hold_links(
+            vec![link(&pki, "k", &to_k), link(&pki, "c2", &to_c2)],
+            rules,
+        );
+        until(|| active(&local.relay).as_deref() == Some("k")).await;
+        to_c2.cut.set(false);
+        until(|| both_up(&local.relay)).await;
+
+        let device_session = client(&pki, &local).await;
+        let holding = device_session.clone();
+        let _held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| c1.relay.stats().waiting == 1).await;
+
+        // The concentrator's path to its core relay goes dark.
+        let cut = tokio::time::Instant::now();
+        up.cut.set(true);
+        let reached = |relay: &Relay| relay.stats().waiting == 1;
+        let mut left_c1 = None;
+        let mut at_c2 = None;
+        while cut.elapsed() < Duration::from_secs(30) {
+            if left_c1.is_none() && !reached(&c1.relay) {
+                left_c1 = Some(cut.elapsed());
+            }
+            if at_c2.is_none() && reached(&c2.relay) {
+                at_c2 = Some(cut.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        println!(
+            "CUT OFF k's path up cut: c1 let go of the device after {left_c1:?}; \
+             l active on {:?}; the device reached at c2 after {at_c2:?} (None: not within 30 s)",
+            active(&local.relay),
+        );
+    })
+    .await;
+}
+
+/// Rules for the tests of a lost path: told after half a second without a route,
+/// connected again after a second steady.
+fn reach_rules() -> HopRules {
+    HopRules {
+        cut_off_after: Duration::from_millis(500),
+        steady_for: Duration::from_secs(1),
+        silence: Duration::from_millis(200),
+        ..rules()
+    }
+}
+
+/// A device that asks the relay to tell it when it is cut off.
+async fn listening_device(pki: &Pki, at: &Named) -> Session {
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(pki.client(WAIT / 5), at.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let options = vec![
+        implementation_option(),
+        KeyValue::Int(moqt::message::REACH_OPTION, 1),
+    ];
+    within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap()
+}
+
+/// The REACH messages a device hears, in order.
+fn heard_reach(device: &Session) -> Rc<RefCell<Vec<moqt::session::Reach>>> {
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let mut reach = device.reach();
+    let keeping = heard.clone();
+    spawn_local(async move {
+        // What came before we listened counts too.
+        loop {
+            if let Some(news) = *reach.borrow_and_update() {
+                keeping.borrow_mut().push(news);
+            }
+            if reach.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    heard
+}
+
+#[tokio::test]
+async fn a_relay_below_a_cut_off_concentrator_finds_its_way_and_its_devices_hear_nothing() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, "c1");
+        let c2 = relay(&pki, "c2");
+        let k = relay(&pki, "k");
+        let local = relay(&pki, "l");
+        let up = path(c1.address);
+        k.relay
+            .hold_links(vec![link(&pki, "up", &up)], reach_rules());
+        until(|| active(&k.relay).as_deref() == Some("up")).await;
+        let (to_k, to_c2) = (path(k.address), path(c2.address));
+        to_c2.cut.set(true);
+        local.relay.hold_links(
+            vec![link(&pki, "k", &to_k), link(&pki, "c2", &to_c2)],
+            reach_rules(),
+        );
+        until(|| active(&local.relay).as_deref() == Some("k")).await;
+        to_c2.cut.set(false);
+        until(|| both_up(&local.relay)).await;
+        let device_session = listening_device(&pki, &local).await;
+        let heard = heard_reach(&device_session);
+        let holding = device_session.clone();
+        let _held = spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(|| c1.relay.stats().waiting == 1).await;
+
+        up.cut.set(true);
+        // k finds no route and says so; l hops to c2, which reaches the
+        // core, and the device is reached there.
+        until(|| c2.relay.stats().waiting == 1).await;
+        assert_eq!(active(&local.relay).as_deref(), Some("c2"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            *heard.borrow(),
+            vec![],
+            "l found a route: its device hears nothing"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relay_without_a_route_tells_its_devices_and_tells_them_again_when_back() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, "c1");
+        let k = relay(&pki, "k");
+        let up = path(c1.address);
+        k.relay
+            .hold_links(vec![link(&pki, "up", &up)], reach_rules());
+        until(|| active(&k.relay).as_deref() == Some("up")).await;
+        let device_session = listening_device(&pki, &k).await;
+        let heard = heard_reach(&device_session);
+
+        let cut = tokio::time::Instant::now();
+        up.cut.set(true);
+        until(|| !heard.borrow().is_empty()).await;
+        let told = cut.elapsed();
+        let first = heard.borrow()[0];
+        assert!(!first.core);
+        // Counted from the break: at least the time allowed, and the
+        // message says how long ago it was.
+        assert!(told >= Duration::from_millis(500), "told after {told:?}");
+        assert!(first.cut_off_ms >= 500, "{first:?}");
+        assert!(device_session.connection().close_reason().is_none());
+        // A device that comes while the relay is cut off is told at once.
+        let latecomer = listening_device(&pki, &k).await;
+        let late = heard_reach(&latecomer);
+        until(|| !late.borrow().is_empty()).await;
+        assert!(!late.borrow()[0].core);
+        assert!(late.borrow()[0].cut_off_ms >= first.cut_off_ms);
+
+        let back = tokio::time::Instant::now();
+        up.cut.set(false);
+        until(|| heard.borrow().len() == 2).await;
+        assert!(heard.borrow()[1].core);
+        assert!(
+            back.elapsed() >= Duration::from_secs(1),
+            "steady for a second first"
+        );
+        println!(
+            "REACH told cut off after {told:?}, connected again after {:?}",
+            back.elapsed()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_path_that_flips_fast_is_not_told_each_time() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, "c1");
+        let k = relay(&pki, "k");
+        let up = path(c1.address);
+        k.relay
+            .hold_links(vec![link(&pki, "up", &up)], reach_rules());
+        until(|| active(&k.relay).as_deref() == Some("up")).await;
+        let device_session = listening_device(&pki, &k).await;
+        let heard = heard_reach(&device_session);
+
+        up.cut.set(true);
+        until(|| heard.borrow().len() == 1).await;
+        // Back for 400 ms and away for 400 ms, for 4 s: each cut longer
+        // than the silence that marks a path dark (200 ms here; a shorter
+        // gap is no break to the relay), and never steady for a second.
+        for _ in 0..5 {
+            up.cut.set(false);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            up.cut.set(true);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert_eq!(heard.borrow().len(), 1, "{:?}", heard.borrow());
+        up.cut.set(false);
+        until(|| heard.borrow().len() == 2).await;
+        assert!(heard.borrow()[1].core);
+    })
+    .await;
+}

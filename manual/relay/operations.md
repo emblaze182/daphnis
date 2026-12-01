@@ -1,0 +1,96 @@
+# Relay operations
+
+[Back to the relay manual](README.md)
+
+## What it prints
+
+- At start: `moqt-relay listening on ADDRESS`, then a line for each
+  file read (`rules: N rules`, `relay scopes: N relays narrowed`,
+  `cache: N patterns`), for renewal and for local discovery.
+- With `--stats SECONDS`: the relay's figures every period, with one
+  line per link up. With several cores, one line per core,
+  `core N: Stats{…}`. The figures include sessions, tracks, waiting
+  subscriptions, datagrams and streams in, out and dropped, sessions
+  sent elsewhere, devices verified, replaced and refused, and fetches.
+  Datagrams or streams dropped that keep rising are worth a look.
+- When a file changes: the new count, or why the change was not taken
+  (`rules not changed: …`).
+- At the end: `moqt-relay stopped`.
+
+The location server prints its table's figures every `--stats` seconds
+(10).
+
+## The relay's time
+
+A relay tells everyone who connects its clock, in its SETUP, so devices
+need no time server of their own. It does so only while the host's
+clock is synchronised, as the kernel reports it: run a time service
+such as chrony or systemd-timesyncd on every relay host. A relay whose
+clock is not synchronised leaves its time out; devices then hold
+their certificate renewal until another server gives them a time.
+
+## Certificate renewal
+
+A relay takes a renewed certificate while it runs:
+
+- When the `--cert` file changes, new connections get the new
+  certificate at once. Write the key first, then the certificate.
+- Connections opened on the old one are asked to reconnect at random
+  over the time it has left, those in a call once the call is over, and
+  no later than `--expiry-margin` (600 s) before it ends. They are closed
+  when it ends.
+- A call is never cut by a certificate's end. A session in a call is
+  closed once its call is over, at most `--longest-call` (4 hours)
+  after.
+
+With `--renew SECONDS`, the relay renews its own certificate over the
+relays once a third of its life has passed, and writes the new one to
+`--cert` and `--key`. A relay below renews through the relay above; a
+core relay through itself, where the issuer watches. A try that fails is
+retried within `SECONDS`. The issuer must be set to watch the core
+relays (see the [certificate services manual](../certificates/renewal.md)).
+
+The location server works the same way with its own `--renew`,
+`--renew-at` and `--renew-name`.
+
+## Stopping and draining
+
+- **SIGTERM without `--drain-to`** stops the relay at once: every session
+  is closed, and devices reconnect by their own rule.
+- **SIGTERM with `--drain-to URI`** drains first:
+  - new devices and idle ones are sent to `URI` by GOAWAY, `--drain-pace`
+    a second (1,000);
+  - relays below move to another link if they have one;
+  - devices in a call go once the call is over;
+  - after `--drain-within` (25 s) the relay stops whatever is left.
+- **A second SIGTERM, or SIGINT,** stops it at once.
+- The program exits once its sessions are closed.
+
+**After a fault inside the program** (a panic), on a relay with several
+cores and `--drain-to`, the core it happened on stops at once and its
+devices reconnect elsewhere. The other cores drain as on SIGTERM, then
+the program ends with an error, for the orchestrator to start it again.
+A second fault during the drain stops it at once. With one core, or
+without `--drain-to`, it stops at once. The location server and the
+issuer always stop at once on such a fault.
+
+Under Kubernetes, set the pod's grace period above `--drain-within`,
+and as long as the longest call worth waiting for. The default 25 s
+fits under Kubernetes' default grace period of 30 s.
+
+The pace matters: a relay core takes about 4,600 new connections a
+second. At 1,000 a second the relays that take the devices keep up; at
+5,000 they did not.
+
+## Common problems
+
+| What you see | Likely cause |
+|---|---|
+| `--network NAME is needed` | Every program needs `--network` |
+| A device or relay is closed right after connecting | With `--device-issuer`, it showed no certificate, one from another issuer, or one naming another role or name |
+| `with --device-issuer, --cert must name this relay as …` | The relay's own certificate does not name it in its role. A relay with `--upstream` is `NAME.relay.NETWORK`; without, `NAME.core-relay.NETWORK` |
+| `with --device-issuer, --upstream-name must be a server's name` | Where certificates are checked, servers are reached by their full name, never `localhost` |
+| A device's request is refused | The rules file does not allow it, or for a relay below, its certificate or the relay scopes do not |
+| `--upstream: not yet with --cores above 1` | A relay below runs on one core |
+| A device below is not found from another core relay | The relay below does not serve that name in its certificate, or the core relay has no `--lookup` or no `--peer` for the relay the device is at |
+| Firmware fetches are slow while many devices update | Add `--cache fw/**` so the relay keeps the image, and check `--fetch-streams` |

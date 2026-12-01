@@ -1,0 +1,17 @@
+[package]
+name = "moqt-location-load"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Load test of the location service: a relay's location-update track at device scale, followed by location servers"
+
+[dependencies]
+libc = "0.2"
+moqt = { path = "../../crates/moqt" }
+moqt-location = { path = "../../crates/moqt-location" }
+moqt-quic = { path = "../../crates/moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rcgen = "0.13"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

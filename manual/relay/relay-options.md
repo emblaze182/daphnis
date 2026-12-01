@@ -1,0 +1,150 @@
+# moqt-relay options
+
+[Back to the relay manual](README.md)
+
+Times are in seconds unless the option says otherwise.
+
+## Basics
+
+| Option | Default | What it does |
+|---|---|---|
+| `--network NAME` | required | The network's name, the same for every program of one network |
+| `--listen ADDRESS` | `[::]:17443` | Where QUIC connections are taken |
+| `--name NAME` | none | The relay's name. It keeps its devices' arrivals and departures, for the location servers and the relay above |
+| `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
+| `--cert FILE`, `--key FILE` | | The relay's certificate and PKCS#8 key, DER. Give these or `--self-signed` |
+| `--idle SECONDS` | `30` | A connection that is silent this long is closed |
+| `--stats SECONDS` | off | Prints the relay's figures, and each link's, this often |
+| `--cores N` | `1` | Relays on this many cores, 1 to 255, on one port (Linux only) |
+
+## Limits per session
+
+| Option | Default | What it does |
+|---|---|---|
+| `--requests N` | 1,048,576 | Most requests one session may hold open, which limits its subscriptions |
+| `--requests-start N` | `8` | Where a session's request limit starts. It is raised as the session uses it |
+| `--streams N` | 1,048,576 | Most streams one session may have open at once |
+| `--streams-start N` | `8` | Where its stream limit starts, raised the same way |
+| `--device-requests N` | `64` | A device's request limit is raised no further. Each open request costs the relay about 10 KB |
+| `--device-streams N` | `64` | A device's stream limit is raised no further |
+| `--wait SECONDS` | no limit | Longest a subscription is held waiting for a publisher |
+| `--max-sessions N` | no limit | Soft limit on devices. A new device beyond it is sent to `--elsewhere` by GOAWAY |
+| `--elsewhere URI` | | Where devices beyond `--max-sessions` are sent. Needed with it |
+| `--goaway-timeout SECONDS` | `10` | A device sent away and still here after this is closed |
+
+Sessions already connected stay above `--max-sessions`. Peer core
+relays, relays below and servers with a certificate are always taken.
+
+## Checking certificates
+
+| Option | Default | What it does |
+|---|---|---|
+| `--device-issuer FILE` | off | Checks every certificate against this issuer (DER). Needs `--name` |
+| `--count-ahead SECONDS` | `600` | How far ahead of the relay's clock a device's connect count may be |
+
+With `--device-issuer`:
+
+- A device shows a certificate from this issuer. Its name is the
+  certificate's common name.
+- A server shows one whose name carries its role, such as
+  `l3.relay.relay-net`. A relay below must show a relay certificate of
+  the name it gives, a peer a core relay's. The SIP server and directors
+  may connect. A session without a certificate is closed.
+- The relay's own `--cert` must name it `NAME.core-relay.NETWORK`, or
+  `NAME.relay.NETWORK` with `--upstream`. It shows that certificate
+  wherever it connects out.
+- Every server is reached by its own full name: `--upstream-name`,
+  `--location-server-name`, `--lookup-name`, and peers as
+  `NAME.core-relay.NETWORK`. A connection to a server whose certificate
+  names another role or name is closed.
+
+## Devices' rights
+
+| Option | Default | What it does |
+|---|---|---|
+| `--rules FILE` | none | Who may publish and subscribe beyond their own name. See [Files](files.md#the-rules-file) |
+| `--rules-reload SECONDS` | `10` | How often the rules file, the relay scopes file and the certificate file are checked for changes |
+| `--relay-scopes FILE` | none | Narrows what relays below may serve and hear. See [Files](files.md#the-relay-scopes-file). Needs `--device-issuer` |
+
+## Location servers (core relay)
+
+| Option | Default | What it does |
+|---|---|---|
+| `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to. It connects out to each, and again after any break |
+| `--location-trust FILE` | | Their certificate, or their issuer's, DER |
+| `--location-server-name NAME` | `localhost` | The name in their certificates |
+
+A relay with `--upstream` reports its devices through its link up, and
+takes no `--location-server`.
+
+## Finding devices elsewhere (core relay)
+
+| Option | Default | What it does |
+|---|---|---|
+| `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, tried in order. A subscription nobody here serves is looked up there. Needs `--name` |
+| `--lookup-trust FILE` | | Their certificate, or issuer, DER |
+| `--lookup-name NAME` | `localhost` | The name in their certificates |
+| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each |
+| `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
+
+## Links up
+
+| Option | Default | What it does |
+|---|---|---|
+| `--upstream ADDRESS[@LOCAL]` | none | A link to a relay above. Repeat for several. `@LOCAL` sends it from that local address |
+| `--upstream-trust FILE` | | The relay above's certificate, or issuer, DER. Needed with `--upstream` |
+| `--upstream-name NAME` | `localhost` | The name in its certificate |
+| `--hop-sample MS` | `250` | How often each link's health is measured, in milliseconds |
+| `--hop-after N` | `3` | Samples in a row the active link must look degraded before the relay moves to a better one |
+| `--hop-hold-down SECONDS` | `30` | A link left is not taken again for this long |
+| `--standby-on-demand SECONDS` | off | For a relay where a second line costs: no standby while idle. One opens the moment a call runs or the active link degrades, and closes after this long without either |
+| `--cut-off-after SECONDS` | `5` | Tells the relays and devices below that it is cut off from the core once its path up has been broken this long and no other link reaches the core |
+| `--steady-for SECONDS` | `10` | It says it is connected again once its path has been good this long |
+
+The first link carries everything; the others stand by, kept alive every
+second. A link that breaks is replaced by a standby at once. A move to a
+better link is made before the old one is left, so no call is cut. A
+link that is down is tried again after a random delay that doubles, up to
+2 seconds.
+
+## Local relays
+
+| Option | Default | What it does |
+|---|---|---|
+| `--discovery IPV4-ADDRESS\|%INDEX` | off | Answers devices on a local network that look for a relay. An IPv4 address names the interface; `%INDEX` an IPv6 interface by index. Repeat for each network. Needs `--name` |
+| `--discovery-port PORT` | `17373` | The port questions go to |
+| `--discovery-group GROUP` | `239.255.73.83`, `ff02::8073:7273` | The multicast group to listen on, IPv4 or IPv6 |
+
+Devices check the relay's certificate by `NAME.relay.NETWORK`, which
+`--cert` must name among its hosts. Devices must be set to the same port
+and groups.
+
+## Fetching and caching
+
+| Option | Default | What it does |
+|---|---|---|
+| `--cache PATTERN` | none | Keeps fetched objects under this pattern, such as `fw/**`. Repeat for more |
+| `--cache-bytes N` | 64 MiB | Most bytes kept in all |
+| `--fetch-streams N` | `8` | Most fetches served at once; others wait their turn. The default keeps calls through the relay unhurt |
+
+## Certificates while running
+
+| Option | Default | What it does |
+|---|---|---|
+| `--expiry-margin SECONDS` | `600` | Sessions on an old certificate are asked to reconnect no later than this before it ends |
+| `--wind-down SECONDS` | `86400` | A session whose peer's certificate ends is asked to reconnect within this before |
+| `--longest-call SECONDS` | `14400` | A session in a call is closed at most this long after its certificate ended, once its call is over |
+| `--renew SECONDS` | off | Renews the relay's own certificate once a third of its life has passed, retrying within this. Needs `--device-issuer`, `--cert` and `--key` |
+| `--enroll-code FILE` | off | A new relay enrolls with the code in this file, while `--cert` does not exist yet. Needs `--cert`, `--key`, `--device-issuer` and `--name` |
+| `--enroll-at ADDRESS` | | The issuer's door. Needed with `--enroll-code` |
+| `--enroll-name NAME` | | The name in the door's certificate. Needed with `--enroll-code` |
+
+## Draining
+
+| Option | Default | What it does |
+|---|---|---|
+| `--drain-to URI` | off | On SIGTERM, first sends devices there by GOAWAY |
+| `--drain-pace N` | `1000` | Devices sent away a second, shared among the cores |
+| `--drain-within SECONDS` | `25` | The drain's time limit. What is left then is stopped |
+
+See [Operations](operations.md#stopping-and-draining).

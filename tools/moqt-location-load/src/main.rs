@@ -1,0 +1,595 @@
+//! Load test of the location service: one relay's
+//! location-update track at device scale, pushed by the relay to two
+//! location servers over real QUIC on loopback, each on its own thread and
+//! core.
+//!
+//! The devices are synthetic: the relay's feed is filled directly, without
+//! device sessions, so the location service itself is measured at
+//! 1,000,000 devices on one machine. What a device session costs the relay
+//! is measured elsewhere (`moqt-idle-load`).
+//!
+//! Phases:
+//!
+//! 1. The relay's feed is filled with N devices: its memory per device.
+//! 2. Location server A starts, the relay connects to it and pushes, and A
+//!    catches up from the snapshot, as after a restart: time, CPU and
+//!    memory. Then B, the second copy of the region.
+//! 3. Devices move, at each rate in turn: a departure and an arrival with a
+//!    higher connect count per move. CPU per change on every thread, and the
+//!    lag from a probe device's arrival at the relay to its lookup answering
+//!    at each location server.
+//! 4. Lookups at A: time per lookup, in the table.
+//! 5. Lookups at A over the network: an asker on another thread
+//!    keeps `--lookup-windows` lookups in flight on one connection, for
+//!    `--seconds`: lookups per second, A's CPU per lookup, and the time
+//!    from asking to answer.
+//!
+//! Usage: moqt-location-load [--devices N] [--rates R,R,...] [--seconds S]
+//!                           [--lookup-windows W,W,...]
+
+use moqt::session::Role;
+use moqt_location::{Feed, LocationServer};
+use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::spawn_local;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// One thread's figures, kept current by the thread itself.
+#[derive(Default)]
+struct Gauge {
+    cpu_ns: AtomicU64,
+    devices: AtomicU64,
+    changes: AtomicU64,
+    snapshots: AtomicU64,
+    older_ignored: AtomicU64,
+}
+
+impl Gauge {
+    fn cpu(&self) -> Duration {
+        Duration::from_nanos(self.cpu_ns.load(Ordering::Relaxed))
+    }
+}
+
+/// When each probe device arrived at the relay, and when each location
+/// server found it.
+#[derive(Default)]
+struct Probes {
+    sent: Mutex<HashMap<u64, Instant>>,
+    found: [Mutex<HashMap<u64, Instant>>; 2],
+}
+
+enum RelayCommand {
+    Fill(u64),
+    /// Connect to a location server and push the track to it.
+    Push(SocketAddr),
+    Moves {
+        per_second: u64,
+        seconds: u64,
+        /// The probes sent during the moves, first and past the last.
+        done: std_mpsc::Sender<(u64, u64)>,
+    },
+}
+
+struct Lookups {
+    count: u64,
+    done: std_mpsc::Sender<Duration>,
+}
+
+fn thread_cpu() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec for the call to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// The process's resident memory, in bytes.
+fn rss() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| {
+            value
+                .trim()
+                .trim_end_matches(" kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
+fn device(index: u64) -> Vec<u8> {
+    format!("xx/acme/{index:07}").into_bytes()
+}
+
+fn probe(index: u64) -> Vec<u8> {
+    format!("probe/{index}").into_bytes()
+}
+
+fn local_runtime() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    (runtime, tokio::task::LocalSet::new())
+}
+
+/// The relay: a feed of synthetic devices, pushed to each location server
+/// it is told to connect to.
+fn relay_thread(
+    certificate: CertificateDer<'static>,
+    gauge: Arc<Gauge>,
+    probes: Arc<Probes>,
+    mut commands: mpsc::UnboundedReceiver<RelayCommand>,
+) {
+    let (runtime, local) = local_runtime();
+    local.block_on(&runtime, async move {
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("root");
+        let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
+        let config = client_config(roots, limits).expect("client config");
+        let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint");
+        let feed = Feed::new();
+        {
+            let feed = feed.clone();
+            let gauge = gauge.clone();
+            spawn_local(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(5));
+                loop {
+                    tick.tick().await;
+                    gauge
+                        .cpu_ns
+                        .store(thread_cpu().as_nanos() as u64, Ordering::Relaxed);
+                    gauge
+                        .devices
+                        .store(feed.devices() as u64, Ordering::Relaxed);
+                }
+            });
+        }
+        // Each device's connect count and current session number.
+        let mut devices: Vec<(u64, u64)> = Vec::new();
+        let mut next_session = 1u64;
+        let mut next_probe = 0u64;
+        while let Some(command) = commands.recv().await {
+            match command {
+                RelayCommand::Push(address) => {
+                    let connection = endpoint
+                        .connect_with(config.clone(), address, "localhost")
+                        .expect("connect")
+                        .await
+                        .expect("connected");
+                    let options = vec![implementation_option()];
+                    let session = Session::start(connection, Role::Client, options)
+                        .await
+                        .expect("session");
+                    let feed = feed.clone();
+                    spawn_local(async move {
+                        let ended = feed.push(&session, "load").await;
+                        eprintln!("push to {address} ended: {ended:?}");
+                    });
+                }
+                RelayCommand::Fill(count) => {
+                    for index in 0..count {
+                        feed.arrived(&device(index), 1, next_session);
+                        devices.push((1, next_session));
+                        next_session += 1;
+                        if index % 10_000 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                RelayCommand::Moves {
+                    per_second,
+                    seconds,
+                    done,
+                } => {
+                    let first_probe = next_probe;
+                    let start = tokio::time::Instant::now();
+                    let mut tick = tokio::time::interval(Duration::from_millis(1));
+                    let mut moved = 0u64;
+                    let mut cursor = 0usize;
+                    let mut last_probe = start;
+                    while start.elapsed() < Duration::from_secs(seconds) {
+                        tick.tick().await;
+                        let due = per_second * start.elapsed().as_micros() as u64 / 1_000_000;
+                        while moved < due {
+                            let (count, session) = devices[cursor];
+                            let name = device(cursor as u64);
+                            feed.departed(&name, session);
+                            feed.arrived(&name, count + 1, next_session);
+                            devices[cursor] = (count + 1, next_session);
+                            next_session += 1;
+                            cursor = (cursor + 1) % devices.len();
+                            moved += 1;
+                        }
+                        if last_probe.elapsed() >= Duration::from_millis(50) {
+                            last_probe = tokio::time::Instant::now();
+                            probes
+                                .sent
+                                .lock()
+                                .unwrap()
+                                .insert(next_probe, Instant::now());
+                            feed.arrived(&probe(next_probe), 1, next_session);
+                            next_session += 1;
+                            next_probe += 1;
+                        }
+                    }
+                    let _ = done.send((first_probe, next_probe));
+                }
+            }
+        }
+    });
+}
+
+/// A location server the relay pushes to, with a probe task that waits
+/// for each probe device in turn.
+#[allow(clippy::too_many_arguments)]
+fn location_thread(
+    index: usize,
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    address: std_mpsc::Sender<(SocketAddr, SocketAddr)>,
+    gauge: Arc<Gauge>,
+    probes: Arc<Probes>,
+    mut lookups: mpsc::UnboundedReceiver<Lookups>,
+    devices: u64,
+) {
+    let (runtime, local) = local_runtime();
+    local.block_on(&runtime, async move {
+        let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
+        let config = server_config(vec![certificate.clone()], key.clone_key(), limits)
+            .expect("server config");
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).expect("endpoint");
+        let lookup_config =
+            moqt_location::lookup::server_config(vec![certificate], key).expect("lookup config");
+        let lookup_endpoint =
+            Endpoint::server(lookup_config, ([127, 0, 0, 1], 0).into()).expect("endpoint");
+        address
+            .send((
+                endpoint.local_addr().expect("address"),
+                lookup_endpoint.local_addr().expect("address"),
+            ))
+            .expect("main waits");
+        let server = LocationServer::new();
+        {
+            let server = server.clone();
+            spawn_local(async move { server.serve(endpoint).await });
+        }
+        {
+            let server = server.clone();
+            spawn_local(async move {
+                server
+                    .serve_lookups(lookup_endpoint, moqt_location::lookup::MAX_WAITING)
+                    .await
+            });
+        }
+        {
+            let server = server.clone();
+            let gauge = gauge.clone();
+            spawn_local(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(5));
+                loop {
+                    tick.tick().await;
+                    let stats = server.stats();
+                    gauge
+                        .cpu_ns
+                        .store(thread_cpu().as_nanos() as u64, Ordering::Relaxed);
+                    gauge.devices.store(stats.devices, Ordering::Relaxed);
+                    gauge.changes.store(stats.changes, Ordering::Relaxed);
+                    gauge.snapshots.store(stats.snapshots, Ordering::Relaxed);
+                    gauge
+                        .older_ignored
+                        .store(stats.older_ignored, Ordering::Relaxed);
+                }
+            });
+        }
+        {
+            let server = server.clone();
+            spawn_local(async move {
+                for number in 0.. {
+                    if server
+                        .wait_for(&probe(number), Duration::from_secs(3600))
+                        .await
+                        .is_some()
+                    {
+                        probes.found[index]
+                            .lock()
+                            .unwrap()
+                            .insert(number, Instant::now());
+                    }
+                }
+            });
+        }
+        while let Some(Lookups { count, done }) = lookups.recv().await {
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            let names: Vec<Vec<u8>> = (0..count)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    device(x % devices)
+                })
+                .collect();
+            let start = Instant::now();
+            let mut found = 0;
+            for name in &names {
+                found += usize::from(server.lookup(name).is_some());
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(found as u64, count, "every device is found");
+            let _ = done.send(elapsed);
+        }
+    });
+}
+
+fn wait_until(what: &str, limit: Duration, check: impl Fn() -> bool) -> Duration {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < limit, "{what} took longer than {limit:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    start.elapsed()
+}
+
+fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    sorted[((sorted.len() - 1) as f64 * fraction).round() as usize]
+}
+
+fn main() -> Result<(), Failure> {
+    let mut devices = 1_000_000u64;
+    let mut rates: Vec<u64> = vec![1_000, 5_000, 20_000, 50_000];
+    let mut seconds = 10u64;
+    let mut lookup_windows: Vec<usize> = vec![1, 64];
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    for pair in arguments.chunks(2) {
+        let value = pair.get(1).ok_or("missing value")?;
+        match pair[0].as_str() {
+            "--devices" => devices = value.parse()?,
+            "--rates" => rates = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--seconds" => seconds = value.parse()?,
+            "--lookup-windows" => {
+                lookup_windows = value.split(',').map(str::parse).collect::<Result<_, _>>()?
+            }
+            other => return Err(format!("unknown option {other}").into()),
+        }
+    }
+
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+    let probes = Arc::new(Probes::default());
+
+    let relay_gauge = Arc::new(Gauge::default());
+    let (relay_commands, relay_receiver) = mpsc::unbounded_channel();
+    {
+        let (certificate, gauge, probes) =
+            (certificate.clone(), relay_gauge.clone(), probes.clone());
+        std::thread::Builder::new()
+            .name("relay".into())
+            .spawn(move || relay_thread(certificate, gauge, probes, relay_receiver))?;
+    }
+
+    // 1. The relay's feed.
+    let before = rss();
+    let relay_cpu = relay_gauge.cpu();
+    relay_commands.send(RelayCommand::Fill(devices))?;
+    let filled = wait_until("filling the feed", Duration::from_secs(300), || {
+        relay_gauge.devices.load(Ordering::Relaxed) == devices
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    let feed_bytes = rss().saturating_sub(before);
+    println!(
+        "RESULT phase=feed devices={devices} seconds={:.2} relay_cpu_s={:.2} bytes_per_device={:.0}",
+        filled.as_secs_f64(),
+        (relay_gauge.cpu() - relay_cpu).as_secs_f64(),
+        feed_bytes as f64 / devices as f64
+    );
+
+    // 2. Two location servers catch up, one after the other.
+    let mut gauges = Vec::new();
+    let mut lookup_senders = Vec::new();
+    let mut lookup_addresses = Vec::new();
+    for index in 0..2 {
+        let gauge = Arc::new(Gauge::default());
+        let (lookups, lookups_receiver) = mpsc::unbounded_channel();
+        let before = rss();
+        let relay_cpu = relay_gauge.cpu();
+        let start = Instant::now();
+        let (address_tx, address_rx) = std_mpsc::channel();
+        {
+            let (certificate, key, gauge, probes) = (
+                certificate.clone(),
+                key.clone_key(),
+                gauge.clone(),
+                probes.clone(),
+            );
+            std::thread::Builder::new()
+                .name(format!("location-{index}"))
+                .spawn(move || {
+                    location_thread(
+                        index,
+                        certificate,
+                        key,
+                        address_tx,
+                        gauge,
+                        probes,
+                        lookups_receiver,
+                        devices,
+                    )
+                })?;
+        }
+        let (pushed_at, lookups_at) = address_rx.recv()?;
+        lookup_addresses.push(lookups_at);
+        relay_commands.send(RelayCommand::Push(pushed_at))?;
+        wait_until("catching up", Duration::from_secs(300), || {
+            gauge.devices.load(Ordering::Relaxed) == devices
+        });
+        let caught_up = start.elapsed();
+        std::thread::sleep(Duration::from_millis(20));
+        println!(
+            "RESULT phase=catch-up server={index} devices={devices} seconds={:.2} server_cpu_s={:.2} relay_cpu_s={:.2} rss_growth_bytes_per_device={:.0}",
+            caught_up.as_secs_f64(),
+            gauge.cpu().as_secs_f64(),
+            (relay_gauge.cpu() - relay_cpu).as_secs_f64(),
+            rss().saturating_sub(before) as f64 / devices as f64
+        );
+        gauges.push(gauge);
+        lookup_senders.push(lookups);
+    }
+
+    // 3. Devices move.
+    for per_second in rates {
+        let relay_cpu = relay_gauge.cpu();
+        let server_cpu: Vec<Duration> = gauges.iter().map(|gauge| gauge.cpu()).collect();
+        let changes: Vec<u64> = gauges
+            .iter()
+            .map(|gauge| gauge.changes.load(Ordering::Relaxed))
+            .collect();
+        let snapshots: Vec<u64> = gauges
+            .iter()
+            .map(|gauge| gauge.snapshots.load(Ordering::Relaxed))
+            .collect();
+        let (done, finished) = std_mpsc::channel();
+        relay_commands.send(RelayCommand::Moves {
+            per_second,
+            seconds,
+            done,
+        })?;
+        let (first_probe, end_probe) = finished.recv()?;
+        // Let the location servers finish what is on its way.
+        std::thread::sleep(Duration::from_secs(1));
+        let moves = per_second * seconds;
+        let relay_ns = (relay_gauge.cpu() - relay_cpu).as_nanos() as f64;
+        let mut line = format!(
+            "RESULT phase=moves per_second={per_second} seconds={seconds} moves={moves} relay_ns_per_move={:.0} relay_core_pct={:.1}",
+            relay_ns / moves as f64,
+            relay_ns / (seconds as f64 * 1e7)
+        );
+        for (index, gauge) in gauges.iter().enumerate() {
+            let applied = gauge.changes.load(Ordering::Relaxed) - changes[index];
+            let resyncs = gauge.snapshots.load(Ordering::Relaxed) - snapshots[index];
+            let cpu = (gauge.cpu() - server_cpu[index]).as_nanos() as f64;
+            let sent = probes.sent.lock().unwrap();
+            let found = probes.found[index].lock().unwrap();
+            let mut lags: Vec<f64> = (first_probe..end_probe)
+                .filter_map(|number| {
+                    let at = found.get(&number)?;
+                    Some(at.duration_since(*sent.get(&number)?).as_secs_f64() * 1000.0)
+                })
+                .collect();
+            lags.sort_by(f64::total_cmp);
+            line.push_str(&format!(
+                " s{index}_ns_per_change={:.0} s{index}_core_pct={:.1} s{index}_changes={applied} s{index}_resyncs={resyncs} s{index}_probes={}/{} s{index}_lag_ms_p50={:.2} s{index}_lag_ms_p99={:.2} s{index}_lag_ms_max={:.2}",
+                cpu / applied.max(1) as f64,
+                cpu / (seconds as f64 * 1e7),
+                lags.len(),
+                end_probe - first_probe,
+                percentile(&lags, 0.5),
+                percentile(&lags, 0.99),
+                lags.last().copied().unwrap_or(f64::NAN),
+            ));
+        }
+        println!("{line}");
+    }
+
+    // 4. Lookups.
+    let count = 1_000_000;
+    let (done, elapsed) = std_mpsc::channel();
+    lookup_senders[0].send(Lookups { count, done })?;
+    let elapsed = elapsed.recv()?;
+    println!(
+        "RESULT phase=lookups count={count} ns_per_lookup={:.0}",
+        elapsed.as_nanos() as f64 / count as f64
+    );
+
+    // 5. Lookups over the network, at location server A.
+    for window in lookup_windows {
+        let cpu_before = gauges[0].cpu();
+        let (answered, latencies) =
+            net_lookups(lookup_addresses[0], &certificate, window, devices, seconds)?;
+        let cpu = (gauges[0].cpu() - cpu_before).as_secs_f64();
+        let mut latencies = latencies;
+        latencies.sort_by(f64::total_cmp);
+        println!(
+            "RESULT phase=net-lookups window={window} seconds={seconds} lookups_per_s={:.0} server_us_per_lookup={:.2} server_core_pct={:.1} p50_us={:.0} p99_us={:.0}",
+            answered as f64 / seconds as f64,
+            cpu / answered.max(1) as f64 * 1e6,
+            cpu / seconds as f64 * 100.0,
+            percentile(&latencies, 0.5),
+            percentile(&latencies, 0.99),
+        );
+    }
+    Ok(())
+}
+
+/// Keeps `window` lookups of random devices in flight at a location server
+/// for `seconds`, on one connection, from a thread of its own. Returns the
+/// lookups answered and each one's time from asking to answer, in µs.
+fn net_lookups(
+    address: SocketAddr,
+    certificate: &CertificateDer<'static>,
+    window: usize,
+    devices: u64,
+    seconds: u64,
+) -> Result<(u64, Vec<f64>), Failure> {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone())?;
+    let config = moqt_location::lookup::client_config(roots)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into())?;
+        let asker =
+            moqt_location::lookup::LookupClient::new(endpoint, config, vec![address], "localhost");
+        // Connect, and check one answer.
+        let first = asker.lookup(&device(0), Duration::ZERO).await;
+        if !matches!(first, Ok(moqt_location::lookup::Answer::Found { .. })) {
+            return Err(format!("first lookup: {first:?}").into());
+        }
+        let stop = Instant::now() + Duration::from_secs(seconds);
+        let tasks: Vec<_> = (0..window)
+            .map(|task| {
+                let asker = asker.clone();
+                tokio::spawn(async move {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ task as u64;
+                    let mut latencies = Vec::new();
+                    while Instant::now() < stop {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let asked = Instant::now();
+                        let answer = asker.lookup(&device(x % devices), Duration::ZERO).await;
+                        if !matches!(answer, Ok(moqt_location::lookup::Answer::Found { .. })) {
+                            return Err(format!("lookup: {answer:?}"));
+                        }
+                        latencies.push(asked.elapsed().as_secs_f64() * 1e6);
+                    }
+                    Ok(latencies)
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for task in tasks {
+            all.extend(task.await??);
+        }
+        Ok((all.len() as u64, all))
+    })
+}

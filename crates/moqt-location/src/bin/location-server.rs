@@ -1,0 +1,247 @@
+//! A location server: keeps where every device is, in memory, from
+//! the location-update tracks that relays push to it. It keeps no
+//! list of relays: any relay that connects and pushes its track is known
+//! by the name in it, for as long as its session lasts.
+//!
+//! Usage: location-server --network NAME
+//!                        [--listen ADDRESS] [--lookup-listen ADDRESS]
+//!                        [--self-signed FILE] [--cert FILE --key FILE]
+//!                        [--max-waiting N] [--stats SECONDS]
+//!                        [--issuer FILE] [--reload SECONDS]
+//!                        [--expiry-margin SECONDS] [--wind-down SECONDS]
+//!                        [--renew SECONDS --renew-at ADDRESS
+//!                         --renew-name NAME]
+//!                        [--enroll-code FILE --enroll-at ADDRESS
+//!                         --enroll-name NAME --name NAME]
+//!
+//! `--network` is the network's name, required, the same for every
+//! program of one network: it ends every server's name, as in
+//! `ls1.location-server.relay-net`, and starts the lookup protocol's,
+//! `<network>-lookup-1`.
+//!
+//! `--self-signed FILE` makes a certificate for `localhost` at start and
+//! writes it to FILE in DER form, for relays to trust. `--cert` and
+//! `--key` take a certificate and a PKCS#8 key in DER form instead. When a
+//! relay's session ends, its devices are dropped, unless it has connected
+//! again meanwhile.
+//!
+//! `--lookup-listen` is where telesto and core relays ask where a device
+//! is (`moqt_location::lookup`), port 4461 by default, with the same
+//! certificate. `--max-waiting` limits the waiting lookups of one asker
+//! (10,000 by default). The table's figures are printed each stats period.
+//!
+//! `--issuer` makes the location server check roles in certificates:
+//! peers show a certificate from this issuer (DER form); only a
+//! core relay may push a location-update track, under its own name, and
+//! only telesto and core relays may look devices up.
+//!
+//! Its certificate is renewed as a relay's is ((6)): a
+//! `--cert` file written anew is taken while it runs, looked at every
+//! `--reload` seconds (10; the key written first); no connection outlives
+//! the certificate it was opened with: once renewed, relays' pushes are
+//! told GOAWAY and move make before break, lookup connections are closed
+//! at a moment no lookup waits, at random before the old certificate
+//! ends and no later than `--expiry-margin` (600 s) before; a peer whose
+//! certificate ends is asked within `--wind-down` (86,400 s) before.
+//! `--renew SECONDS` renews it over MoQT once a third of its life has
+//! passed, retrying within SECONDS, through the core relay at
+//! `--renew-at` whose certificate names `--renew-name`, on
+//! `.relay/location-server/<name>`; the new certificate is written to the
+//! `--cert` and `--key` files and taken at once. It needs `--issuer`.
+//! `--enroll-code FILE` enrolls a new location server once with a code
+//! from the provisioner, at the issuer's door at `--enroll-at`
+//! whose certificate names `--enroll-name`, as `--name`, when the `--cert`
+//! file is not there yet. It needs `--issuer`.
+
+use moqt_location::LocationServer;
+use moqt_quic::{server_config_from, transport, Credentials};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::Endpoint;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+fn main() -> Result<(), Failure> {
+    // A panic ends the program at once.
+    moqt_quic::panics::end_program();
+    let mut network_given = false;
+    let mut listen: SocketAddr = "[::]:4460".parse()?;
+    let mut lookup_listen: SocketAddr = "[::]:4461".parse()?;
+    let mut max_waiting = moqt_location::lookup::MAX_WAITING;
+    let mut self_signed = None;
+    let mut certificate_file = None;
+    let mut key_file = None;
+    let mut stats = 10u64;
+    let mut issuer = None;
+    let mut reload = 10u64;
+    let mut margin = Duration::from_secs(600);
+    let mut window = Duration::from_secs(86400);
+    let mut renew: Option<Duration> = None;
+    let mut renew_at: Option<SocketAddr> = None;
+    let mut renew_name = None;
+    let mut enroll_code = None;
+    let mut enroll_at: Option<SocketAddr> = None;
+    let mut enroll_name = None;
+    let mut name = None;
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    for pair in arguments.chunks(2) {
+        let value = pair.get(1).ok_or("missing value")?;
+        match pair[0].as_str() {
+            "--listen" => listen = value.parse()?,
+            "--network" => {
+                device_auth::set_network(value)?;
+                network_given = true;
+            }
+            "--lookup-listen" => lookup_listen = value.parse()?,
+            "--max-waiting" => max_waiting = value.parse()?,
+            "--self-signed" => self_signed = Some(value.clone()),
+            "--cert" => certificate_file = Some(value.clone()),
+            "--key" => key_file = Some(value.clone()),
+            "--stats" => stats = value.parse()?,
+            "--issuer" => issuer = Some(CertificateDer::from(std::fs::read(value)?)),
+            "--reload" => reload = value.parse()?,
+            "--expiry-margin" => margin = Duration::from_secs(value.parse()?),
+            "--wind-down" => window = Duration::from_secs(value.parse()?),
+            "--renew" => renew = Some(Duration::from_secs(value.parse()?)),
+            "--renew-at" => renew_at = Some(value.parse()?),
+            "--renew-name" => renew_name = Some(value.clone()),
+            "--enroll-code" => enroll_code = Some(value.clone()),
+            "--enroll-at" => enroll_at = Some(value.parse()?),
+            "--enroll-name" => enroll_name = Some(value.clone()),
+            "--name" => name = Some(value.clone()),
+            other => return Err(format!("unknown option {other}").into()),
+        }
+    }
+    if !network_given {
+        return Err(device_auth::NETWORK_NEEDED.into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    // A new location server enrolls once with its code.
+    if let (Some(code_file), Some(certificate), Some(key)) =
+        (&enroll_code, &certificate_file, &key_file)
+    {
+        if !std::path::Path::new(certificate).exists() {
+            let issuer = issuer.clone().ok_or("--enroll-code needs --issuer")?;
+            let at = enroll_at.ok_or("--enroll-code needs --enroll-at")?;
+            let door = enroll_name
+                .clone()
+                .ok_or("--enroll-code needs --enroll-name")?;
+            let name = name.clone().ok_or("--enroll-code needs --name")?;
+            let common_name =
+                device_auth::server_name(device_auth::ServerRole::LocationServer, &name);
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(issuer)?;
+            let code = std::fs::read_to_string(code_file)?;
+            let (certificate_der, key_der) = runtime.block_on(moqt_location::renewal::enroll(
+                at,
+                &door,
+                roots,
+                &code,
+                &common_name,
+            ))?;
+            moqt_location::renewal::write_files(
+                std::path::Path::new(certificate),
+                std::path::Path::new(key),
+                &certificate_der,
+                &key_der,
+            )?;
+            println!("enrolled with a code as {common_name}");
+        }
+    }
+
+    let (certificate, key) = match (self_signed, &certificate_file, &key_file) {
+        (Some(file), None, None) => {
+            let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+            let certificate = generated.cert.der().to_vec();
+            std::fs::write(&file, &certificate)?;
+            (certificate, generated.key_pair.serialize_der())
+        }
+        (None, Some(certificate), Some(key)) => (std::fs::read(certificate)?, std::fs::read(key)?),
+        _ => return Err("give --self-signed FILE, or --cert FILE and --key FILE".into()),
+    };
+    let credentials = Credentials::new(
+        CertificateDer::from(certificate),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+    )?;
+    let renewing = match renew {
+        Some(retry) => {
+            let issuer = issuer.clone().ok_or("--renew needs --issuer")?;
+            let to = renew_at.ok_or("--renew needs --renew-at")?;
+            let server_name = renew_name.clone().ok_or("--renew needs --renew-name")?;
+            let (Some(certificate), Some(key)) = (&certificate_file, &key_file) else {
+                return Err("--renew needs --cert and --key".into());
+            };
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(issuer.clone())?;
+            let limits = transport(8, 8, Duration::from_secs(30), None)?;
+            Some(moqt_location::renewal::Renewal {
+                credentials: credentials.clone(),
+                to,
+                server_name,
+                config: moqt_quic::client_config_from(roots, limits, &credentials)?,
+                files: Some((certificate.into(), key.into())),
+                retry,
+                issuer,
+            })
+        }
+        None => None,
+    };
+    // Each relay holds one request and one subgroup stream at a time.
+    let limits = transport(4, 4, Duration::from_secs(30), None)?;
+    let config = server_config_from(&credentials, limits, issuer.clone())?;
+    let lookup_config = moqt_location::lookup::server_config_from(&credentials, issuer.clone())?;
+
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let endpoint = Endpoint::server(config, listen)?;
+        println!("location-server listening on {}", endpoint.local_addr()?);
+        let lookups = Endpoint::server(lookup_config, lookup_listen)?;
+        println!("location-server lookups on {}", lookups.local_addr()?);
+        let server = match issuer {
+            Some(_) => LocationServer::checking(),
+            None => LocationServer::new(),
+        };
+        server.set_credentials(credentials.clone(), margin, window);
+        tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
+        {
+            let server = server.clone();
+            tokio::task::spawn_local(async move { server.serve(endpoint).await });
+        }
+        {
+            let server = server.clone();
+            tokio::task::spawn_local(
+                async move { server.serve_lookups(lookups, max_waiting).await },
+            );
+        }
+        if let (Some(certificate), Some(key)) = (certificate_file, key_file) {
+            tokio::task::spawn_local(moqt_location::renewal::take_renewed_files(
+                credentials.clone(),
+                certificate.into(),
+                key.into(),
+                reload,
+            ));
+        }
+        if let Some(renewal) = renewing {
+            println!(
+                "renewing the certificate over MoQT through {} at {}",
+                renewal.server_name, renewal.to
+            );
+            tokio::task::spawn_local(moqt_location::renewal::keep_renewed(renewal));
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(stats.max(1)));
+        loop {
+            tick.tick().await;
+            println!(
+                "{:?} reconnects={} moved={} closed_at_expiry={}",
+                server.stats(),
+                server.reconnects(),
+                server.moved(),
+                server.closed_at_expiry()
+            );
+        }
+    })
+}

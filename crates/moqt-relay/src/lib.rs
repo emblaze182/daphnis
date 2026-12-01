@@ -1,0 +1,6105 @@
+//! A MoQT relay.
+//!
+//! It accepts sessions, remembers which session announced which namespace,
+//! and passes objects from each track's publisher to its subscribers
+//! (draft section 9). It runs on one core, with all state on that core and
+//! no locks: run it inside a `tokio::task::LocalSet`.
+//!
+//! What it does:
+//!
+//! - **PUBLISH_NAMESPACE:** records the session as a publisher of the
+//!   namespace until the request ends.
+//! - **SUBSCRIBE:** the first subscriber of a track makes one SUBSCRIBE to
+//!   the publisher whose namespace matches; later subscribers join it.
+//!   Every subscriber of a track gets the same Track Alias, so an object is
+//!   rewritten once and not once per subscriber.
+//! - **Datagrams:** read, alias swapped, sent to each subscriber. Never
+//!   waits.
+//! - **Subgroup streams:** one stream per subscriber, each object checked
+//!   and passed on as it was sent. A subscriber that cannot take a stream
+//!   or its bytes at once loses that stream; the others are not delayed.
+//! - **SUBSCRIBE_NAMESPACE:** the matching namespaces now, then changes.
+//! - **A SUBSCRIBE that waits:** with RENDEZVOUS_TIMEOUT, a SUBSCRIBE for a
+//!   track nobody publishes is held until a publisher appears (10.2.6). An
+//!   idle device holds one of these for its incoming signals, and costs
+//!   nothing beyond this relay.
+//! - **PUBLISH:** a publisher offers a track without being asked. It goes
+//!   to the subscribers waiting for it and to every session that asked for
+//!   the tracks under a matching prefix. With neither, it is refused with
+//!   UNINTERESTED, so the publisher knows nobody listens.
+//! - **SUBSCRIBE_TRACKS:** the session gets a PUBLISH for every matching
+//!   track, now and as they appear.
+//! - **Stream limits per session:** every open request and every subgroup
+//!   is an open stream. `quinn` keeps an entry for every stream a peer is
+//!   allowed to open, whether it opens it or not, and keeps the receive
+//!   state of every finished stream for reuse until each allowed stream has
+//!   one. So each session starts with small limits for requests and
+//!   for subgroup streams, and each doubles when half of it is in use. A
+//!   device pays for a few streams; a server that subscribes to many
+//!   devices pays for what it holds.
+//!
+//! - **Location updates:** with a name, the relay
+//!   keeps the devices connected to it, as each names itself and its
+//!   connect count in its SETUP, and publishes their arrivals and
+//!   departures on its location-update track (`moqt-location`). It pushes
+//!   the track out to the location servers it is given; nobody can
+//!   subscribe to it here.
+//!   A device whose connect count is further ahead than the relay's clock
+//!   plus a window (10 minutes by default) is closed with UNAUTHORIZED, as
+//!   such a count would win every comparison for good.
+//!
+//! - **Device certificates:** with device checks on, a device
+//!   shows a certificate from the device issuer in the QUIC handshake,
+//!   checked by TLS; its name is the certificate's common name, and its
+//!   connect count comes from its SETUP. A session that claims a device
+//!   name in its SETUP without a certificate, or a name other than its
+//!   certificate's, is closed with UNAUTHORIZED. Reconnects are resumed
+//!   with TLS tickets, which carry the identity.
+//!   A verified device then owns the namespace of its name (`xx/acme/4711`
+//!   owns `(xx, acme, 4711)` and below), and every request it makes must
+//!   be allowed by the rules on the name tree ([`rules`]): by
+//!   default only its own namespace, so the namespace is the verified
+//!   identity (C-4); a rules file opens more, such as siblings hearing
+//!   each other. Anything else is refused with UNAUTHORIZED. When the
+//!   rules change ([`Relay::set_rules`]), every running request of a
+//!   device is checked again and ended if no longer allowed.
+//!
+//! - **Roles in certificates:** with checks on, servers show
+//!   certificates too, from the same issuer, whose name carries the role:
+//!   `l3.relay.relay-net` (`device_auth`). A relay below links up only
+//!   with a relay certificate of the name it gives, so its location lines
+//!   and its tracks moving between its links are its own; a peer must be
+//!   a core relay of its name; telesto and directors may connect; a
+//!   device is no relay, a server no device, and a session without a
+//!   certificate is closed with UNAUTHORIZED.
+//!
+//! - **The relay above:** a local relay holds one session to a
+//!   relay above it ([`Relay::connect_upstream`]). That session is the
+//!   default route: a SUBSCRIBE no local session can serve goes up,
+//!   waiting there as long as the subscriber asked; a PUBLISH is offered
+//!   up as to any session that asked for tracks; PUBLISH_NAMESPACE and
+//!   SUBSCRIBE_TRACKS of local sessions are repeated upward for as long as
+//!   they last. Nothing that came from above is sent back up. Subscriptions
+//!   merge as everywhere, so many devices asking for one track make one
+//!   subscription upward.
+//!
+//! - **Several links upward:** a relay may hold several
+//!   links ([`Relay::hold_links`], [`links`]), each a local address and a
+//!   relay above. One is active, the others stand by. When the active one
+//!   degrades by what QUIC reports and a standby looks better, or when it
+//!   breaks, the relay moves everything to another link: tracks from
+//!   above are subscribed again over it and switch at their first object
+//!   there, tracks sent up are offered over it, announcements and track
+//!   requests are repeated. A relay above that sees the same relay below
+//!   (by its name) on a new link moves what it gets from it the same way.
+//!   Nothing is lost or doubled; the old link is closed once empty. A
+//!   mobile relay keeps no standby while idle and opens one the moment a
+//!   call goes live over its link or the link degrades.
+//!
+//! - **Finding a device elsewhere:** a core relay with a
+//!   locator ([`Relay::set_locator`]) that holds a waiting subscription no
+//!   session here serves asks the location service where the track's
+//!   device is. Found at another core relay, it links to that relay (by
+//!   the name in its list of peers) and subscribes there, waiting; found
+//!   here, it keeps waiting, as the track will come from below. Requests
+//!   from a peer core relay are never passed on, so nothing loops. A relay
+//!   below gives its name when it links up, and the relay above enters
+//!   "this relay is below me" in its location feed, so the location
+//!   service finds devices at the top of their chain. Location feeds
+//!   travel over the same links: a relay asks each relay below it
+//!   for its feed and merges the lines into its own, so only core relays
+//!   push to the location servers, and a relay below holds no connection
+//!   besides its link up.
+//!
+//! - **Following a device that moves:** a track ends only
+//!   when its publisher ends it. A publisher whose session goes away
+//!   leaves its subscribers a GOING_AWAY, not TRACK_ENDED, and so does a
+//!   relay told GOING_AWAY by its source. Where the source went away,
+//!   subscribers that are a relay above or a peer are told so and look for
+//!   the track themselves; the others keep their subscription if they
+//!   asked to wait, and the track is looked for anew: above, or through
+//!   the location service at a core relay. A device that leaves this relay
+//!   and all below it is no longer waited for here: peers and relays above
+//!   waiting for it are told GOING_AWAY at once, a peer that asks for it
+//!   later too, and subscribers below are given a grace before it is
+//!   looked for again. A track we get from a peer or the relay above,
+//!   published or announced below us now, moves there make before break.
+//!
+//! - **Being found on the local network:** a named relay may
+//!   answer devices that ask for local relays by multicast
+//!   ([`Relay::answer_discovery`], [`discovery`]), and announces itself
+//!   once as it starts.
+//!
+//! - **Soft limit:** above a configured number of sessions, a new
+//!   device is told at once with GOAWAY to go to another address. It is
+//!   refused whatever it asks meanwhile, and closed with GOAWAY_TIMEOUT if
+//!   it stays. Sessions already here stay. Peer core relays,
+//!   relays below and servers with a certificate are always taken; where
+//!   certificates are not checked, a session that names nothing counts as
+//!   a device.
+//!
+//! What it leaves out, on purpose: authorization beyond the device
+//! proof and the rules, a cache, FETCH, priorities and delivery timeouts. Where it falls short of
+//! the draft:
+//!
+//! - One publisher per track: the session that announced the longest
+//!   matching namespace last, or the first to PUBLISH it. The draft wants
+//!   every matching publisher subscribed (9.5). A second PUBLISH for a
+//!   track is refused.
+//! - A PUBLISH is answered once a subscriber is ready for its objects, so
+//!   none is lost; the draft answers it first (9.5).
+//! - The Forward State cannot be changed after a subscription starts, as
+//!   REQUEST_UPDATE is refused.
+//! - A subscriber that joins while a subgroup stream is under way gets the
+//!   track from the next stream on.
+//! - An AbsoluteRange filter is refused; other filters are taken as "from
+//!   now", since there is no cache to serve earlier objects from.
+
+pub mod cores;
+pub mod discovery;
+mod fetch;
+pub mod links;
+pub mod renewal;
+pub mod rules;
+
+use bytes::Bytes;
+use links::{Health, HopRules, Link, LinkStatus, Sample};
+use moqt::message::REACH_OPTION;
+use moqt::session::{is_reserved, Close, Reach, RequestKind, Role};
+use moqt::{
+    publish_done, request_error, reset, session_error, Filter, KeyValue, Location, Message,
+    Namespace, ObjectDatagram, Parameters, RequestError, SubgroupHeader,
+};
+use moqt_quic::{
+    implementation_option, refusal, Error, Incoming, Request, RequestEnd, Session, SubgroupStream,
+    SubgroupWriter,
+};
+use rules::{Grants, Limited, RelayScopes, Rules, Serving, Want};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::task::spawn_local;
+use tokio::time::Instant;
+
+/// How long a publisher may take to answer our SUBSCRIBE, and a subscriber
+/// our PUBLISH.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tracks a SUBSCRIBE_TRACKS could not be sent, waiting to be reported.
+const BLOCKED_BACKLOG: usize = 64;
+/// How long a namespace subscriber may take to accept one message.
+const WATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Namespace changes waiting for one subscriber before it is dropped.
+const WATCH_BACKLOG: usize = 1024;
+/// Track properties a relay must understand to pass the track on (2.5.1).
+/// This relay understands none.
+const MANDATORY_PROPERTIES: std::ops::RangeInclusive<u64> = 0x4000..=0x7FFF;
+
+/// How many requests and subgroup streams one session may hold open at
+/// once, how long a SUBSCRIBE may wait for a publisher, and how many
+/// sessions the relay takes before it sends new ones elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// The request limit a session starts with.
+    pub requests_start: u32,
+    /// The request limit is never raised above this.
+    pub requests_max: u32,
+    /// The subgroup stream limit a session starts with.
+    pub streams_start: u32,
+    /// The subgroup stream limit is never raised above this.
+    pub streams_max: u32,
+    /// For a device, the request limit is never raised above this: a
+    /// device needs a waiting subscription and a few requests per call,
+    /// and each open request costs the relay about 10 KB.
+    pub device_requests_max: u32,
+    /// For a device, the subgroup stream limit is never raised above this.
+    pub device_streams_max: u32,
+    /// The longest a SUBSCRIBE is held for a publisher, whatever it asks
+    /// (10.2.6).
+    pub wait_max: Duration,
+    /// The soft limit: a new session beyond this many is sent to
+    /// `elsewhere`.
+    pub sessions_max: u64,
+    /// The session URI a GOAWAY gives a session sent elsewhere.
+    pub elsewhere: Vec<u8>,
+    /// How long a session sent elsewhere may stay before it is closed.
+    pub goaway_timeout: Duration,
+    /// How far ahead of the relay's clock a device's connect count may be.
+    pub count_ahead_max: Duration,
+    /// FETCHes served at once; more wait their turn. At 8, 3,000
+    /// devices fetching an image at once took as long as at 64, and calls
+    /// through the relay kept a p99 latency of about 1 ms against 6.
+    pub fetch_streams: u32,
+    /// Bytes of tracks kept for FETCH, in all.
+    pub cache_bytes: u64,
+    /// How long a device may take nothing of a FETCH before it is reset
+    /// with TOO_FAR_BEHIND.
+    pub fetch_patience: Duration,
+    /// How long a FETCH's write may wait before it gives back its turn:
+    /// past this it waits on the device or its network, which costs the
+    /// relay nothing.
+    pub fetch_give_back: Duration,
+    /// No session outlives a certificate it was opened with, ours or the
+    /// peer's: it is asked to reconnect no later
+    /// than this before the certificate ends, and closed when it ends.
+    pub expiry_margin: Duration,
+    /// A session whose peer's certificate is about to end is asked to
+    /// reconnect at random within this window before it ends: the peer
+    /// renews well before, and a reconnect then shows the new one.
+    pub wind_down: Duration,
+    /// Whose word says this server's clock is synchronised: only then
+    /// does the relay say its time in its SETUP.
+    pub clock: Clock,
+    /// A call outlives the end of a certificate it runs on until it ends,
+    /// at most this long: a certificate's end never cuts a
+    /// call, and this is the backstop. Also the longest an older session
+    /// left behind by a device that moved stays for its call.
+    pub longest_call: Duration,
+}
+
+pub use moqt_quic::Clock;
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            requests_start: 8,
+            requests_max: 1 << 20,
+            streams_start: 8,
+            streams_max: 1 << 20,
+            device_requests_max: 64,
+            device_streams_max: 64,
+            wait_max: Duration::MAX,
+            sessions_max: u64::MAX,
+            elsewhere: Vec::new(),
+            goaway_timeout: Duration::from_secs(10),
+            count_ahead_max: moqt_location::COUNT_AHEAD_MAX,
+            fetch_streams: 8,
+            cache_bytes: 64 << 20,
+            fetch_patience: Duration::from_secs(30),
+            fetch_give_back: Duration::from_millis(10),
+            expiry_margin: Duration::from_secs(600),
+            wind_down: Duration::from_secs(24 * 3600),
+            clock: Clock::Kernel,
+            longest_call: Duration::from_secs(4 * 3600),
+        }
+    }
+}
+
+/// How to drain a relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drain {
+    /// The session URI devices are sent to, as GOAWAY carries it.
+    pub elsewhere: Vec<u8>,
+    /// The most devices sent away in a second: below what the relays they
+    /// go to can take, as each arrives with a handshake.
+    pub per_second: u32,
+    /// How long the drain may take: devices in calls that have not ended
+    /// by then are left, and counted, for the shutdown that follows; as a
+    /// pod's grace period, after which it is killed anyway.
+    pub within: Duration,
+}
+
+/// The recommended pace for draining: a relay core takes about 4,600
+/// handshakes a second, so a thousand a second
+/// leaves room for the devices it serves already.
+pub const DRAIN_PER_SECOND: u32 = 1_000;
+
+/// What draining did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// Devices sent away that were connected when it started or came
+    /// back while it ran.
+    pub devices: u64,
+    /// Relays below still carrying tracks through the relay: they had no
+    /// other link to go to. A standby link of a relay below carries none.
+    pub relays_below: usize,
+    /// Devices still here when the time was up: in calls that had not
+    /// ended, or told to go and not gone yet.
+    pub left: u64,
+}
+
+/// What the relay has done so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Sessions open now.
+    pub sessions: u64,
+    /// Tracks known now, with a publisher or waiting for one.
+    pub tracks: u64,
+    /// Of those, the tracks whose subscribers wait for a publisher.
+    pub waiting: u64,
+    /// Namespaces announced now.
+    pub namespaces: u64,
+    pub datagrams_in: u64,
+    /// Datagrams sent, counted per subscriber.
+    pub datagrams_out: u64,
+    /// Datagrams for no known track, or that a subscriber could not take.
+    pub datagrams_dropped: u64,
+    pub streams_in: u64,
+    /// Subgroup streams opened, counted per subscriber.
+    pub streams_out: u64,
+    /// Subgroup streams a subscriber could not take, or lost for being too
+    /// far behind.
+    pub streams_dropped: u64,
+    /// New sessions sent elsewhere by the soft limit.
+    pub redirected: u64,
+    /// Devices on the location-update track now.
+    pub located: u64,
+    /// Devices that showed a valid certificate.
+    pub devices_verified: u64,
+    /// Verified devices' older sessions ended because the device connected
+    /// again with a higher connect count, and connects refused because a
+    /// session of the device with the same or a higher count is here.
+    pub devices_replaced: u64,
+    pub devices_older: u64,
+    /// Sessions closed because their certificate does not back what they
+    /// claim: none at all, a name other than their
+    /// certificate's, a role that may not do it, or a device name that is
+    /// no namespace.
+    pub devices_refused: u64,
+    /// Devices closed because their connect count was further ahead than
+    /// the relay's clock allows.
+    pub devices_ahead: u64,
+    /// Requests of verified devices the rules do not allow, refused.
+    pub requests_outside: u64,
+    /// Running requests ended because changed rules no longer allow them.
+    pub requests_revoked: u64,
+    /// Verified devices whose requests the rules check now.
+    pub devices_ruled: u64,
+    /// Hops from one link upward to another, counted when the old
+    /// link is closed.
+    pub hops: u64,
+    /// Hops whose old link still carried tracks when it was closed after
+    /// the settle time: a relay above that did not move them, as a
+    /// different relay above never does.
+    pub hops_unsettled: u64,
+    /// Objects and subgroup streams that came over both the old and the
+    /// new uplink of a track while it moved, dropped the second time.
+    pub duplicates_dropped: u64,
+    /// Tracks whose publisher went away and that were looked for anew,
+    /// their subscribers kept: a device or relay below that moved.
+    pub rerouted: u64,
+    /// Tracks taken over from a peer core relay or the relay above by a
+    /// PUBLISH below: the device moved here.
+    pub taken_over: u64,
+    /// Questions of devices looking for local relays, and the
+    /// answers sent; questions refused were too short, malformed, or over
+    /// their sender's limit.
+    pub discovery_questions: u64,
+    pub discovery_answers: u64,
+    pub discovery_refused: u64,
+    /// Devices connected now.
+    pub devices: u64,
+    /// Devices sent elsewhere by GOAWAY while the relay drains,
+    /// those connected and those arriving.
+    pub drained: u64,
+    /// Relays below whose certificate says what they may serve.
+    pub relays_scoped: u64,
+    /// Lines of their feeds outside it, dropped.
+    pub relay_lines_outside: u64,
+    /// FETCHes taken in hand, of those forwarded as they were, and
+    /// served from the cache; fills of the cache from upstream; bytes the
+    /// cache holds now; FETCHes reset because the device took nothing for
+    /// `Limits::fetch_patience`, and turns given back while a device took
+    /// nothing.
+    pub fetches: u64,
+    pub fetches_forwarded: u64,
+    pub fetch_cache_hits: u64,
+    pub fetch_fills: u64,
+    pub fetch_cache_bytes: u64,
+    pub fetches_too_slow: u64,
+    pub fetch_turns_given_back: u64,
+    /// 1 while this relay tells those below that it is cut off from the
+    /// core, and the REACH messages it sent.
+    pub cut_off: u64,
+    pub reach_sent: u64,
+    /// Sessions asked to reconnect, as a certificate they were opened with
+    /// ends, and those closed as it ended.
+    pub sent_to_reconnect: u64,
+    pub closed_at_expiry: u64,
+    /// New sessions of devices that moved make before break, their older
+    /// session kept until it carries no call.
+    pub devices_moved: u64,
+}
+
+type TrackName = (Namespace, Vec<u8>);
+
+/// Where a track stands with its publisher.
+#[derive(Debug, Clone)]
+enum Status {
+    /// Nobody publishes the track: its subscribers wait (10.2.6).
+    Waiting,
+    /// Our SUBSCRIBE is on its way.
+    Pending,
+    /// The publisher accepted, with these track properties.
+    Live(Vec<KeyValue>),
+    /// The publisher refused, or could not be asked.
+    Failed(RequestError),
+    /// The publisher ended the track.
+    Ended,
+    /// The publisher went away without ending the track, and nobody here
+    /// waits for it to appear elsewhere: subscribers are told GOING_AWAY,
+    /// so a relay that can route it anew does.
+    Gone,
+}
+
+struct Publisher {
+    session_id: u64,
+    session: Session,
+}
+
+/// One subscriber of a track.
+struct Downstream {
+    session_id: u64,
+    session: Session,
+    /// False until SUBSCRIBE_OK is written: no object may come before it.
+    live: bool,
+    /// The subscriber's Forward State (5.1).
+    forward: bool,
+    /// Subgroup streams opened for it, for PUBLISH_DONE (10.11).
+    streams: Rc<Cell<u64>>,
+    /// Told when it is taken off a track whose publisher went away: a
+    /// relay above or a peer, which looks for the track elsewhere itself.
+    evicted: Rc<Notify>,
+}
+
+struct Track {
+    name: TrackName,
+    status: watch::Sender<Status>,
+    /// Tells the track's task that the last subscriber left.
+    cancel: Rc<Notify>,
+    /// Tells a publisher that offered the track that a subscriber is ready
+    /// for its objects.
+    ready: Rc<Notify>,
+    /// The publisher's session and the alias it chose, once it accepted.
+    uplink: Option<(u64, u64)>,
+    /// The largest location seen or reported by the publisher (10.2.11).
+    largest: Option<Location>,
+    subscribers: Vec<Downstream>,
+    /// Our PUBLISH requests for this track that are not answered yet.
+    offers: u32,
+    /// The session our SUBSCRIBE for this track went to, until it is
+    /// answered and while it lasts; none while the track waits here or is
+    /// published to us.
+    source: Option<u64>,
+    /// How long the track's first subscriber asked to wait for a
+    /// publisher; none if it did not ask to wait.
+    wait: Option<Duration>,
+    /// While the track moves to another session: the new uplink,
+    /// which becomes the track's at its first object.
+    incoming: Option<(u64, u64)>,
+    /// Told when the track switched to `incoming`.
+    moving: Option<Rc<Notify>>,
+    /// The uplink the track left, still taken for objects on their way
+    /// until it is dropped; objects on it from `from` on came over the new
+    /// one already. Without `from`, the track switched before the new one
+    /// brought anything; its first object sets `from`.
+    retired: Option<Retired>,
+    /// How the track's uplink ended while the track was moving away from
+    /// it: left to the move then, and acted on if the move is undone.
+    left: Option<Left>,
+}
+
+/// How a track's uplink ended while the track moved.
+enum Left {
+    /// Its publisher went away: the track is looked for anew.
+    Gone,
+    /// The track ended there, with this status.
+    Ended(Status),
+}
+
+/// The uplink a track left when it moved.
+struct Retired {
+    uplink: (u64, u64),
+    from: Option<Location>,
+    /// The largest location passed on when the track switched: the new
+    /// uplink skips up to it, as the old one brought it already.
+    seen: Option<Location>,
+}
+
+impl Track {
+    /// What to do with an object on `uplink` at `at`: false to drop it as
+    /// one the track's new uplink brings. The first object on the incoming
+    /// uplink switches the track over to it first, in `Tracks::take`.
+    fn take(&self, uplink: (u64, u64), at: Location) -> bool {
+        match &self.retired {
+            Some(retired) if retired.uplink == uplink => retired.from.is_none_or(|from| at < from),
+            Some(retired) if self.uplink == Some(uplink) => {
+                retired.seen.is_none_or(|seen| at > seen)
+            }
+            _ => true,
+        }
+    }
+
+    /// Makes the incoming uplink the track's. Objects on the old one from
+    /// `from` on are dropped; all are taken without `from`.
+    fn switch(&mut self, from: Option<Location>) {
+        let Some(incoming) = self.incoming.take() else {
+            return;
+        };
+        if let Some(uplink) = self.uplink.replace(incoming) {
+            self.retired = Some(Retired {
+                uplink,
+                from,
+                seen: self.largest,
+            });
+        }
+        self.source = Some(incoming.0);
+        // The move went through: how the old uplink ended no longer
+        // matters.
+        self.left = None;
+        if let Some(moving) = self.moving.take() {
+            moving.notify_one();
+        }
+    }
+}
+
+/// One SUBSCRIBE_TRACKS.
+struct TrackWatcher {
+    id: u64,
+    session_id: u64,
+    session: Session,
+    prefix: Namespace,
+    /// Only tracks of this name, when it asked so.
+    name: Option<Vec<u8>>,
+    forward: bool,
+    /// Tracks we could not send it a PUBLISH for.
+    blocked: mpsc::Sender<TrackName>,
+    /// The session's grants, when it is a verified device.
+    grants: Option<GrantsWatch>,
+}
+
+impl TrackWatcher {
+    /// Whether it asked for this track.
+    fn wants(&self, name: &TrackName) -> bool {
+        self.prefix.is_prefix_of(&name.0) && self.name.as_ref().is_none_or(|only| *only == name.1)
+    }
+}
+
+/// A session to send our PUBLISH for a track to.
+struct Target {
+    session_id: u64,
+    session: Session,
+    forward: bool,
+    blocked: mpsc::Sender<TrackName>,
+    grants: Option<GrantsWatch>,
+}
+
+/// A device's grants, as they change with the rules.
+type GrantsWatch = watch::Receiver<Rc<Grants>>;
+
+/// A verified device here: its session, with the connect count it came
+/// with, and where its grants are sent when the rules change.
+struct Ruled {
+    session_id: u64,
+    session: Session,
+    connect_count: u64,
+    grants: watch::Sender<Rc<Grants>>,
+}
+
+/// What one request asks for, checked again whenever the rules change.
+struct Guard {
+    grants: Option<GrantsWatch>,
+    want: Option<Want>,
+}
+
+impl Guard {
+    fn new(grants: Option<GrantsWatch>, want: Option<Want>) -> Guard {
+        Guard { grants, want }
+    }
+
+    fn allowed_now(&self) -> bool {
+        match (&self.grants, &self.want) {
+            (Some(grants), Some(want)) => grants.borrow().allows(want),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// Resolves once the rules no longer allow the request; never for a
+    /// session that is not checked.
+    async fn lost(&mut self) {
+        let Guard {
+            grants: Some(grants),
+            want: Some(want),
+        } = self
+        else {
+            return std::future::pending().await;
+        };
+        loop {
+            if grants.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            if !grants.borrow().allows(want) {
+                return;
+            }
+        }
+    }
+}
+
+enum NamespaceChange {
+    Published(Namespace),
+    Withdrawn(Namespace),
+}
+
+/// One SUBSCRIBE_NAMESPACE.
+struct Watcher {
+    id: u64,
+    session_id: u64,
+    prefix: Namespace,
+    changes: mpsc::Sender<NamespaceChange>,
+}
+
+/// The tracks whose subscribers wait for a publisher, in the order that
+/// puts the tracks of a namespace and all below it together, and how many
+/// wait in each namespace, by a hash of the namespace as a device name
+/// (`xx/acme/4711`), so a device that leaves is checked without a search.
+/// Two names with one hash only cost a search, which compares names.
+#[derive(Default)]
+struct Waiting {
+    tracks: BTreeSet<TrackName>,
+    devices: HashMap<u64, u32>,
+}
+
+impl Waiting {
+    /// The hash of a device name given as its fields, the same as of the
+    /// name with its `/`.
+    fn device<'a>(fields: impl Iterator<Item = &'a [u8]>) -> u64 {
+        use std::hash::Hasher;
+        let mut hasher = std::hash::DefaultHasher::new();
+        for (index, field) in fields.enumerate() {
+            if index > 0 {
+                hasher.write(b"/");
+            }
+            hasher.write(field);
+        }
+        hasher.finish()
+    }
+
+    fn of(namespace: &Namespace) -> u64 {
+        Waiting::device(namespace.fields().iter().map(Vec::as_slice))
+    }
+
+    fn insert(&mut self, name: TrackName) -> bool {
+        let device = Waiting::of(&name.0);
+        let new = self.tracks.insert(name);
+        if new {
+            *self.devices.entry(device).or_default() += 1;
+        }
+        new
+    }
+
+    fn remove(&mut self, name: &TrackName) -> bool {
+        let removed = self.tracks.remove(name);
+        if removed {
+            let device = Waiting::of(&name.0);
+            if let Some(count) = self.devices.get_mut(&device) {
+                *count -= 1;
+                if *count == 0 {
+                    self.devices.remove(&device);
+                }
+            }
+        }
+        removed
+    }
+
+    fn contains(&self, name: &TrackName) -> bool {
+        self.tracks.contains(name)
+    }
+
+    fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &TrackName> {
+        self.tracks.iter()
+    }
+
+    /// The tracks under a namespace.
+    fn under<'a>(&'a self, namespace: &'a Namespace) -> impl Iterator<Item = &'a TrackName> {
+        let from = (namespace.clone(), Vec::new());
+        self.tracks
+            .range(from..)
+            .take_while(move |(waiting, _)| namespace.is_prefix_of(waiting))
+    }
+
+    /// Whether tracks may wait in the namespace that is this device's
+    /// name.
+    fn for_device(&self, device: &[u8]) -> bool {
+        let hash = Waiting::device(device.split(|&byte| byte == b'/'));
+        self.devices.contains_key(&hash)
+    }
+}
+
+/// What a session has on the tracks: the tracks it carries, as
+/// their source or a subscriber, and how many of them run live over it,
+/// either way: calls, as opposed to subscriptions that only wait.
+#[derive(Default)]
+struct Load {
+    tracks: HashSet<u64>,
+    live: u32,
+}
+
+/// The sessions on one track: those it is carried over, and those it runs
+/// live over.
+#[derive(Default, PartialEq, Debug)]
+struct Footprint {
+    carried: Vec<u64>,
+    live: Vec<u64>,
+}
+
+impl Footprint {
+    fn of(track: &Track) -> Footprint {
+        let mut carried: Vec<u64> = track.source.into_iter().collect();
+        let mut live = Vec::new();
+        if let Some((publisher, _)) = track.uplink {
+            live.push(publisher);
+            live.extend(track.source);
+        }
+        for subscriber in &track.subscribers {
+            carried.push(subscriber.session_id);
+            if subscriber.live {
+                live.push(subscriber.session_id);
+            }
+        }
+        carried.sort_unstable();
+        carried.dedup();
+        live.sort_unstable();
+        live.dedup();
+        Footprint { carried, live }
+    }
+}
+
+/// Every session's load, kept as tracks change, so nothing ever scans the
+/// tracks to learn it.
+#[derive(Default)]
+struct Ledger {
+    sessions: HashMap<u64, Load>,
+    /// The sessions live tracks run over now: as many as the calls.
+    in_calls: HashSet<u64>,
+}
+
+impl Ledger {
+    fn apply(&mut self, id: u64, before: &Footprint, after: &Footprint) {
+        for session in &before.carried {
+            if after.carried.binary_search(session).is_err() {
+                self.sessions
+                    .entry(*session)
+                    .or_default()
+                    .tracks
+                    .remove(&id);
+            }
+        }
+        for session in &after.carried {
+            if before.carried.binary_search(session).is_err() {
+                self.sessions.entry(*session).or_default().tracks.insert(id);
+            }
+        }
+        for session in &before.live {
+            if after.live.binary_search(session).is_err() {
+                let load = self.sessions.entry(*session).or_default();
+                load.live -= 1;
+                if load.live == 0 {
+                    self.in_calls.remove(session);
+                }
+            }
+        }
+        for session in &after.live {
+            if before.live.binary_search(session).is_err() {
+                let load = self.sessions.entry(*session).or_default();
+                load.live += 1;
+                if load.live == 1 {
+                    self.in_calls.insert(*session);
+                }
+            }
+        }
+        for session in before.carried.iter().chain(&before.live) {
+            let idle = self
+                .sessions
+                .get(session)
+                .is_some_and(|load| load.tracks.is_empty() && load.live == 0);
+            if idle {
+                self.sessions.remove(session);
+            }
+        }
+    }
+
+    fn carries(&self, session_id: u64) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|load| !load.tracks.is_empty())
+    }
+
+    fn in_call(&self, session_id: u64) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|load| load.live > 0)
+    }
+
+    /// The tracks a session carries.
+    fn tracks_of(&self, session_id: u64) -> Vec<u64> {
+        self.sessions
+            .get(&session_id)
+            .map(|load| load.tracks.iter().copied().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// The tracks, with the ledger of what each session has on them. A track
+/// is changed only through `get_mut`, whose guard brings the ledger up to
+/// date when it is dropped.
+#[derive(Default)]
+struct Tracks {
+    map: HashMap<u64, Track>,
+    ledger: Ledger,
+}
+
+impl Tracks {
+    fn get(&self, id: &u64) -> Option<&Track> {
+        self.map.get(id)
+    }
+
+    fn get_mut(&mut self, id: &u64) -> Option<TrackMut<'_>> {
+        let before = Footprint::of(self.map.get(id)?);
+        Some(TrackMut {
+            id: *id,
+            tracks: self,
+            before,
+        })
+    }
+
+    fn insert(&mut self, id: u64, track: Track) {
+        let after = Footprint::of(&track);
+        self.map.insert(id, track);
+        self.ledger.apply(id, &Footprint::default(), &after);
+        self.verify();
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<Track> {
+        let track = self.map.remove(id)?;
+        self.ledger
+            .apply(*id, &Footprint::of(&track), &Footprint::default());
+        self.verify();
+        Some(track)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Track)> {
+        self.map.iter()
+    }
+
+    /// Takes or drops an object at `at` on `uplink` (`Track::take`), the
+    /// first on the track's incoming uplink switching it over; gives the
+    /// track to pass the object on. The track's source, uplink and
+    /// subscribers must not be changed through it.
+    fn take(&mut self, id: u64, uplink: (u64, u64), at: Location) -> Option<(bool, &mut Track)> {
+        // One lookup per object; the ledger is brought up to date by hand
+        // in the rare case that the object switches the track over.
+        let track = self.map.get_mut(&id)?;
+        if track.incoming == Some(uplink) {
+            let before = Footprint::of(track);
+            track.switch(Some(at));
+            let after = Footprint::of(track);
+            if after != before {
+                self.ledger.apply(id, &before, &after);
+            }
+        }
+        // A track that switched before its new uplink brought anything
+        // (`QUIET_SWITCH`): the first object there tells where the old one
+        // stops, as at a switch.
+        if let Some(retired) = &mut track.retired {
+            if retired.from.is_none() && track.uplink == Some(uplink) {
+                retired.from = Some(at);
+                retired.seen = track.largest;
+            }
+        }
+        Some((track.take(uplink, at), track))
+    }
+
+    /// Raises the largest location the track has seen.
+    fn saw(&mut self, id: u64, at: Location) {
+        if let Some(track) = self.map.get_mut(&id) {
+            if track.largest < Some(at) {
+                track.largest = Some(at);
+            }
+        }
+    }
+
+    /// In debug builds, as in tests and the chaos test, the ledger is
+    /// checked against the tracks after every change.
+    fn verify(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let mut expected = Ledger::default();
+            for (id, track) in &self.map {
+                expected.apply(*id, &Footprint::default(), &Footprint::of(track));
+            }
+            let view = |ledger: &Ledger| -> BTreeMap<u64, (BTreeSet<u64>, u32)> {
+                ledger
+                    .sessions
+                    .iter()
+                    .map(|(session, load)| {
+                        (*session, (load.tracks.iter().copied().collect(), load.live))
+                    })
+                    .collect()
+            };
+            assert_eq!(view(&self.ledger), view(&expected), "the ledger lost track");
+            assert_eq!(
+                self.ledger.in_calls, expected.in_calls,
+                "the ledger lost a call"
+            );
+        }
+    }
+}
+
+/// A track being changed; the ledger follows when it is dropped.
+struct TrackMut<'a> {
+    id: u64,
+    tracks: &'a mut Tracks,
+    before: Footprint,
+}
+
+impl std::ops::Deref for TrackMut<'_> {
+    type Target = Track;
+    fn deref(&self) -> &Track {
+        self.tracks
+            .map
+            .get(&self.id)
+            .expect("a guarded track stays")
+    }
+}
+
+impl std::ops::DerefMut for TrackMut<'_> {
+    fn deref_mut(&mut self) -> &mut Track {
+        self.tracks
+            .map
+            .get_mut(&self.id)
+            .expect("a guarded track stays")
+    }
+}
+
+impl Drop for TrackMut<'_> {
+    fn drop(&mut self) {
+        let after = Footprint::of(self);
+        if after != self.before {
+            self.tracks.ledger.apply(self.id, &self.before, &after);
+        }
+        self.tracks.verify();
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    /// Who announced which namespace, the latest last.
+    published: BTreeMap<Namespace, Vec<Publisher>>,
+    tracks: Tracks,
+    by_name: HashMap<TrackName, u64>,
+    /// (publisher session, its Track Alias) to our track.
+    uplinks: HashMap<(u64, u64), u64>,
+    /// The tracks whose subscribers wait for a publisher.
+    waiting: Waiting,
+    watchers: Vec<Watcher>,
+    track_watchers: Vec<TrackWatcher>,
+}
+
+impl State {
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// The publisher for a namespace: the longest announced prefix of it,
+    /// and among its announcers the latest.
+    fn publisher_for(&self, namespace: &Namespace) -> Option<(u64, Session)> {
+        let fields = namespace.fields();
+        (1..=fields.len()).rev().find_map(|length| {
+            let prefix = Namespace(fields[..length].to_vec());
+            let publisher = self.published.get(&prefix)?.last()?;
+            Some((publisher.session_id, publisher.session.clone()))
+        })
+    }
+
+    fn remove_track(&mut self, id: u64) -> Option<Track> {
+        let track = self.tracks.remove(&id)?;
+        self.by_name.remove(&track.name);
+        self.waiting.remove(&track.name);
+        let retired = track.retired.as_ref().map(|retired| retired.uplink);
+        for uplink in [track.uplink, track.incoming, retired]
+            .into_iter()
+            .flatten()
+        {
+            self.uplinks.remove(&uplink);
+        }
+        Some(track)
+    }
+
+    fn add_track(&mut self, name: TrackName, status: Status) -> u64 {
+        let id = self.next_id();
+        self.by_name.insert(name.clone(), id);
+        self.tracks.insert(
+            id,
+            Track {
+                name,
+                status: watch::channel(status).0,
+                cancel: Rc::new(Notify::new()),
+                ready: Rc::new(Notify::new()),
+                uplink: None,
+                largest: None,
+                subscribers: Vec::new(),
+                offers: 0,
+                source: None,
+                wait: None,
+                incoming: None,
+                moving: None,
+                retired: None,
+                left: None,
+            },
+        );
+        id
+    }
+
+    /// The sessions that asked for the tracks of this namespace with
+    /// SUBSCRIBE_TRACKS, without the track's publisher and without those
+    /// that are subscribed already (6.1).
+    fn targets(&self, track_id: u64, publisher_id: u64) -> Vec<Target> {
+        let Some(track) = self.tracks.get(&track_id) else {
+            return Vec::new();
+        };
+        self.track_watchers
+            .iter()
+            .filter(|watcher| {
+                watcher.session_id != publisher_id
+                    && watcher.wants(&track.name)
+                    && !track
+                        .subscribers
+                        .iter()
+                        .any(|subscriber| subscriber.session_id == watcher.session_id)
+            })
+            .map(|watcher| Target {
+                session_id: watcher.session_id,
+                session: watcher.session.clone(),
+                forward: watcher.forward,
+                blocked: watcher.blocked.clone(),
+                grants: watcher.grants.clone(),
+            })
+            .collect()
+    }
+
+    /// Tells the namespace subscribers whose prefix matches. One that
+    /// cannot take the change is dropped, and its task resets its stream.
+    fn notify(&mut self, namespace: &Namespace, published: bool) {
+        self.watchers.retain(|watcher| {
+            let Some(suffix) = namespace.suffix_after(&watcher.prefix) else {
+                return true;
+            };
+            let change = if published {
+                NamespaceChange::Published(suffix)
+            } else {
+                NamespaceChange::Withdrawn(suffix)
+            };
+            watcher.changes.try_send(change).is_ok()
+        });
+    }
+}
+
+/// How a core relay finds a device that is not here: the location
+/// service, and the other core relays by name.
+pub struct Locator {
+    pub lookups: moqt_location::lookup::LookupClient,
+    /// The other core relays' addresses, by the names the location service
+    /// gives.
+    pub peers: HashMap<String, SocketAddr>,
+    /// The endpoint and configuration links to peers are made with.
+    pub endpoint: quinn::Endpoint,
+    pub config: quinn::ClientConfig,
+    /// The name every peer is reached by where certificates are not
+    /// checked. Where they are, each peer is reached by its own
+    /// name as a core relay, `c2.core-relay.relay-net`, and its
+    /// certificate must name it so.
+    pub server_name: String,
+}
+
+/// A flag others can wait on.
+struct Flag(watch::Sender<bool>);
+
+impl Default for Flag {
+    fn default() -> Flag {
+        Flag(watch::channel(false).0)
+    }
+}
+
+/// A counter others can wait on for a change.
+struct Changes(watch::Sender<u64>);
+
+impl Default for Changes {
+    fn default() -> Changes {
+        Changes(watch::channel(0).0)
+    }
+}
+
+impl Changes {
+    fn bump(&self) {
+        self.0.send_modify(|count| *count += 1);
+    }
+}
+
+/// One link the relay holds.
+struct LinkSlot {
+    name: String,
+    session: Option<(u64, Session)>,
+    health: Health,
+    /// When the relay last hopped away from it.
+    left: Option<tokio::time::Instant>,
+}
+
+/// The relay's location-update track.
+struct Locations {
+    feed: moqt_location::Feed,
+    name: String,
+}
+
+#[derive(Default)]
+struct Hub {
+    limits: Limits,
+    locations: Option<Locations>,
+    /// Devices must show a certificate; the endpoint's TLS
+    /// configuration checks it.
+    checking: bool,
+    /// The session to the relay above, if any: its number and the session.
+    upstream: RefCell<Option<(u64, Session)>>,
+    /// Counts changes of the relay above, so announcements and track
+    /// requests are repeated to a new session after a break.
+    upstream_changes: Changes,
+    /// Our links upward, the active one and standby: their
+    /// sessions are the relay above; nothing they ask for goes back up.
+    link_sessions: RefCell<HashSet<u64>>,
+    /// The links the relay holds, if given several.
+    links: RefCell<Vec<LinkSlot>>,
+    /// Hops between links so far.
+    hops: Cell<u64>,
+    hops_unsettled: Cell<u64>,
+    /// A hop is under way.
+    hopping: Cell<bool>,
+    /// A mobile relay wants a standby link now: calls run over the active
+    /// link, or it degrades.
+    standby_wanted: Flag,
+    /// The rules for hopping between links, and for moving tracks.
+    hop_rules: RefCell<Rc<HopRules>>,
+    /// The relays below by session, by the name they gave: two sessions of
+    /// one relay are its links, and a track may move from one to the other.
+    relay_names: RefCell<HashMap<u64, Vec<u8>>>,
+    /// Servers' sessions by the one renewal path each may use under
+    /// `.relay`.
+    renewal_paths: RefCell<HashMap<u64, Namespace>>,
+    /// How a core relay finds devices elsewhere, if it does.
+    locator: RefCell<Option<Rc<Locator>>>,
+    /// Sessions to peer core relays, by name.
+    peers: RefCell<HashMap<String, (u64, Session)>>,
+    /// Sessions that are peer core relays, either way: their requests are
+    /// never passed on.
+    peer_sessions: RefCell<HashSet<u64>>,
+    /// One link to each peer is made at a time; peers are linked to
+    /// side by side, so one that does not answer holds up no other.
+    peer_connecting: RefCell<HashMap<String, Rc<tokio::sync::Mutex<()>>>>,
+    /// The feeds of relays below, by their session and the Track Alias
+    /// they chose: subgroup streams of these go to the task that merges
+    /// them, not to subscribers.
+    intakes: RefCell<HashMap<(u64, u64), mpsc::Sender<SubgroupStream>>>,
+    state: RefCell<State>,
+    sessions: Cell<u64>,
+    datagrams_in: Cell<u64>,
+    datagrams_out: Cell<u64>,
+    datagrams_dropped: Cell<u64>,
+    streams_in: Cell<u64>,
+    streams_out: Cell<u64>,
+    streams_dropped: Cell<u64>,
+    redirected: Cell<u64>,
+    devices_verified: Cell<u64>,
+    devices_replaced: Cell<u64>,
+    devices_older: Cell<u64>,
+    devices_refused: Cell<u64>,
+    devices_ahead: Cell<u64>,
+    requests_outside: Cell<u64>,
+    requests_revoked: Cell<u64>,
+    duplicates_dropped: Cell<u64>,
+    rerouted: Cell<u64>,
+    taken_over: Cell<u64>,
+    /// Questions and answers of devices looking for local relays.
+    discovery: Rc<discovery::Counters>,
+    /// Set once the relay shuts down.
+    stopped: Flag,
+    /// Device sessions now, and relays below by their sessions: draining
+    /// sends them elsewhere.
+    devices: RefCell<HashMap<u64, Session>>,
+    relays_below: RefCell<HashMap<u64, Session>>,
+    /// While the relay drains: where devices are sent.
+    draining: RefCell<Option<Vec<u8>>>,
+    drained: Cell<u64>,
+    /// Tasks that run in the background, aborted when the relay shuts
+    /// down: pushes to location servers, links, discovery, lookups.
+    background: RefCell<Vec<tokio::task::AbortHandle>>,
+    /// The rules on the name tree.
+    rules: RefCell<Rc<Rules>>,
+    /// Each verified device's session, by its name: one per device,
+    /// with its grants, which change with the rules.
+    ruled: RefCell<HashMap<Rc<Namespace>, Ruled>>,
+    /// The file that narrows what relays below may serve.
+    relay_scopes: RefCell<Rc<RelayScopes>>,
+    /// Each relay below whose certificate was checked: what it may serve,
+    /// as its requests and its feed see it.
+    scoped: RefCell<HashMap<u64, Scoped>>,
+    /// Lines of a relay below's feed outside what it may serve, dropped.
+    relay_lines_outside: Cell<u64>,
+    /// Tracks kept for FETCH.
+    cache: RefCell<fetch::Cache>,
+    /// Turns to serve a FETCH, `Limits::fetch_streams` of them, made at
+    /// first use.
+    fetch_turns: std::cell::OnceCell<std::sync::Arc<tokio::sync::Semaphore>>,
+    fetches: Cell<u64>,
+    fetches_forwarded: Cell<u64>,
+    fetch_cache_hits: Cell<u64>,
+    fetch_fills: Cell<u64>,
+    fetch_cache_bytes: Cell<u64>,
+    fetches_too_slow: Cell<u64>,
+    fetch_turns_given_back: Cell<u64>,
+    /// Sessions below that asked to hear whether we reach the core, and
+    /// what we told them.
+    reach_below: RefCell<HashMap<u64, Session>>,
+    reach: RefCell<ReachState>,
+    reach_sent: Cell<u64>,
+    /// The relay's own certificate, swapped when renewed.
+    credentials: RefCell<Option<moqt_quic::Credentials>>,
+    /// This core's part of the server's register of verified devices,
+    /// when the server runs a relay per core.
+    register: RefCell<Option<cores::CoreRegister>>,
+    sent_to_reconnect: Cell<u64>,
+    closed_at_expiry: Cell<u64>,
+    /// For times picked at random.
+    random: Cell<u64>,
+    /// Verified devices' sessions, by session: a device that moves make
+    /// before break has two for a moment, siblings as a relay's links are.
+    device_names: RefCell<HashMap<u64, Rc<Namespace>>>,
+    /// Older sessions left behind by devices that moved.
+    devices_moved: Cell<u64>,
+}
+
+/// Whole milliseconds, as REACH carries them.
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether the path up reaches the core, and what the relay told below.
+#[derive(Default)]
+struct ReachState {
+    /// We told below that we are cut off.
+    told_cut: bool,
+    /// When what we told last changed.
+    told_at: Option<tokio::time::Instant>,
+    /// The path up has been broken since then, counted from the break.
+    broken_since: Option<tokio::time::Instant>,
+    /// The path up has been good since then.
+    good_since: Option<tokio::time::Instant>,
+}
+
+/// A relay below whose certificate was checked.
+struct Scoped {
+    name: String,
+    session: Session,
+    certificate: Serving,
+    limited: watch::Sender<Rc<Limited>>,
+    grants: watch::Sender<Rc<Grants>>,
+}
+
+fn add(counter: &Cell<u64>, count: u64) {
+    counter.set(counter.get() + count);
+}
+
+/// The relay. Clones are handles to the same relay.
+#[derive(Clone, Default)]
+pub struct Relay {
+    hub: Rc<Hub>,
+}
+
+impl Relay {
+    pub fn new() -> Relay {
+        Relay::default()
+    }
+
+    pub fn with_limits(limits: Limits) -> Relay {
+        Relay {
+            hub: Rc::new(Hub {
+                limits,
+                ..Hub::default()
+            }),
+        }
+    }
+
+    /// This relay is one core of a server with several: `register`
+    /// is its part of the server's register of verified devices, so a
+    /// device that connects again on another core ends its session here,
+    /// and one older than its session there is refused. Must be called
+    /// inside a `tokio::task::LocalSet`.
+    pub fn set_register(&self, mut register: cores::CoreRegister) {
+        if let Some(endings) = register.take_endings() {
+            let task = spawn_local(end_for_other_cores(self.hub.clone(), endings));
+            self.hub.background.borrow_mut().push(task.abort_handle());
+        }
+        *self.hub.register.borrow_mut() = Some(register);
+    }
+
+    /// The certificate this relay shows, as its TLS configurations show
+    /// it (`moqt_quic::server_config_from`): sessions opened with it are
+    /// wound down before it ends, and once it is swapped for a newer one,
+    /// at random over the time the old one has left.
+    pub fn set_credentials(&self, credentials: moqt_quic::Credentials) {
+        *self.hub.credentials.borrow_mut() = Some(credentials);
+    }
+
+    /// A relay that publishes its devices' arrivals and departures on its
+    /// location-update track, under its name.
+    pub fn with_locations(limits: Limits, name: &str) -> Relay {
+        Relay {
+            hub: Rc::new(Hub {
+                limits,
+                locations: Some(Locations {
+                    feed: moqt_location::Feed::new(),
+                    name: name.to_string(),
+                }),
+                ..Hub::default()
+            }),
+        }
+        .following_departures()
+    }
+
+    /// Tracks waiting here for a device that left are looked for anew.
+    fn following_departures(self) -> Relay {
+        if let Some(locations) = &self.hub.locations {
+            let hub = Rc::downgrade(&self.hub);
+            locations.feed.on_departure(move |device| {
+                if let Some(hub) = hub.upgrade() {
+                    hub.device_left(device);
+                }
+            });
+        }
+        self
+    }
+
+    /// A relay that publishes its devices' locations under its name, and
+    /// takes a session as a device only with a certificate. Its
+    /// endpoint must use `moqt_quic::device_server_config`, which checks
+    /// the certificate against the device issuer.
+    pub fn with_device_certificates(limits: Limits, name: &str) -> Relay {
+        Relay {
+            hub: Rc::new(Hub {
+                limits,
+                locations: Some(Locations {
+                    feed: moqt_location::Feed::new(),
+                    name: name.to_string(),
+                }),
+                checking: true,
+                ..Hub::default()
+            }),
+        }
+        .following_departures()
+    }
+
+    /// Pushes the location-update track to each location server, through
+    /// `endpoint` with `config`, connecting again whenever a push ends.
+    /// Does nothing for a relay without a name. Must run inside
+    /// a `tokio::task::LocalSet`.
+    pub fn push_locations(
+        &self,
+        endpoint: quinn::Endpoint,
+        config: quinn::ClientConfig,
+        servers: &[SocketAddr],
+        server_name: &str,
+    ) {
+        let Some(locations) = &self.hub.locations else {
+            return;
+        };
+        // Each core of a server with several pushes its own.
+        let core = self
+            .hub
+            .register
+            .borrow()
+            .as_ref()
+            .map(cores::CoreRegister::core);
+        for &address in servers {
+            self.hub.keep(spawn_local(moqt_location::push_to(
+                locations.feed.clone(),
+                locations.name.clone(),
+                core,
+                endpoint.clone(),
+                config.clone(),
+                address,
+                server_name.to_string(),
+            )));
+        }
+    }
+
+    /// Pushes the location-update track on one established session to a
+    /// location server, until it ends.
+    pub async fn push_locations_on(&self, session: &Session) -> Result<(), Error> {
+        match &self.hub.locations {
+            Some(locations) => locations.feed.push(session, &locations.name).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Replaces the rules on the name tree. Every verified device
+    /// gets its grants again, and each of its running requests that the
+    /// new rules no longer allow is ended. Returns the devices updated.
+    pub fn set_rules(&self, rules: Rules) -> usize {
+        let hub = &self.hub;
+        *hub.rules.borrow_mut() = Rc::new(rules);
+        let rules = hub.rules.borrow().clone();
+        let ruled = hub.ruled.borrow();
+        for (device, ruled) in ruled.iter() {
+            ruled.grants.send_replace(Rc::new(rules.grants(device)));
+        }
+        ruled.len()
+    }
+
+    /// Replaces the file that narrows what relays below may serve. A relay below whose limits the new file takes anything away
+    /// from is closed: it links up again at once, and what it holds is
+    /// checked afresh. One the file only widens again keeps its session.
+    /// Returns the relays closed.
+    pub fn set_relay_scopes(&self, scopes: RelayScopes) -> usize {
+        let hub = &self.hub;
+        *hub.relay_scopes.borrow_mut() = Rc::new(scopes);
+        let scopes = hub.relay_scopes.borrow().clone();
+        let mut closed = 0;
+        for scoped in hub.scoped.borrow().values() {
+            let new = scopes.limit(&scoped.name, scoped.certificate.clone());
+            let old = scoped.limited.borrow().clone();
+            if *old == new {
+                continue;
+            }
+            let narrowed = match (&old.file, &new.file) {
+                (_, None) => false,
+                (None, Some(file)) => !scoped.certificate.within(file),
+                (Some(old), Some(file)) => !old.within(file),
+            };
+            if narrowed {
+                scoped
+                    .session
+                    .close(session_error::UNAUTHORIZED, "what it may serve narrowed");
+                closed += 1;
+            } else {
+                scoped.grants.send_replace(Rc::new(new.grants()));
+                scoped.limited.send_replace(Rc::new(new));
+            }
+        }
+        closed
+    }
+
+    /// Opens the session to the relay above and serves it until it
+    /// ends: subscriptions no local session can serve go up, publications
+    /// and announcements are repeated up, and what comes down is passed on.
+    /// Returns when the session ends; connecting again is the caller's.
+    /// Must run inside a `tokio::task::LocalSet`.
+    pub async fn connect_upstream(
+        &self,
+        endpoint: &quinn::Endpoint,
+        config: quinn::ClientConfig,
+        address: SocketAddr,
+        server_name: &str,
+    ) -> Result<(), Error> {
+        let connection = endpoint
+            .connect_with(config, address, server_name)
+            .map_err(|error| Error::Closed(error.to_string()))?
+            .await
+            .map_err(|error| Error::Closed(error.to_string()))?;
+        if self.hub.checking && !is_server(&connection, server_name, ABOVE) {
+            connection.close(0u32.into(), b"not the relay named");
+            return Err(Error::Closed("not the relay named".to_string()));
+        }
+        let mut options = vec![implementation_option()];
+        // Named, it tells the relay above who it is, which enters it as a
+        // relay below in its location feed.
+        if let Some(locations) = &self.hub.locations {
+            let count = moqt_location::next_connect_count(0);
+            options.extend(moqt_location::relay_options(
+                locations.name.as_bytes(),
+                count,
+            ));
+        }
+        let session = Session::start(connection, Role::Client, options).await?;
+        let hub = &self.hub;
+        let session_id = hub.state.borrow_mut().next_id();
+        hub.link_sessions.borrow_mut().insert(session_id);
+        hub.activate(session_id, &session);
+        run_session(hub, session_id, &session, None, false).await;
+        hub.link_lost(session_id);
+        Ok(())
+    }
+
+    /// Holds several links upward, each connected again
+    /// whenever it drops: the first up becomes the relay above, the others
+    /// stand by, and the relay hops between them by `rules`
+    /// ([`links`]). Must run inside a `tokio::task::LocalSet`.
+    pub fn hold_links(&self, links: Vec<Link>, rules: HopRules) {
+        let hub = &self.hub;
+        let rules = Rc::new(rules);
+        *hub.hop_rules.borrow_mut() = rules.clone();
+        *hub.links.borrow_mut() = links
+            .iter()
+            .map(|link| LinkSlot {
+                name: link.name.clone(),
+                session: None,
+                health: Health::default(),
+                left: None,
+            })
+            .collect();
+        for (index, link) in links.into_iter().enumerate() {
+            hub.keep(spawn_local(hold_link(
+                hub.clone(),
+                index,
+                link,
+                rules.clone(),
+            )));
+        }
+        hub.keep(spawn_local(judge_links(hub.clone(), rules)));
+    }
+
+    /// The links held, as the relay sees them now.
+    pub fn links(&self) -> Vec<LinkStatus> {
+        let active = self.hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        self.hub
+            .links
+            .borrow()
+            .iter()
+            .map(|slot| LinkStatus {
+                name: slot.name.clone(),
+                up: slot.session.is_some(),
+                active: slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(*id) == active),
+                rtt: slot.health.rtt,
+                min_rtt: slot.health.min_rtt,
+                loss: slot.health.loss,
+                degrading: slot.health.degrading,
+            })
+            .collect()
+    }
+
+    /// Hops to the link named, make before break, whatever its health, as
+    /// for draining a path. Returns false if it is not up, or a hop is
+    /// under way.
+    pub fn hop_to(&self, name: &str) -> bool {
+        let hub = &self.hub;
+        let to = hub
+            .links
+            .borrow()
+            .iter()
+            .find(|slot| slot.name == name)
+            .and_then(|slot| slot.session.clone())
+            // Closed, and its link loop has not noticed yet.
+            .filter(|(_, session)| session.connection().close_reason().is_none());
+        let Some(to) = to else {
+            return false;
+        };
+        if hub.hopping.get() {
+            return false;
+        }
+        hub.hopping.set(true);
+        let settle = hub.hop_rules.borrow().settle;
+        spawn_local(hub.clone().hop(to, settle));
+        true
+    }
+
+    /// Answers devices on the local network that ask for local relays,
+    /// with this relay's QUIC `port` and its name, on each of the
+    /// networks given, and announces it once on each. The sockets are
+    /// opened before this returns, so a network that cannot be used is an
+    /// error here. Needs a named relay. Must run inside a
+    /// `tokio::task::LocalSet`.
+    pub fn answer_discovery(
+        &self,
+        discovery: &discovery::Discovery,
+        port: u16,
+    ) -> std::io::Result<()> {
+        let Some(locations) = &self.hub.locations else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a relay answers with its name: it needs one",
+            ));
+        };
+        let mut opened = Vec::new();
+        for &network in &discovery.networks {
+            opened.push(discovery::Answering::open(
+                discovery,
+                network,
+                &locations.name,
+                port,
+            )?);
+        }
+        for answering in opened {
+            self.hub
+                .keep(spawn_local(answering.run(self.hub.discovery.clone())));
+        }
+        Ok(())
+    }
+
+    /// Lets this core relay find devices elsewhere.
+    pub fn set_locator(&self, locator: Locator) {
+        *self.hub.locator.borrow_mut() = Some(Rc::new(locator));
+    }
+
+    /// Closes the session to the relay above, as for draining or a test of
+    /// a break. Tracks that wait above wait here again.
+    pub fn close_upstream(&self) {
+        if let Some((_, above)) = self.hub.upstream.borrow().as_ref() {
+            above.close(session_error::NO_ERROR, "closed below");
+        }
+    }
+
+    /// Closes the session of the link named, active or not, as for a test
+    /// of a break. Returns false if the link is not up.
+    pub fn close_link(&self, name: &str) -> bool {
+        let links = self.hub.links.borrow();
+        let session = links
+            .iter()
+            .find(|slot| slot.name == name)
+            .and_then(|slot| slot.session.as_ref());
+        match session {
+            Some((_, session)) => {
+                session.close(session_error::NO_ERROR, "closed below");
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the session to the relay above is up.
+    pub fn upstream_connected(&self) -> bool {
+        self.hub.upstream.borrow().is_some()
+    }
+
+    /// Accepts sessions on the endpoint until it is closed. Must run inside
+    /// a `tokio::task::LocalSet`. The endpoint's server configuration comes
+    /// from `moqt_quic::server_config`, so only the MoQT ALPN is accepted.
+    pub async fn serve(&self, endpoint: quinn::Endpoint) {
+        let mut stopped = self.hub.stopped.0.subscribe();
+        loop {
+            tokio::select! {
+                incoming = endpoint.accept() => match incoming {
+                    Some(incoming) => {
+                        spawn_local(session(self.hub.clone(), incoming));
+                    }
+                    None => return,
+                },
+                _ = stopped.wait_for(|stopped| *stopped) => {
+                    // Every session on the endpoint ends with it.
+                    endpoint.close(
+                        quinn::VarInt::from_u32(session_error::NO_ERROR as u32),
+                        b"relay shutting down",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Shuts the relay down, as for maintenance or a restart: it stops
+    /// taking sessions and closes every one it has, devices, relays below
+    /// and peers alike, so each sees it go at once and goes elsewhere; it
+    /// closes its links upward and its pushes to the location servers,
+    /// which drop its devices; it stops answering discovery and looking
+    /// devices up, and connects nowhere again. Devices reconnect by their
+    /// own rule. Its port is free again once QUIC has drained.
+    pub fn shutdown(&self) {
+        let hub = &self.hub;
+        if hub.stopped.0.send_replace(true) {
+            return;
+        }
+        for task in hub.background.borrow_mut().drain(..) {
+            task.abort();
+        }
+        let closing = |session: &Session| {
+            session.close(session_error::NO_ERROR, "relay shutting down");
+        };
+        for slot in hub.links.borrow().iter() {
+            if let Some((_, session)) = &slot.session {
+                closing(session);
+            }
+        }
+        if let Some((_, session)) = hub.upstream.borrow().as_ref() {
+            closing(session);
+        }
+        for (_, session) in hub.peers.borrow().values() {
+            closing(session);
+        }
+        hub.locator.borrow_mut().take();
+        // What keeps sessions, and with them the relay's socket, goes too.
+        hub.devices.borrow_mut().clear();
+        hub.relays_below.borrow_mut().clear();
+    }
+
+    /// Whether the relay has been shut down.
+    pub fn is_shut_down(&self) -> bool {
+        self.hub.stopped()
+    }
+
+    /// Drains the relay, as before maintenance: from now on new
+    /// devices are sent to `plan.elsewhere` by GOAWAY; relays below are
+    /// told GOAWAY too, and one with another link hops there, make before
+    /// break; idle devices are sent away, at most `plan.per_second` a
+    /// second, so they do not arrive elsewhere as a storm; a device in a
+    /// call is left alone until the call is over, then sent away.
+    /// A device still here past the GOAWAY timeout is closed. Returns once
+    /// no device is left, and relays below that hop have had the time to,
+    /// or once `plan.within` is up; the relay can then be shut down.
+    /// Relays below that had no other link to go to still route through
+    /// it, and devices still here, are counted.
+    pub async fn drain(&self, plan: Drain) -> Drained {
+        let hub = &self.hub;
+        let deadline = tokio::time::Instant::now() + plan.within;
+        *hub.draining.borrow_mut() = Some(plan.elsewhere.clone());
+        let timeout = hub.limits.goaway_timeout;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let below: Vec<Session> = hub.relays_below.borrow().values().cloned().collect();
+        for session in below {
+            let elsewhere = plan.elsewhere.clone();
+            hub.keep(spawn_local(async move {
+                let _ = session.send_goaway(&elsewhere, timeout_ms).await;
+            }));
+        }
+        const TICK: Duration = Duration::from_millis(50);
+        let per_tick = f64::from(plan.per_second.max(1)) * TICK.as_secs_f64();
+        let mut credit = 0.0;
+        let mut sent = 0;
+        // Devices in the order they are sent away, each taken once; one in
+        // a call waits aside until its call is over. A tick costs
+        // what it sends and the calls, not every device.
+        let mut queue: std::collections::VecDeque<u64> =
+            hub.devices.borrow().keys().copied().collect();
+        let mut aside: Vec<u64> = Vec::new();
+        loop {
+            if hub.devices.borrow().is_empty() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            credit = (credit + per_tick).min(per_tick.max(1.0) * 2.0);
+            let in_calls = hub.sessions_in_calls();
+            aside.retain(|id| {
+                let calling = in_calls.contains(id);
+                if !calling {
+                    queue.push_front(*id);
+                }
+                calling
+            });
+            let mut picked: Vec<(u64, Session)> = Vec::new();
+            while credit - picked.len() as f64 >= 1.0 {
+                let Some(id) = queue.pop_front() else {
+                    break;
+                };
+                let Some(session) = hub.devices.borrow().get(&id).cloned() else {
+                    continue;
+                };
+                if in_calls.contains(&id) {
+                    aside.push(id);
+                    continue;
+                }
+                picked.push((id, session));
+            }
+            for (_, session) in picked {
+                credit -= 1.0;
+                sent += 1;
+                add(&hub.drained, 1);
+                let elsewhere = plan.elsewhere.clone();
+                hub.keep(spawn_local(async move {
+                    if session.send_goaway(&elsewhere, timeout_ms).await.is_err() {
+                        return;
+                    }
+                    let stayed = tokio::time::timeout(timeout, session.closed()).await;
+                    if stayed.is_err() {
+                        session.close(session_error::GOAWAY_TIMEOUT, "stayed after GOAWAY");
+                    }
+                }));
+            }
+            tokio::time::sleep(TICK).await;
+        }
+        // Relays below that hop away take a settle time and a drain; those
+        // still carrying tracks through here after it had nowhere to go.
+        let rules = hub.hop_rules.borrow().clone();
+        let deadline = deadline.min(tokio::time::Instant::now() + rules.settle + rules.drain * 2);
+        let routing = || {
+            let below: Vec<u64> = hub.relays_below.borrow().keys().copied().collect();
+            below.into_iter().filter(|id| hub.carries(*id)).count()
+        };
+        while routing() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(TICK).await;
+        }
+        Drained {
+            devices: sent,
+            relays_below: routing(),
+            left: hub.devices.borrow().len() as u64,
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        let hub = &self.hub;
+        let state = hub.state.borrow();
+        Stats {
+            sessions: hub.sessions.get(),
+            tracks: state.tracks.len() as u64,
+            waiting: state.waiting.len() as u64,
+            namespaces: state.published.len() as u64,
+            datagrams_in: hub.datagrams_in.get(),
+            datagrams_out: hub.datagrams_out.get(),
+            datagrams_dropped: hub.datagrams_dropped.get(),
+            streams_in: hub.streams_in.get(),
+            streams_out: hub.streams_out.get(),
+            streams_dropped: hub.streams_dropped.get(),
+            redirected: hub.redirected.get(),
+            devices_verified: hub.devices_verified.get(),
+            devices_replaced: hub.devices_replaced.get(),
+            devices_older: hub.devices_older.get(),
+            devices_refused: hub.devices_refused.get(),
+            devices_ahead: hub.devices_ahead.get(),
+            requests_outside: hub.requests_outside.get(),
+            requests_revoked: hub.requests_revoked.get(),
+            devices_ruled: hub.ruled.borrow().len() as u64,
+            hops: hub.hops.get(),
+            hops_unsettled: hub.hops_unsettled.get(),
+            duplicates_dropped: hub.duplicates_dropped.get(),
+            rerouted: hub.rerouted.get(),
+            taken_over: hub.taken_over.get(),
+            discovery_questions: hub.discovery.questions.get(),
+            discovery_answers: hub.discovery.answers.get(),
+            discovery_refused: hub.discovery.refused.get(),
+            devices: hub.devices.borrow().len() as u64,
+            drained: hub.drained.get(),
+            relays_scoped: hub.scoped.borrow().len() as u64,
+            relay_lines_outside: hub.relay_lines_outside.get(),
+            fetches: hub.fetches.get(),
+            fetches_forwarded: hub.fetches_forwarded.get(),
+            fetch_cache_hits: hub.fetch_cache_hits.get(),
+            fetch_fills: hub.fetch_fills.get(),
+            fetch_cache_bytes: hub.fetch_cache_bytes.get(),
+            fetches_too_slow: hub.fetches_too_slow.get(),
+            fetch_turns_given_back: hub.fetch_turns_given_back.get(),
+            cut_off: u64::from(hub.reach.borrow().told_cut),
+            reach_sent: hub.reach_sent.get(),
+            sent_to_reconnect: hub.sent_to_reconnect.get(),
+            closed_at_expiry: hub.closed_at_expiry.get(),
+            devices_moved: hub.devices_moved.get(),
+            located: hub
+                .locations
+                .as_ref()
+                .map_or(0, |locations| locations.feed.devices() as u64),
+        }
+    }
+}
+
+impl Hub {
+    /// Passes one datagram from a publisher to the track's subscribers. An
+    /// error means the datagram broke the draft's rules: the publisher's
+    /// session must close, and nothing was passed on (9.5).
+    fn datagram(
+        &self,
+        session_id: u64,
+        datagram: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), moqt::Error> {
+        let object = ObjectDatagram::decode(datagram)?;
+        add(&self.datagrams_in, 1);
+        let mut state = self.state.borrow_mut();
+        let found = state
+            .uplinks
+            .get(&(session_id, object.track_alias))
+            .copied();
+        let at = Location {
+            group: object.group,
+            object: object.object,
+        };
+        // While the track moves, the same object may come both ways. Taken
+        // without the ledger's guard: an object changes nobody's load.
+        let taken =
+            found.and_then(|id| state.tracks.take(id, (session_id, object.track_alias), at));
+        let Some((taken, track)) = taken else {
+            add(&self.datagrams_dropped, 1);
+            return Ok(());
+        };
+        if !taken {
+            add(&self.duplicates_dropped, 1);
+            return Ok(());
+        }
+        if track.largest < Some(at) {
+            track.largest = Some(at);
+        }
+        // Every subscriber knows the track by our ID, so one rewrite
+        // serves them all.
+        scratch.clear();
+        ObjectDatagram {
+            track_alias: found.unwrap_or_default(),
+            ..object
+        }
+        .encode(scratch)?;
+        let out = Bytes::copy_from_slice(scratch);
+        for subscriber in &track.subscribers {
+            if subscriber.live && subscriber.forward {
+                match subscriber.session.send_datagram(out.clone()) {
+                    Ok(()) => add(&self.datagrams_out, 1),
+                    Err(_) => add(&self.datagrams_dropped, 1),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The relay above, for a request from `requester`; never for a request
+    /// that came from above, and none while the relay above has told us
+    /// GOAWAY, as it refuses every new request.
+    fn upstream_for(&self, requester: u64) -> Option<(u64, Session)> {
+        if self.link_sessions.borrow().contains(&requester) {
+            return None;
+        }
+        self.upstream
+            .borrow()
+            .as_ref()
+            .filter(|(id, above)| *id != requester && above.goaway().is_none())
+            .cloned()
+    }
+
+    /// Adds a subscriber to a track, starting the track if it is new. With
+    /// a `wait`, a track nobody publishes is kept until somebody does: here,
+    /// or, with a relay above, there, as the subscription goes up.
+    fn join(
+        self: &Rc<Self>,
+        name: TrackName,
+        downstream: Downstream,
+        wait: Duration,
+    ) -> Result<(u64, watch::Receiver<Status>), RequestError> {
+        let upstream = self.upstream_for(downstream.session_id);
+        let requester = downstream.session_id;
+        let mut state = self.state.borrow_mut();
+        // A peer looks for the device here only because the location
+        // service named us; if it has left, the peer is sent away to look
+        // again, not kept waiting where the device will not appear.
+        let sent_away = self.peer_sessions.borrow().contains(&requester)
+            && state.publisher_for(&name.0).is_none()
+            && (state.waiting.contains(&name) || !state.by_name.contains_key(&name))
+            && !self.holds(&name.0);
+        if sent_away {
+            return Err(going_away());
+        }
+        if let Some(&id) = state.by_name.get(&name) {
+            let mut track = state.tracks.get_mut(&id).expect("named tracks exist");
+            let twice = track
+                .subscribers
+                .iter()
+                .any(|other| other.session_id == downstream.session_id);
+            if twice {
+                return Err(refusal(
+                    request_error::DUPLICATE_SUBSCRIPTION,
+                    "already subscribed to this track",
+                ));
+            }
+            track.subscribers.push(downstream);
+            return Ok((id, track.status.subscribe()));
+        }
+        let local = state.publisher_for(&name.0);
+        // Above, a waiting subscription waits as long as asked.
+        let wait_above = (local.is_none() && !wait.is_zero()).then_some(wait);
+        let publisher = local.or(upstream);
+        if publisher.is_none() && wait.is_zero() {
+            return Err(refusal(
+                request_error::DOES_NOT_EXIST,
+                "no publisher for this track",
+            ));
+        }
+        let status = match publisher {
+            Some(_) => Status::Pending,
+            None => Status::Waiting,
+        };
+        let id = state.add_track(name.clone(), status);
+        let (status, cancel) = {
+            let mut track = state.tracks.get_mut(&id).expect("just added");
+            track.subscribers.push(downstream);
+            track.wait = (!wait.is_zero()).then_some(wait);
+            track.source = publisher.as_ref().map(|(publisher_id, _)| *publisher_id);
+            (track.status.subscribe(), track.cancel.clone())
+        };
+        match publisher {
+            Some((publisher_id, publisher)) => {
+                drop(state);
+                let upstream = Upstream {
+                    hub: self.clone(),
+                    id,
+                    publisher_id,
+                };
+                spawn_local(upstream.run(publisher, name, cancel, wait_above));
+            }
+            None => {
+                state.waiting.insert(name.clone());
+                drop(state);
+                // Nobody here or above serves it: a core relay with a
+                // locator looks for the device elsewhere, unless the
+                // request came from a peer core relay.
+                let locating = self.locator.borrow().is_some()
+                    && !self.peer_sessions.borrow().contains(&requester);
+                if locating {
+                    self.keep(spawn_local(locate(self.clone(), id, name, wait, None)));
+                }
+            }
+        }
+        Ok((id, status))
+    }
+
+    /// Removes a subscriber. When the last one leaves, the track goes and
+    /// its upstream subscription is cancelled.
+    fn leave(&self, track_id: u64, session_id: u64) {
+        let mut state = self.state.borrow_mut();
+        let empty = {
+            let Some(mut track) = state.tracks.get_mut(&track_id) else {
+                return;
+            };
+            track
+                .subscribers
+                .retain(|subscriber| subscriber.session_id != session_id);
+            track.subscribers.is_empty() && track.offers == 0
+        };
+        if empty {
+            if let Some(track) = state.remove_track(track_id) {
+                // A subscriber sent away meanwhile, still to be told, is
+                // told GOING_AWAY, never that the track ended.
+                track.status.send_replace(Status::Gone);
+                track.cancel.notify_one();
+            }
+        }
+    }
+
+    /// Removes the track and tells its subscribers how it ended.
+    fn end(&self, track_id: u64, status: Status) {
+        let removed = self.state.borrow_mut().remove_track(track_id);
+        if let Some(track) = removed {
+            track.status.send_replace(status);
+        }
+    }
+
+    fn set_status(&self, track_id: u64, status: Status) {
+        if let Some(track) = self.state.borrow().tracks.get(&track_id) {
+            track.status.send_replace(status);
+        }
+    }
+
+    /// Sends our PUBLISH for a track to each target, each in its own task.
+    fn offer(self: &Rc<Self>, track_id: u64, properties: &[KeyValue], targets: Vec<Target>) {
+        let name = {
+            let mut state = self.state.borrow_mut();
+            let Some(mut track) = state.tracks.get_mut(&track_id) else {
+                return;
+            };
+            track.offers += targets.len() as u32;
+            track.name.clone()
+        };
+        for target in targets {
+            let offering = offer(
+                self.clone(),
+                track_id,
+                name.clone(),
+                properties.to_vec(),
+                target,
+            );
+            spawn_local(offering);
+        }
+    }
+
+    /// One of our PUBLISH requests was answered. Accepted, its session
+    /// becomes a subscriber, unless the track is gone or the session is
+    /// subscribed already. With nobody left to take the track, it goes.
+    fn offer_answered(
+        &self,
+        track_id: u64,
+        accepted: Option<Downstream>,
+    ) -> Option<watch::Receiver<Status>> {
+        let mut state = self.state.borrow_mut();
+        let mut joined = None;
+        let empty = {
+            let mut track = state.tracks.get_mut(&track_id)?;
+            track.offers -= 1;
+            if let Some(downstream) = accepted {
+                let twice = track
+                    .subscribers
+                    .iter()
+                    .any(|other| other.session_id == downstream.session_id);
+                if !twice {
+                    track.subscribers.push(downstream);
+                    track.ready.notify_one();
+                    joined = Some(track.status.subscribe());
+                }
+            }
+            track.subscribers.is_empty() && track.offers == 0
+        };
+        if empty {
+            if let Some(track) = state.remove_track(track_id) {
+                track.cancel.notify_one();
+            }
+        }
+        joined
+    }
+
+    /// Marks a subscriber as ready for objects, and gives the largest
+    /// location to report in its SUBSCRIBE_OK.
+    fn largest(&self, track_id: u64) -> Option<Location> {
+        let state = self.state.borrow();
+        state.tracks.get(&track_id).and_then(|track| track.largest)
+    }
+
+    fn set_live(&self, track_id: u64, session_id: u64) {
+        let mut state = self.state.borrow_mut();
+        // Live counts in the ledger: changed through its guard.
+        if let Some(mut track) = state.tracks.get_mut(&track_id) {
+            let subscriber = track
+                .subscribers
+                .iter_mut()
+                .find(|subscriber| subscriber.session_id == session_id);
+            if let Some(subscriber) = subscriber {
+                subscriber.live = true;
+            }
+            track.ready.notify_one();
+        };
+    }
+}
+
+impl Hub {
+    /// A namespace was announced: the tracks under it whose subscribers
+    /// wait for a publisher are now subscribed to at its publisher (9.5).
+    fn stop_waiting(self: &Rc<Self>, namespace: &Namespace) {
+        let mut state = self.state.borrow_mut();
+        let found: Vec<TrackName> = state.waiting.under(namespace).cloned().collect();
+        for name in found {
+            let Some((publisher_id, publisher)) = state.publisher_for(&name.0) else {
+                continue;
+            };
+            state.waiting.remove(&name);
+            let Some(&id) = state.by_name.get(&name) else {
+                continue;
+            };
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                continue;
+            };
+            track.source = Some(publisher_id);
+            track.status.send_replace(Status::Pending);
+            let cancel = track.cancel.clone();
+            let upstream = Upstream {
+                hub: self.clone(),
+                id,
+                publisher_id,
+            };
+            spawn_local(upstream.run(publisher, name, cancel, None));
+        }
+    }
+
+    /// The relay above is (back): every track that waits here for a
+    /// publisher, and that no local session serves, is asked for above,
+    /// to wait there as long as its subscribers asked.
+    fn resume_waiting(self: &Rc<Self>) {
+        let names: Vec<TrackName> = self.state.borrow().waiting.iter().cloned().collect();
+        for name in names {
+            self.go_up(name);
+        }
+    }
+
+    /// Asks the relay above for one track that waits here, if no local
+    /// session serves it, to wait there as long as its subscribers asked.
+    fn go_up(self: &Rc<Self>, name: TrackName) {
+        let Some((above_id, above)) = self.upstream.borrow().clone() else {
+            return;
+        };
+        // A link that closed and is not yet replaced, or that the relay
+        // above told GOAWAY, which refuses every new request: the track
+        // goes up when the next link takes over.
+        if above.connection().close_reason().is_some() || above.goaway().is_some() {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        if state.publisher_for(&name.0).is_some() {
+            return;
+        }
+        let Some(&id) = state.by_name.get(&name) else {
+            return;
+        };
+        let (wait, cancel) = {
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return;
+            };
+            let Some(wait) = track.wait else {
+                return;
+            };
+            track.source = Some(above_id);
+            track.status.send_replace(Status::Pending);
+            (wait, track.cancel.clone())
+        };
+        state.waiting.remove(&name);
+        let upstream = Upstream {
+            hub: self.clone(),
+            id,
+            publisher_id: above_id,
+        };
+        spawn_local(upstream.run(above, name, cancel, Some(wait)));
+    }
+}
+
+/// How often a track is looked for again when the location service still
+/// names the relay that just sent it away, before that answer is taken:
+/// the relay refuses again if the device is truly not there.
+const AVOID_TRIES: u32 = 5;
+/// The first wait between those lookups, doubled each time.
+const AVOID_BACKOFF: Duration = Duration::from_millis(5);
+
+impl Hub {
+    /// Whether a request stays off the servers' renewal paths, other than
+    /// the session's own: only for servers' ordinary sessions; others are
+    /// held by their grants, or trusted.
+    fn may_renew_there(&self, session_id: u64, want: Option<&Want>) -> bool {
+        let paths = self.renewal_paths.borrow();
+        let Some(own) = paths.get(&session_id) else {
+            return true;
+        };
+        let namespace = match want {
+            Some(Want::Publish(namespace) | Want::Subscribe(namespace)) => namespace,
+            // A prefix reaches the paths if it is one of theirs or above.
+            Some(Want::SubscribeUnder(prefix)) => {
+                let renewals = Namespace::new([moqt_location::renewal::RELAY_NAMESPACE]);
+                if prefix.is_prefix_of(&renewals) {
+                    return false;
+                }
+                prefix
+            }
+            None => return true,
+        };
+        let renewals = moqt_location::renewal::RELAY_NAMESPACE.as_bytes();
+        namespace.fields().first().map(Vec::as_slice) != Some(renewals) || namespace == own
+    }
+
+    /// Whether a session routes tracks by itself: our links to the relay
+    /// above, and peer core relays. A track whose publisher went away is
+    /// not looked for again on their behalf: they are told GOING_AWAY and
+    /// look themselves.
+    fn routes_itself(&self, session_id: u64) -> bool {
+        self.link_sessions.borrow().contains(&session_id)
+            || self.peer_sessions.borrow().contains(&session_id)
+    }
+
+    /// The name of the peer core relay we linked to over `session_id`, with
+    /// its core where it has several (`peer_key`).
+    fn peer_name(&self, session_id: u64) -> Option<String> {
+        self.peers
+            .borrow()
+            .iter()
+            .find(|(_, (id, _))| *id == session_id)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Whether a device is at this relay or below it, by the feed.
+    fn holds(&self, namespace: &Namespace) -> bool {
+        let Some(locations) = &self.locations else {
+            return true;
+        };
+        locations.feed.holds(&namespace.fields().join(&b'/'))
+    }
+
+    /// The source of a track ended. Only the uplink it is on now counts,
+    /// and not while it moves: a move finishes by itself. Gone, the track
+    /// is looked for anew; ended, it ends.
+    fn source_ended(self: &Rc<Self>, id: u64, uplink: (u64, u64), gone: bool) {
+        let ours = {
+            let mut state = self.state.borrow_mut();
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return;
+            };
+            if track.uplink != Some(uplink) {
+                return;
+            }
+            let moves = track.moving.is_some() || track.incoming.is_some();
+            if moves {
+                // Left to the move; kept in case the move is undone.
+                track.left = Some(if gone {
+                    Left::Gone
+                } else {
+                    Left::Ended(Status::Ended)
+                });
+            }
+            !moves
+        };
+        if !ours {
+            return;
+        }
+        if gone {
+            self.source_gone(id);
+        } else {
+            self.end(id, Status::Ended);
+        }
+    }
+
+    /// The publisher of a track went away without ending it: a device or a
+    /// relay below that moved, or the session the track came over broke.
+    /// Relays above and peers among its subscribers are
+    /// told GOING_AWAY and look for it themselves. The others keep their
+    /// subscription if they asked to wait: the track waits here again and
+    /// is looked for anew, above or through the location service, which
+    /// is told to avoid a peer that just sent it away. Without a wait, or
+    /// with nobody left, the track ends as gone.
+    fn source_gone(self: &Rc<Self>, id: u64) {
+        let (told, rerouted) = {
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return;
+            };
+            let mut told = Vec::new();
+            track.subscribers.retain(|subscriber| {
+                let routes = self.routes_itself(subscriber.session_id);
+                if routes {
+                    told.push(subscriber.evicted.clone());
+                }
+                !routes
+            });
+            let left = track.source.take();
+            track.left = None;
+            let retired = track.retired.take().map(|retired| retired.uplink);
+            for uplink in [track.uplink.take(), retired].into_iter().flatten() {
+                state.uplinks.remove(&uplink);
+            }
+            // Whatever still serves the old source stops.
+            std::mem::replace(&mut track.cancel, Rc::new(Notify::new())).notify_one();
+            let waits = !track.subscribers.is_empty() && track.wait.is_some();
+            if waits {
+                track.status.send_replace(Status::Waiting);
+            }
+            let (name, wait) = (track.name.clone(), track.wait.unwrap_or_default());
+            drop(track);
+            let rerouted = if waits {
+                state.waiting.insert(name.clone());
+                let avoid = left.and_then(|left| self.peer_name(left));
+                Some((name, wait, avoid, left))
+            } else {
+                if let Some(track) = state.remove_track(id) {
+                    track.status.send_replace(Status::Gone);
+                }
+                None
+            };
+            (told, rerouted)
+        };
+        for evicted in told {
+            evicted.notify_one();
+        }
+        let Some((name, wait, avoid, left)) = rerouted else {
+            return;
+        };
+        add(&self.rerouted, 1);
+        // Announced here meanwhile, as by a relay below over its new link
+        // while it moves: served from here at once, as the announcement
+        // came already and will not come again.
+        if self.serve_here(id, &name, left) {
+            return;
+        }
+        self.go_up(name.clone());
+        if self.locator.borrow().is_some() {
+            self.keep(spawn_local(locate(self.clone(), id, name, wait, avoid)));
+        }
+    }
+
+    /// Serves a waiting track from a session here that announced its
+    /// namespace, other than `gone` and still open. Returns whether it did.
+    fn serve_here(self: &Rc<Self>, id: u64, name: &TrackName, gone: Option<u64>) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some((publisher_id, publisher)) = state.publisher_for(&name.0) else {
+            return false;
+        };
+        if Some(publisher_id) == gone || publisher.connection().close_reason().is_some() {
+            return false;
+        }
+        let cancel = {
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return false;
+            };
+            track.source = Some(publisher_id);
+            track.status.send_replace(Status::Pending);
+            track.cancel.clone()
+        };
+        state.waiting.remove(name);
+        drop(state);
+        let upstream = Upstream {
+            hub: self.clone(),
+            id,
+            publisher_id,
+        };
+        spawn_local(upstream.run(publisher, name.clone(), cancel, None));
+        true
+    }
+
+    /// A device left this relay and everything below it. Peers and
+    /// relays above that wait here for its tracks are told GOING_AWAY at
+    /// once, so they look elsewhere instead of waiting where the device
+    /// will not appear. Subscribers below are given `LEFT_GRACE` first:
+    /// the device's own subscriptions, which wait in its namespace too,
+    /// end by then, and only the tracks others still wait for are looked
+    /// for anew.
+    fn device_left(self: &Rc<Self>, device: &[u8]) {
+        let found: Vec<u64> = {
+            let state = self.state.borrow();
+            // Tracks are looked for by their namespace as the device's
+            // name, so only those in exactly its namespace count.
+            if !state.waiting.for_device(device) {
+                return;
+            }
+            let Some(namespace) = moqt_location::device_namespace(device) else {
+                return;
+            };
+            state
+                .waiting
+                .under(&namespace)
+                .filter(|(waiting, _)| *waiting == namespace)
+                .filter_map(|name| state.by_name.get(name).copied())
+                .collect()
+        };
+        for id in found {
+            let told = {
+                let mut state = self.state.borrow_mut();
+                let Some(mut track) = state.tracks.get_mut(&id) else {
+                    continue;
+                };
+                let mut told = Vec::new();
+                track.subscribers.retain(|subscriber| {
+                    let routes = self.routes_itself(subscriber.session_id);
+                    if routes {
+                        told.push(subscriber.evicted.clone());
+                    }
+                    !routes
+                });
+                let empty = track.subscribers.is_empty() && track.offers == 0;
+                drop(track);
+                if empty {
+                    if let Some(track) = state.remove_track(id) {
+                        track.status.send_replace(Status::Gone);
+                        track.cancel.notify_one();
+                    }
+                } else if self.locator.borrow().is_some() {
+                    self.keep(spawn_local(self.clone().look_again(id)));
+                }
+                told
+            };
+            for evicted in told {
+                evicted.notify_one();
+            }
+        }
+    }
+
+    /// Looks for a track whose device left anew, after `LEFT_GRACE`, if it
+    /// still waits here.
+    async fn look_again(self: Rc<Self>, id: u64) {
+        tokio::time::sleep(LEFT_GRACE).await;
+        let found = {
+            let state = self.state.borrow();
+            state.tracks.get(&id).and_then(|track| {
+                let waits = track.source.is_none() && state.waiting.contains(&track.name);
+                waits.then(|| (track.name.clone(), track.wait.unwrap_or_default()))
+            })
+        };
+        if let Some((name, wait)) = found {
+            add(&self.rerouted, 1);
+            locate(self, id, name, wait, None).await;
+        }
+    }
+}
+
+/// How long subscribers below wait for a device that left before it is
+/// looked for anew: longer than its own subscriptions take to end.
+const LEFT_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a waiting subscription refused as a duplicate waits before it
+/// is asked again: an older one of ours is still at the other relay.
+const DUPLICATE_RETRY: Duration = Duration::from_millis(50);
+
+/// How long linking to a peer may take, handshake and SETUP: a few round
+/// trips between core relays on a healthy path.
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long one try to link upward may take, handshake and SETUP: with
+/// quinn's first resend after about 1 s, room for one lost Initial and a
+/// few round trips.
+const LINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a moving track that carries nothing waits for its first
+/// object on the new uplink before it switches anyway.
+const QUIET_SWITCH: Duration = Duration::from_millis(500);
+
+/// How often a move that waits for the track's last move to finish looks
+/// again, and how long past the drain time it waits at most.
+const SETTLED_CHECK: Duration = Duration::from_millis(5);
+const SETTLED_MARGIN: Duration = Duration::from_millis(100);
+
+impl Hub {
+    /// Keeps a background task, to be aborted when the relay shuts down.
+    /// Finished ones are let go now and then, so the list stays short.
+    fn keep<T: 'static>(&self, task: tokio::task::JoinHandle<T>) {
+        if self.stopped() {
+            task.abort();
+            return;
+        }
+        let mut background = self.background.borrow_mut();
+        if background.len() >= 64 && background.len().is_power_of_two() {
+            background.retain(|task| !task.is_finished());
+        }
+        background.push(task.abort_handle());
+    }
+
+    fn stopped(&self) -> bool {
+        *self.stopped.0.borrow()
+    }
+
+    fn drain(&self) -> Duration {
+        self.hop_rules.borrow().drain
+    }
+
+    /// Makes a link the relay above: announcements and track requests are
+    /// repeated to it, and tracks that wait here go up to wait there.
+    fn activate(self: &Rc<Self>, session_id: u64, session: &Session) {
+        *self.upstream.borrow_mut() = Some((session_id, session.clone()));
+        self.upstream_changes.bump();
+        self.resume_waiting();
+    }
+
+    /// A link is gone. If it was the relay above, another link that is up
+    /// takes its place at once, without a handshake: the healthy
+    /// one with the shortest round-trip time.
+    /// Takes one judgement of the path up: broken for how long, if
+    /// at all, and whether another link offers a route. Tells those below
+    /// that we are cut off once the path has been broken for
+    /// `cut_off_after` with no route, and that we are connected again
+    /// once it has been good for `steady_for`; what we tell changes at
+    /// most once per `steady_for`.
+    fn judge_reach(
+        &self,
+        broken_for: Option<Duration>,
+        route: bool,
+        now: tokio::time::Instant,
+        rules: &HopRules,
+    ) {
+        let news = {
+            let mut reach = self.reach.borrow_mut();
+            match broken_for {
+                Some(broken) => {
+                    reach.good_since = None;
+                    if reach.broken_since.is_none() {
+                        reach.broken_since = Some(now.checked_sub(broken).unwrap_or(now));
+                    }
+                }
+                None => {
+                    reach.broken_since = None;
+                    reach.good_since.get_or_insert(now);
+                }
+            }
+            let may_change = reach
+                .told_at
+                .is_none_or(|told| now.duration_since(told) >= rules.steady_for);
+            let cut_for = reach.broken_since.map(|since| now.duration_since(since));
+            let good_for = reach.good_since.map(|since| now.duration_since(since));
+            if !reach.told_cut
+                && may_change
+                && !route
+                && !self.hopping.get()
+                && cut_for.is_some_and(|cut| cut >= rules.cut_off_after)
+            {
+                reach.told_cut = true;
+                reach.told_at = Some(now);
+                Some(Reach {
+                    core: false,
+                    cut_off_ms: millis(cut_for.unwrap_or_default()),
+                })
+            } else if reach.told_cut
+                && may_change
+                && good_for.is_some_and(|good| good >= rules.steady_for)
+            {
+                reach.told_cut = false;
+                reach.told_at = Some(now);
+                Some(Reach {
+                    core: true,
+                    cut_off_ms: 0,
+                })
+            } else {
+                None
+            }
+        };
+        let Some(news) = news else {
+            return;
+        };
+        let below: Vec<Session> = self.reach_below.borrow().values().cloned().collect();
+        add(&self.reach_sent, below.len() as u64);
+        for session in below {
+            spawn_local(async move {
+                let _ = session.send_reach(news.core, news.cut_off_ms).await;
+            });
+        }
+    }
+
+    /// What a session below that just came should hear: that we are cut
+    /// off and since when, or nothing while we reach the core.
+    fn cut_off_now(&self) -> Option<Reach> {
+        let reach = self.reach.borrow();
+        reach.told_cut.then(|| Reach {
+            core: false,
+            cut_off_ms: reach
+                .broken_since
+                .map_or(0, |since| millis(since.elapsed())),
+        })
+    }
+
+    fn link_lost(self: &Rc<Self>, session_id: u64) {
+        self.link_sessions.borrow_mut().remove(&session_id);
+        let active = {
+            let mut upstream = self.upstream.borrow_mut();
+            let active = upstream.as_ref().is_some_and(|(id, _)| *id == session_id);
+            if active {
+                *upstream = None;
+            }
+            active
+        };
+        if !active {
+            return;
+        }
+        self.upstream_changes.bump();
+        let next = {
+            let links = self.links.borrow();
+            links
+                .iter()
+                .filter_map(|slot| {
+                    let (id, session) = slot.session.as_ref()?;
+                    (*id != session_id).then_some((slot, *id, session))
+                })
+                .min_by_key(|(slot, _, _)| (slot.health.degrading, slot.health.rtt))
+                .map(|(_, id, session)| (id, session.clone()))
+        };
+        if let Some((id, session)) = next {
+            self.activate(id, &session);
+        }
+    }
+
+    /// Hops from the active link to `to`, make before break: the
+    /// new link becomes the relay above, so announcements and track
+    /// requests are repeated there; every track this relay gets over the
+    /// old link is subscribed again over the new one and switches at its
+    /// first object; every track it sends up is offered over the new one.
+    /// The old link is closed once nothing is left on it, or after
+    /// `settle`.
+    ///
+    /// No hop begins to a session that is closed: it stays in its
+    /// slot until its link loop notices, and its loss may be handled
+    /// before the hop's first step; made the relay above after that, it
+    /// would stay so for good.
+    async fn hop(self: Rc<Self>, to: (u64, Session), settle: Duration) {
+        if to.1.connection().close_reason().is_some() {
+            self.hopping.set(false);
+            return self.hop_on();
+        }
+        let from = self.upstream.borrow().clone();
+        let Some(from) = from.filter(|from| from.0 != to.0) else {
+            if self.upstream.borrow().is_none() {
+                self.activate(to.0, &to.1);
+            }
+            return self.hopping.set(false);
+        };
+        self.hopping.set(true);
+        *self.upstream.borrow_mut() = Some(to.clone());
+        self.upstream_changes.bump();
+        let moved = self.move_from(&[from.0], |track| track.source == Some(from.0), &to);
+        self.offer_over(from.0, &to);
+        // Tracks that waited here, as the old link was told GOAWAY, go up.
+        self.resume_waiting();
+        let started = tokio::time::Instant::now();
+        for switched in moved {
+            let left = settle.saturating_sub(started.elapsed());
+            let _ = tokio::time::timeout(left, switched).await;
+        }
+        // The relay above moves what it gets from us when it sees us on
+        // the new link; then nothing is left on the old one.
+        while self.carries(from.0) && started.elapsed() < settle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if self.carries(from.0) {
+            add(&self.hops_unsettled, 1);
+        }
+        tokio::time::sleep(self.drain()).await;
+        from.1
+            .close(session_error::NO_ERROR, "moved to another link");
+        add(&self.hops, 1);
+        self.hopping.set(false);
+        self.hop_on();
+    }
+
+    /// After a hop: if the link hopped to was itself told GOAWAY while
+    /// the hop ran, and a link's session came up since, hops on to that
+    /// one. A session that comes up during a hop starts none.
+    fn hop_on(self: &Rc<Self>) {
+        let Some((active, above)) = self.upstream.borrow().clone() else {
+            return;
+        };
+        if above.goaway().is_none() || self.hopping.get() || self.stopped() {
+            return;
+        }
+        let next = self
+            .links
+            .borrow()
+            .iter()
+            .filter_map(|slot| slot.session.clone())
+            .find(|(id, session)| {
+                *id != active
+                    && session.goaway().is_none()
+                    && session.connection().close_reason().is_none()
+            });
+        if let Some(next) = next {
+            self.hopping.set(true);
+            let settle = self.hop_rules.borrow().settle;
+            spawn_local(self.clone().hop(next, settle));
+        }
+    }
+
+    /// A track went live over a session: if it is a mobile relay's active
+    /// link, its standby is wanted at once, not at the next sample.
+    fn call_over(&self, session_id: u64) {
+        if self.hop_rules.borrow().on_demand.is_none() {
+            return;
+        }
+        let active = self.upstream.borrow().as_ref().map(|(id, _)| *id);
+        if active == Some(session_id) {
+            self.standby_wanted
+                .0
+                .send_if_modified(|wanted| !std::mem::replace(wanted, true));
+        }
+    }
+
+    /// Resolves once a session has carried no live track for a second
+    /// (`CALL_QUIET` checks), or at `until`.
+    async fn call_ended(&self, session_id: u64, until: Instant) {
+        let mut quiet = 0;
+        while quiet < CALL_QUIET && Instant::now() < until {
+            quiet = if self.calls_over(session_id) {
+                0
+            } else {
+                quiet + 1
+            };
+            tokio::time::sleep(CALL_CHECK).await;
+        }
+    }
+
+    /// A moment picked at random between `first` and `last`, evenly; now
+    /// if both are past.
+    fn between(&self, first: Instant, last: Instant) -> Instant {
+        let mut x = self.random.get();
+        if x == 0 {
+            x = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |time| time.as_nanos() as u64)
+                | 1;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random.set(x);
+        let first = first.max(Instant::now());
+        let span = last.saturating_duration_since(first);
+        first + span.mul_f64((x % 1_000_000) as f64 / 1_000_000.0)
+    }
+
+    /// Whether live tracks run over a session, either way: calls, as
+    /// opposed to subscriptions that only wait.
+    fn calls_over(&self, session_id: u64) -> bool {
+        self.state.borrow().tracks.ledger.in_call(session_id)
+    }
+
+    /// The sessions that live tracks run over now, either way: calls, as
+    /// opposed to subscriptions that only wait: from the ledger, as many
+    /// as the calls, whatever the number of tracks.
+    fn sessions_in_calls(&self) -> HashSet<u64> {
+        self.state.borrow().tracks.ledger.in_calls.clone()
+    }
+
+    /// A link was told GOAWAY by the relay above, which drains: if
+    /// it is the active link and another is up, the relay hops there, make
+    /// before break; the link is not taken again for the hold-down.
+    fn link_told_away(self: &Rc<Self>, session_id: u64) {
+        let rules = self.hop_rules.borrow().clone();
+        let to = {
+            let mut links = self.links.borrow_mut();
+            for slot in links.iter_mut() {
+                if slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == session_id)
+                {
+                    slot.left = Some(tokio::time::Instant::now());
+                }
+            }
+            let active = self.upstream.borrow().as_ref().map(|(id, _)| *id);
+            if active != Some(session_id) {
+                return;
+            }
+            links
+                .iter()
+                .filter_map(|slot| {
+                    let (id, session) = slot.session.as_ref()?;
+                    (*id != session_id && session.connection().close_reason().is_none())
+                        .then_some((slot.health.rtt, (*id, session.clone())))
+                })
+                .min_by_key(|(rtt, _)| *rtt)
+                .map(|(_, to)| to)
+        };
+        if let Some(to) = to {
+            if !self.hopping.get() {
+                self.hopping.set(true);
+                spawn_local(self.clone().hop(to, rules.settle));
+            }
+        }
+    }
+
+    /// Whether any track still goes to, or comes from, a session.
+    fn carries(&self, session_id: u64) -> bool {
+        self.state.borrow().tracks.ledger.carries(session_id)
+    }
+
+    /// Moves every track `from` picks, of those we subscribed to elsewhere,
+    /// to the session `to`.
+    /// A track that waits there for a publisher simply waits at the new
+    /// one; a live one moves make before break. Returns, per live track,
+    /// what tells when it switched.
+    /// The tracks looked at are those the sessions `over` carry, from the
+    /// ledger, not every track.
+    fn move_from(
+        self: &Rc<Self>,
+        over: &[u64],
+        from: impl Fn(&Track) -> bool,
+        to: &(u64, Session),
+    ) -> Vec<oneshot::Receiver<()>> {
+        let mut switched = Vec::new();
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let mut ids: Vec<u64> = over
+            .iter()
+            .flat_map(|session| state.tracks.ledger.tracks_of(*session))
+            .filter(|id| {
+                state.tracks.get(id).is_some_and(|track| {
+                    track.incoming.is_none()
+                        && track.moving.is_none()
+                        && track.source.is_some_and(|source| source != to.0)
+                        && from(track)
+                })
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let mut track = state.tracks.get_mut(&id).expect("just found");
+            if track.uplink.is_none() {
+                // Not answered yet: asked again over the new session; the
+                // old answer, when it comes, is no longer wanted.
+                let old = std::mem::replace(&mut track.cancel, Rc::new(Notify::new()));
+                old.notify_one();
+                track.source = Some(to.0);
+                let upstream = Upstream {
+                    hub: self.clone(),
+                    id,
+                    publisher_id: to.0,
+                };
+                let run = upstream.run(
+                    to.1.clone(),
+                    track.name.clone(),
+                    track.cancel.clone(),
+                    track.wait,
+                );
+                spawn_local(run);
+                continue;
+            }
+            let (done, receiver) = oneshot::channel();
+            switched.push(receiver);
+            spawn_local(relink(self.clone(), id, to.clone(), done));
+        }
+        switched
+    }
+
+    /// Waits until the uplink a track left last is dropped, so its next
+    /// move may start: at most the drain time and a little, as
+    /// `Move::finish` drops it then.
+    async fn settled(&self, id: u64) {
+        let until = Instant::now() + self.drain() + SETTLED_MARGIN;
+        while Instant::now() < until {
+            let retired = self
+                .state
+                .borrow()
+                .tracks
+                .get(&id)
+                .is_some_and(|track| track.retired.is_some());
+            if !retired {
+                return;
+            }
+            tokio::time::sleep(SETTLED_CHECK).await;
+        }
+    }
+
+    /// Notes how a moving track's uplink ended, for a move that is undone.
+    fn left(&self, id: u64, left: Left) {
+        if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&id) {
+            track.left = Some(left);
+        }
+    }
+
+    /// Whether a track is on its way to another uplink: its old one ending
+    /// meanwhile does not end it.
+    fn moving(&self, id: u64) -> bool {
+        self.state
+            .borrow()
+            .tracks
+            .get(&id)
+            .is_some_and(|track| track.moving.is_some())
+    }
+
+    /// The other sessions of the relay below that holds `session_id`, if
+    /// it gave its name: its other links.
+    fn siblings(&self, session_id: u64) -> HashSet<u64> {
+        let names = self.relay_names.borrow();
+        if let Some(relay) = names.get(&session_id) {
+            return names
+                .iter()
+                .filter(|(id, name)| **id != session_id && *name == relay)
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        // The sessions of a verified device that moves.
+        let devices = self.device_names.borrow();
+        let Some(device) = devices.get(&session_id) else {
+            return HashSet::new();
+        };
+        devices
+            .iter()
+            .filter(|(id, name)| **id != session_id && *name == device)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// A relay below announced a namespace over another of its links: the
+    /// tracks under it that we get over its other links move to this one,
+    /// make before break.
+    /// A session below announced it: tracks under it that we get from a
+    /// peer core relay or the relay above move to it the same way, as the
+    /// device is here now.
+    fn take_over(self: &Rc<Self>, session_id: u64, session: &Session, namespace: &Namespace) {
+        let siblings = self.siblings(session_id);
+        let below = !self.routes_itself(session_id);
+        if siblings.is_empty() && !below {
+            return;
+        }
+        let picked = |track: &Track| {
+            namespace.is_prefix_of(&track.name.0)
+                && track.source.is_some_and(|source| {
+                    siblings.contains(&source) || (below && self.routes_itself(source))
+                })
+        };
+        // The sessions such tracks can come from: the relay's other links,
+        // and for a device that came here, our links and peers.
+        let mut over: Vec<u64> = siblings.iter().copied().collect();
+        if below {
+            over.extend(self.link_sessions.borrow().iter().copied());
+            over.extend(self.peer_sessions.borrow().iter().copied());
+        }
+        let _ = self.move_from(&over, picked, &(session_id, session.clone()));
+    }
+
+    /// Offers `to` every track we send up over the session `from`.
+    fn offer_over(self: &Rc<Self>, from: u64, to: &(u64, Session)) {
+        let offered: Vec<(u64, Vec<KeyValue>)> = {
+            let state = self.state.borrow();
+            state
+                .tracks
+                .ledger
+                .tracks_of(from)
+                .into_iter()
+                .filter_map(|id| state.tracks.get(&id).map(|track| (id, track)))
+                .filter(|(_, track)| {
+                    let sends = track.subscribers.iter().any(|s| s.session_id == from);
+                    let has = track.subscribers.iter().any(|s| s.session_id == to.0);
+                    sends && !has
+                })
+                .filter_map(|(id, track)| match &*track.status.borrow() {
+                    Status::Live(properties) => Some((id, properties.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, properties) in offered {
+            let target = Target {
+                session_id: to.0,
+                session: to.1.clone(),
+                forward: true,
+                blocked: mpsc::channel(1).0,
+                grants: None,
+            };
+            self.offer(id, &properties, vec![target]);
+        }
+    }
+
+    /// Prepares a live track to move: the switch it tells, the old
+    /// cancel, which ends the old uplink's task, and the new one. None
+    /// while the track moves, and while the uplink it left last is still
+    /// taken: a track knows one retired uplink, and a second move would
+    /// let what the first one still brings pass unchecked.
+    fn begin_move(&self, id: u64) -> Option<Move> {
+        let mut state = self.state.borrow_mut();
+        let mut track = state.tracks.get_mut(&id)?;
+        if track.incoming.is_some() || track.moving.is_some() || track.retired.is_some() {
+            return None;
+        }
+        let switch = Rc::new(Notify::new());
+        track.moving = Some(switch.clone());
+        track.left = None;
+        let old_cancel = std::mem::replace(&mut track.cancel, Rc::new(Notify::new()));
+        Some(Move {
+            id,
+            name: track.name.clone(),
+            switch,
+            old_cancel,
+            cancel: track.cancel.clone(),
+        })
+    }
+}
+
+/// A live track on its way from one uplink to another.
+struct Move {
+    id: u64,
+    name: TrackName,
+    switch: Rc<Notify>,
+    /// Ends the task of the old uplink.
+    old_cancel: Rc<Notify>,
+    /// The track's cancel from now on.
+    cancel: Rc<Notify>,
+}
+
+impl Move {
+    /// The move did not happen: the track stays with its old uplink. If
+    /// that one ended meanwhile, which was left to the move, the track
+    /// now goes the way it would have gone then.
+    fn undo(&self, hub: &Rc<Hub>) {
+        let left = {
+            let mut state = hub.state.borrow_mut();
+            let state = &mut *state;
+            let Some(mut track) = state.tracks.get_mut(&self.id) else {
+                return;
+            };
+            let incoming = track.incoming.take();
+            track.moving = None;
+            track.cancel = self.old_cancel.clone();
+            let left = track.left.take();
+            if let Some(incoming) = incoming {
+                state.uplinks.remove(&incoming);
+            }
+            left
+        };
+        match left {
+            Some(Left::Gone) => hub.source_gone(self.id),
+            Some(Left::Ended(status)) => hub.end(self.id, status),
+            None => {}
+        }
+    }
+
+    /// Takes objects on `uplink`; the first switches the track to it.
+    fn expect(&self, hub: &Hub, uplink: (u64, u64)) -> bool {
+        let mut state = hub.state.borrow_mut();
+        let state = &mut *state;
+        let Some(mut track) = state.tracks.get_mut(&self.id) else {
+            return false;
+        };
+        track.incoming = Some(uplink);
+        state.uplinks.insert(uplink, self.id);
+        true
+    }
+
+    /// Waits for the switch, lets the old uplink drain and ends it, then
+    /// serves the track from the new subscription for as long as it lasts.
+    /// `switched` is told at the switch.
+    async fn finish(
+        self,
+        hub: Rc<Hub>,
+        uplink: (u64, u64),
+        source: Session,
+        mut subscription: moqt_quic::Subscription,
+        switched: Option<oneshot::Sender<()>>,
+    ) {
+        tokio::select! {
+            _ = self.switch.notified() => {}
+            // A track that carries nothing switches anyway.
+            _ = tokio::time::sleep(QUIET_SWITCH) => {
+                if let Some(mut track) = hub.state.borrow_mut().tracks.get_mut(&self.id) {
+                    track.switch(None);
+                };
+            }
+            _ = self.cancel.notified() => return self.old_cancel.notify_one(),
+            _ = subscription.done() => return self.undo(&hub),
+        }
+        if let Some(switched) = switched {
+            let _ = switched.send(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(hub.drain()) => {}
+            _ = self.cancel.notified() => return self.old_cancel.notify_one(),
+        }
+        self.old_cancel.notify_one();
+        {
+            let mut state = hub.state.borrow_mut();
+            let retired = state
+                .tracks
+                .get_mut(&self.id)
+                .and_then(|mut track| track.retired.take());
+            if let Some(retired) = retired {
+                state.uplinks.remove(&retired.uplink);
+            }
+        }
+        tokio::select! {
+            done = subscription.done() => {
+                let gone = went_away(&done, &source);
+                hub.source_ended(self.id, uplink, gone);
+            }
+            // Dropping the subscription cancels it at the publisher.
+            _ = self.cancel.notified() => {}
+        }
+    }
+}
+
+/// Moves a live track to the session `to`: subscribes there, switches at
+/// the first object, then drops the old subscription.
+async fn relink(hub: Rc<Hub>, id: u64, to: (u64, Session), switched: oneshot::Sender<()>) {
+    hub.settled(id).await;
+    let Some(moving) = hub.begin_move(id) else {
+        return;
+    };
+    let subscribing = tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        to.1.subscribe(
+            moving.name.0.clone(),
+            moving.name.1.clone(),
+            Parameters::default(),
+        ),
+    );
+    let answer = tokio::select! {
+        answer = subscribing => answer,
+        _ = moving.cancel.notified() => return moving.old_cancel.notify_one(),
+    };
+    let Ok(Ok(subscription)) = answer else {
+        return moving.undo(&hub);
+    };
+    let uplink = (to.0, subscription.track_alias);
+    if !moving.expect(&hub, uplink) {
+        return;
+    }
+    moving
+        .finish(hub, uplink, to.1, subscription, Some(switched))
+        .await;
+}
+
+/// One track's subscription to its publisher.
+struct Upstream {
+    hub: Rc<Hub>,
+    id: u64,
+    publisher_id: u64,
+}
+
+impl Upstream {
+    fn end(&self, status: Status) {
+        if !self.still_ours() {
+            return;
+        }
+        if self.hub.moving(self.id) {
+            self.hub.left(self.id, Left::Ended(status));
+        } else {
+            self.hub.end(self.id, status);
+        }
+    }
+
+    /// Whether the track still waits on this subscription, not taken over
+    /// by a local publisher.
+    fn still_ours(&self) -> bool {
+        self.hub
+            .state
+            .borrow()
+            .tracks
+            .get(&self.id)
+            .is_some_and(|track| track.source == Some(self.publisher_id))
+    }
+
+    /// `wait` is set when the subscription goes to the relay above and
+    /// should wait there for a publisher (10.2.6).
+    async fn run(
+        self,
+        publisher: Session,
+        name: TrackName,
+        cancel: Rc<Notify>,
+        wait: Option<Duration>,
+    ) {
+        // Forward is left at its default of 1, whatever the subscribers
+        // asked (9.2).
+        let parameters = Parameters {
+            rendezvous_timeout: wait
+                .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+            ..Parameters::default()
+        };
+        let subscribing = tokio::time::timeout(
+            UPSTREAM_TIMEOUT.max(wait.unwrap_or_default()),
+            publisher.subscribe(name.0, name.1, parameters),
+        );
+        let answer = tokio::select! {
+            answer = subscribing => answer,
+            // The last subscriber left, and took the track with it.
+            _ = cancel.notified() => return,
+        };
+        let mut subscription = match answer {
+            Ok(Ok(subscription)) => subscription,
+            // The publisher went away and sent us elsewhere.
+            Ok(Err(Error::Refused(error))) if error.code == request_error::GOING_AWAY => {
+                return self.gone();
+            }
+            // An older subscription of ours to it is still there: looked
+            // for again once it has gone; subscribers that wait keep
+            // waiting.
+            Ok(Err(Error::Refused(error)))
+                if error.code == request_error::DUPLICATE_SUBSCRIPTION =>
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(DUPLICATE_RETRY) => {}
+                    _ = cancel.notified() => return,
+                }
+                return self.gone();
+            }
+            Ok(Err(Error::Refused(error))) => return self.end(Status::Failed(error)),
+            // The publisher's session went away before it answered, or
+            // the relay above while the subscription waited there: looked
+            // for anew, so subscribers that wait keep waiting.
+            Ok(Err(_)) if wait.is_some() || publisher.connection().close_reason().is_some() => {
+                return self.gone();
+            }
+            Ok(Err(_)) => {
+                let gone = refusal(request_error::DOES_NOT_EXIST, "publisher is gone");
+                return self.end(Status::Failed(gone));
+            }
+            Err(_) => {
+                let late = refusal(request_error::TIMEOUT, "publisher did not answer");
+                return self.end(Status::Failed(late));
+            }
+        };
+        let mandatory = subscription
+            .properties
+            .iter()
+            .any(|property| MANDATORY_PROPERTIES.contains(&property.kind()));
+        if mandatory {
+            let unknown = refusal(
+                request_error::UNSUPPORTED_EXTENSION,
+                "track needs an extension this relay lacks",
+            );
+            return self.end(Status::Failed(unknown));
+        }
+        {
+            let mut state = self.hub.state.borrow_mut();
+            let state = &mut *state;
+            let uplink = (self.publisher_id, subscription.track_alias);
+            let Some(mut track) = state.tracks.get_mut(&self.id) else {
+                return;
+            };
+            // A local publisher took the track over meanwhile: the answer
+            // from above is not wanted, and dropping it cancels there.
+            if track.source != Some(self.publisher_id) {
+                return;
+            }
+            track.uplink = Some(uplink);
+            track.largest = subscription.parameters.largest_object;
+            state.uplinks.insert(uplink, self.id);
+        }
+        let uplink = (self.publisher_id, subscription.track_alias);
+        self.hub
+            .set_status(self.id, Status::Live(subscription.properties.clone()));
+        self.hub.call_over(self.publisher_id);
+        tokio::select! {
+            done = subscription.done() => {
+                let gone = went_away(&done, &publisher);
+                self.hub.source_ended(self.id, uplink, gone);
+            }
+            // Dropping the subscription cancels it at the publisher.
+            _ = cancel.notified() => {}
+        }
+    }
+
+    /// The publisher went away before it served the track: looked for anew.
+    fn gone(&self) {
+        if !self.still_ours() {
+            return;
+        }
+        if self.hub.moving(self.id) {
+            self.hub.left(self.id, Left::Gone);
+        } else {
+            self.hub.source_gone(self.id);
+        }
+    }
+}
+
+/// Whether a subscription ended because its publisher went away, not
+/// because it ended the track: GOING_AWAY from a relay, or the
+/// publisher's session closed.
+fn went_away(done: &Result<moqt_quic::Done, Error>, publisher: &Session) -> bool {
+    match done {
+        Ok(done) => done.status == publish_done::GOING_AWAY,
+        Err(_) => publisher.connection().close_reason().is_some(),
+    }
+}
+
+/// Asks a relay below for its location feed over the link it opened, and
+/// merges its lines into ours, keeping the relay each device is at.
+/// When the feed or the link ends, its lines go.
+async fn take_feed_below(
+    hub: Rc<Hub>,
+    child: u64,
+    session: Session,
+    name: Vec<u8>,
+    connect_count: u64,
+    limited: Option<watch::Receiver<Rc<Limited>>>,
+) {
+    let Some(locations) = hub.locations.as_ref() else {
+        return;
+    };
+    let feed = locations.feed.clone();
+    let namespace = moqt_location::track_namespace(&String::from_utf8_lossy(&name));
+    let subscribing = session.subscribe(
+        namespace,
+        moqt_location::TRACK_NAME.to_vec(),
+        Parameters::default(),
+    );
+    let Ok(Ok(mut subscription)) = tokio::time::timeout(UPSTREAM_TIMEOUT, subscribing).await else {
+        return;
+    };
+    let key = (child, subscription.track_alias);
+    let (intake, mut streams) = mpsc::channel(16);
+    hub.intakes.borrow_mut().insert(key, intake);
+    let entry = moqt_location::relay_entry(&name);
+    let mut entered = false;
+    let mut current: Option<u64> = None;
+    'streams: loop {
+        let stream = tokio::select! {
+            stream = streams.recv() => stream,
+            _ = subscription.done() => None,
+        };
+        let Some(mut stream) = stream else { break };
+        let group = stream.header.group;
+        if current.is_some_and(|current| group <= current) {
+            // An old group that arrived late.
+            stream.stop(reset::CANCELLED);
+            continue;
+        }
+        current = Some(group);
+        // The feed comes over the relay's active link: it is reached here.
+        if !entered {
+            feed.arrived(&entry, connect_count, child);
+            entered = true;
+        }
+        feed.below_started(child);
+        loop {
+            let next = tokio::select! {
+                next = stream.next() => next,
+                _ = subscription.done() => break 'streams,
+            };
+            let received = match next {
+                Ok(Some(received)) => received,
+                // The group ended or was given up: a new one follows.
+                Ok(None) | Err(_) => break,
+            };
+            let moqt::ObjectContent::Payload(payload) = received.object.content else {
+                continue;
+            };
+            let Ok((kind, changes)) = moqt_location::read_payload(payload) else {
+                session.close(session_error::PROTOCOL_VIOLATION, "bad location update");
+                break 'streams;
+            };
+            for change in &changes {
+                // An arrival outside what the relay may serve is dropped; a
+                // departure only ever removes a line it gave.
+                let outside = change.here
+                    && limited
+                        .as_ref()
+                        .is_some_and(|limited| !line_allowed(&limited.borrow(), &name, change));
+                if outside {
+                    add(&hub.relay_lines_outside, 1);
+                    continue;
+                }
+                feed.below(child, &name, change);
+            }
+            if kind == moqt_location::Kind::SnapshotEnd {
+                feed.below_snapshot_ended(child);
+            }
+        }
+    }
+    hub.intakes.borrow_mut().remove(&key);
+    feed.below_lost(child);
+    feed.departed(&entry, child);
+}
+
+/// Whether a line of a relay below's feed is within what it may serve:
+/// a device it may serve, or a relay it may carry, at itself
+/// or at a relay it may carry.
+fn line_allowed(limited: &Limited, relay: &[u8], change: &moqt_location::Change) -> bool {
+    let at = change
+        .at
+        .as_deref()
+        .is_none_or(|at| at == relay || limited.carries(at));
+    let what = match change.device.strip_prefix(RELAY_ENTRY) {
+        Some(below) => limited.carries(below),
+        None => limited.serves(&change.device),
+    };
+    at && what
+}
+
+/// The key of a link to a peer core relay: its name, and the core of it
+/// the link is to on a server with a relay per core.
+fn peer_key(name: &str, core: Option<u8>) -> String {
+    match core {
+        Some(core) => format!("{name}#{core}"),
+        None => name.to_string(),
+    }
+}
+
+/// How a relay's own line in a location feed starts (`relay_entry`).
+const RELAY_ENTRY: &[u8] = b"relay:";
+
+/// Looks for the device of a waiting track elsewhere and, found at
+/// another core relay, subscribes there, waiting for what is left of the
+/// subscribers' wait. Found here, the track keeps waiting for it below.
+///
+/// An answer it cannot use is asked again after a wait that doubles up to
+/// a second, for as long as the track waits: none, as no location server
+/// could be reached or it holds too many waiting lookups; one naming this relay while
+/// the device is not here, or a relay that is no peer, as the location
+/// service has not yet heard of a move or sees a chain broken for a
+/// moment; or a peer it cannot reach now. One naming `avoid`, the peer
+/// that just sent the track away, is asked again a few times, then taken:
+/// that peer sends it away again if the device is not there.
+async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: Option<String>) {
+    let Some(locator) = hub.locator.borrow().clone() else {
+        return;
+    };
+    let own = hub
+        .locations
+        .as_ref()
+        .map(|locations| locations.name.clone());
+    let device = name.0.fields().join(&b'/');
+    let started = tokio::time::Instant::now();
+    let mut backoff = AVOID_BACKOFF;
+    let mut avoided = 0;
+    let still_waiting = || {
+        let state = hub.state.borrow();
+        state.waiting.contains(&name)
+            && state
+                .tracks
+                .get(&id)
+                .is_some_and(|track| track.source.is_none())
+    };
+    let (peer_id, peer) = loop {
+        let left = wait.saturating_sub(started.elapsed());
+        if left.is_zero() || !still_waiting() {
+            return;
+        }
+        let answer = locator.lookups.lookup(&device, left).await;
+        let (relay, core) = match answer {
+            Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) => (relay, core),
+            // Not found within the wait: the subscribers wait here on.
+            Ok(moqt_location::lookup::Answer::NotFound) => return,
+            // No location server reachable, or too many lookups waiting
+            // there: asked again, as below.
+            Ok(moqt_location::lookup::Answer::Busy)
+            | Err(moqt_location::lookup::LookupError::Unavailable) => (String::new(), None),
+            Err(moqt_location::lookup::LookupError::TooLong) => return,
+        };
+        // On a server with a relay per core, a device on another core of
+        // this one is reached as at a peer, on its core.
+        let own_core = hub
+            .register
+            .borrow()
+            .as_ref()
+            .map(cores::CoreRegister::core);
+        let here = core.is_none() || core == own_core;
+        let key = peer_key(&relay, core);
+        if relay.is_empty() {
+        } else if own.as_ref() == Some(&relay) && here {
+            if hub.holds(&name.0) {
+                // Here: the track will come from below.
+                return;
+            }
+        } else if avoid.as_ref() == Some(&key) && avoided < AVOID_TRIES {
+            avoided += 1;
+        } else if locator.peers.contains_key(&relay) {
+            if let Some(found) = hub.peer(&locator, &relay, core, own.clone()).await {
+                break found;
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(1));
+    };
+    let remaining = wait.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return;
+    }
+    let cancel = {
+        let mut state = hub.state.borrow_mut();
+        let state = &mut *state;
+        if !state.waiting.contains(&name) {
+            return;
+        }
+        let Some(mut track) = state.tracks.get_mut(&id) else {
+            return;
+        };
+        if track.source.is_some() {
+            return;
+        }
+        track.source = Some(peer_id);
+        track.status.send_replace(Status::Pending);
+        let cancel = track.cancel.clone();
+        state.waiting.remove(&name);
+        cancel
+    };
+    let upstream = Upstream {
+        hub: hub.clone(),
+        id,
+        publisher_id: peer_id,
+    };
+    spawn_local(upstream.run(peer, name, cancel, Some(remaining)));
+}
+
+impl Hub {
+    /// The session to a peer core relay by name, linking to it first if
+    /// there is none. Served like every session, so what it sends back
+    /// arrives.
+    async fn peer(
+        self: &Rc<Self>,
+        locator: &Locator,
+        name: &str,
+        core: Option<u8>,
+        own: Option<String>,
+    ) -> Option<(u64, Session)> {
+        let key = peer_key(name, core);
+        let lock = self
+            .peer_connecting
+            .borrow_mut()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let _one_at_a_time = lock.lock().await;
+        if self.stopped() {
+            return None;
+        }
+        // A peer that told us GOAWAY, as before its certificate ends,
+        // is linked to anew.
+        if let Some(found) = self.peers.borrow().get(&key) {
+            if found.1.goaway().is_none() && found.1.connection().close_reason().is_none() {
+                return Some(found.clone());
+            }
+        }
+        let address = *locator.peers.get(name)?;
+        // A peer's core is named in the link's first connection ID, so the
+        // kernel there delivers it to that core.
+        let mut config = locator.config.clone();
+        if let Some(core) = core {
+            moqt_quic::shared_port::to_core(&mut config, usize::from(core));
+        }
+        let server_name = if self.checking {
+            device_auth::server_name(device_auth::ServerRole::CoreRelay, name)
+        } else {
+            locator.server_name.clone()
+        };
+        let linking = async {
+            let connection = locator
+                .endpoint
+                .connect_with(config, address, &server_name)
+                .ok()?
+                .await
+                .ok()?;
+            if self.checking && !is_server(&connection, &server_name, PEER) {
+                connection.close(0u32.into(), b"not the peer named");
+                return None;
+            }
+            let mut options = vec![implementation_option()];
+            if let Some(own) = own {
+                options.push(KeyValue::Bytes(
+                    moqt_location::PEER_OPTION,
+                    own.into_bytes(),
+                ));
+            }
+            Session::start(connection, Role::Client, options).await.ok()
+        };
+        // A peer that does not answer is given up soon, and asked again
+        // later by the search that wanted it.
+        let session = tokio::time::timeout(PEER_CONNECT_TIMEOUT, linking)
+            .await
+            .ok()??;
+        let session_id = self.state.borrow_mut().next_id();
+        self.peers
+            .borrow_mut()
+            .insert(key.clone(), (session_id, session.clone()));
+        self.peer_sessions.borrow_mut().insert(session_id);
+        let (hub, name, serving) = (self.clone(), key, session.clone());
+        spawn_local(async move {
+            run_session(&hub, session_id, &serving, None, false).await;
+            let mut peers = hub.peers.borrow_mut();
+            if peers.get(&name).is_some_and(|(id, _)| *id == session_id) {
+                peers.remove(&name);
+            }
+            hub.peer_sessions.borrow_mut().remove(&session_id);
+        });
+        Some((session_id, session))
+    }
+}
+
+/// What a relay above may be: a core relay, or a relay with relays below.
+const ABOVE: &[device_auth::ServerRole] = &[
+    device_auth::ServerRole::CoreRelay,
+    device_auth::ServerRole::Relay,
+];
+/// What a peer must be.
+const PEER: &[device_auth::ServerRole] = &[device_auth::ServerRole::CoreRelay];
+
+/// Whether the server on a connection we opened is the one we meant:
+/// its certificate names a server of one of `roles` whose own
+/// name, `<name>.<role>.<network>`, is the one we connected to. TLS has
+/// checked the certificate against the issuer and that name as a host
+/// already; this checks the role and name the certificate itself carries.
+fn is_server(
+    connection: &quinn::Connection,
+    server_name: &str,
+    roles: &[device_auth::ServerRole],
+) -> bool {
+    matches!(
+        device_auth::peer_identity(connection),
+        Some(device_auth::Identity::Server { role, name })
+            if roles.contains(&role) && device_auth::server_name(role, &name) == server_name
+    )
+}
+
+/// How many streams of one kind a session holds open, and how many it may.
+struct Allowance {
+    open: Rc<Cell<u32>>,
+    limit: u32,
+    max: u32,
+}
+
+impl Allowance {
+    fn new(start: u32, max: u32) -> Allowance {
+        Allowance {
+            open: Rc::new(Cell::new(0)),
+            limit: start.max(1),
+            max: max.max(start).max(1),
+        }
+    }
+
+    /// Counts a stream the peer opened. Returns the new limit when half of
+    /// the old one is in use, so the peer never waits for more.
+    fn opened(&mut self) -> Option<u32> {
+        self.open.set(self.open.get() + 1);
+        if self.open.get() < self.limit / 2 || self.limit >= self.max {
+            return None;
+        }
+        self.limit = self.limit.saturating_mul(2).min(self.max);
+        Some(self.limit)
+    }
+}
+
+/// One session, from its handshake to its end.
+async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
+    let Ok(connection) = incoming.await else {
+        return;
+    };
+    let mut options = vec![implementation_option()];
+    // On a server with a relay per core, how many.
+    if let Some(register) = hub.register.borrow().as_ref() {
+        options.push(KeyValue::Int(moqt_location::CORES_OPTION, register.cores()));
+    }
+    // Our time, before anything is checked, so a device refused for a
+    // count ahead of our clock has it.
+    if hub.limits.clock.synchronised() {
+        options.push(KeyValue::Int(
+            moqt_location::TIME_OPTION,
+            moqt_location::now_ms(),
+        ));
+    }
+    let Ok(session) = Session::start(connection, Role::Server, options).await else {
+        return;
+    };
+    let who = match identify(&hub, &session) {
+        Ok(who) => who,
+        Err(why) => {
+            add(&hub.devices_refused, 1);
+            session.close(session_error::UNAUTHORIZED, why);
+            return;
+        }
+    };
+    // The soft limit is for devices: peer core relays, relays below
+    // and servers whose certificate says what they are are always taken,
+    // as calls across the network need them.
+    let limited = match who {
+        Who::Peer | Who::RelayBelow { .. } | Who::Renewing(_) => false,
+        Who::Server(_) => !hub.checking,
+        Who::Device(_) => true,
+    };
+    if limited && hub.sessions.get() >= hub.limits.sessions_max {
+        add(&hub.redirected, 1);
+        send_elsewhere(&hub, &session, &hub.limits.elsewhere).await;
+        return;
+    }
+    // A draining relay takes no new devices.
+    let draining = hub.draining.borrow().clone();
+    if let (Some(elsewhere), Who::Device(_)) = (draining, &who) {
+        add(&hub.drained, 1);
+        send_elsewhere(&hub, &session, &elsewhere).await;
+        return;
+    }
+    let counted = match &who {
+        Who::Device(device) | Who::Renewing(device) => Some(device.connect_count),
+        Who::RelayBelow { connect_count, .. } => Some(*connect_count),
+        _ => None,
+    };
+    // A count far ahead of our clock would win every comparison for good.
+    if let (Some(_), Some(count)) = (&hub.locations, counted) {
+        if count > moqt_location::count_limit(hub.limits.count_ahead_max) {
+            add(&hub.devices_ahead, 1);
+            session.close(
+                session_error::UNAUTHORIZED,
+                "connect count ahead of the clock",
+            );
+            return;
+        }
+    }
+    // The name a verified device is checked under; none for sessions
+    // that are not checked.
+    let scope = match &who {
+        Who::Device(device) | Who::Renewing(device) => device.verified.clone().map(Rc::new),
+        _ => None,
+    };
+    if matches!(who, Who::Device(_)) && scope.is_some() {
+        add(&hub.devices_verified, 1);
+    }
+    // One session per verified device. A device that connects
+    // again after a crash would otherwise find its old session holding
+    // its tracks until the idle timeout; the higher connect count is the
+    // newer session, and the older one is ended at once. A connect older
+    // than the session here is refused. Only names from certificates
+    // count, so nobody can end another device's session.
+    let connect_count = counted.unwrap_or(0);
+    if let Some(name) = &scope {
+        let here = hub
+            .ruled
+            .borrow()
+            .get(&**name)
+            .map(|older| (older.connect_count, older.session_id, older.session.clone()));
+        if here
+            .as_ref()
+            .is_some_and(|(known, _, _)| *known >= connect_count)
+        {
+            add(&hub.devices_older, 1);
+            session.close(
+                session_error::UNAUTHORIZED,
+                "a newer session of this device is here",
+            );
+            return;
+        }
+        let moves = session
+            .peer_setup()
+            .iter()
+            .any(|option| option.kind() == moqt_location::MOVE_OPTION);
+        // Its session on another core of this server, asked before
+        // the older session here is touched: a connect the register
+        // refuses, as a newer session is on another core, ends nothing
+        // here.
+        let taken = hub
+            .register
+            .borrow()
+            .as_ref()
+            .is_none_or(|register| register.arrive(name, connect_count, moves));
+        if !taken {
+            add(&hub.devices_older, 1);
+            session.close(
+                session_error::UNAUTHORIZED,
+                "a newer session of this device is here",
+            );
+            return;
+        }
+        // The older session here, a renewing server's as a device's.
+        if let Some((_, older_id, older)) = here {
+            if moves {
+                // Make before break: the new session takes
+                // over what the older one publishes, the device closes
+                // the older one; we end it once it carries no call.
+                add(&hub.devices_moved, 1);
+                spawn_local(leave_when_idle(hub.clone(), older_id, older));
+            } else {
+                add(&hub.devices_replaced, 1);
+                older.close(session_error::NO_ERROR, "the device connected again");
+            }
+        }
+    }
+    let session_id = hub.state.borrow_mut().next_id();
+    add(&hub.sessions, 1);
+    let peer = matches!(who, Who::Peer);
+    let is_device = matches!(who, Who::Device(_));
+    let is_relay_below = matches!(who, Who::RelayBelow { .. });
+    if peer {
+        hub.peer_sessions.borrow_mut().insert(session_id);
+    }
+    // A relay below: its feed is merged into ours. Its relay entry
+    // is entered once the feed starts over this link, as a standby link of
+    // it is no way to reach it.
+    // What a relay below may serve, from its certificate narrowed by the
+    // file: its requests are checked against it, and the
+    // lines of its feed.
+    // A server's ordinary session may renew on its own path alone; the
+    // issuer service watches them all.
+    if let Who::Server(Some((role, name))) = &who {
+        if *role != device_auth::ServerRole::Enroll {
+            let own = moqt_location::renewal::server_namespace(*role, name);
+            hub.renewal_paths.borrow_mut().insert(session_id, own);
+        }
+    }
+    let mut relay_grants = None;
+    if let Who::RelayBelow {
+        name,
+        connect_count,
+        scope,
+    } = &who
+    {
+        hub.relay_names
+            .borrow_mut()
+            .insert(session_id, name.clone());
+        let limited = scope.as_ref().map(|scope| {
+            let name = String::from_utf8_lossy(name).into_owned();
+            let certificate = Serving::of(scope);
+            let limited = hub.relay_scopes.borrow().limit(&name, certificate.clone());
+            let (grants, granted) = watch::channel(Rc::new(limited.grants()));
+            let (limits, limited) = watch::channel(Rc::new(limited));
+            hub.scoped.borrow_mut().insert(
+                session_id,
+                Scoped {
+                    name,
+                    session: session.clone(),
+                    certificate,
+                    limited: limits,
+                    grants,
+                },
+            );
+            relay_grants = Some(granted);
+            limited
+        });
+        if hub.locations.is_some() {
+            spawn_local(take_feed_below(
+                hub.clone(),
+                session_id,
+                session.clone(),
+                name.clone(),
+                *connect_count,
+                limited,
+            ));
+        }
+    }
+    let claimed = match who {
+        Who::Device(device) => Some((device.name, device.connect_count)),
+        _ => None,
+    };
+    let grants = scope
+        .clone()
+        .map(|name| {
+            let granted = Rc::new(hub.rules.borrow().grants(&name));
+            let (sender, grants) = watch::channel(granted);
+            let ruled = Ruled {
+                session_id,
+                session: session.clone(),
+                connect_count,
+                grants: sender,
+            };
+            hub.ruled.borrow_mut().insert(name, ruled);
+            grants
+        })
+        .or(relay_grants);
+    let device = hub.locations.as_ref().zip(claimed);
+    if let Some((locations, (device, connect_count))) = &device {
+        locations.feed.arrived(device, *connect_count, session_id);
+    }
+    if is_device {
+        hub.devices.borrow_mut().insert(session_id, session.clone());
+        if let Some(name) = &scope {
+            hub.device_names
+                .borrow_mut()
+                .insert(session_id, name.clone());
+        }
+    }
+    if is_relay_below {
+        hub.relays_below
+            .borrow_mut()
+            .insert(session_id, session.clone());
+    }
+    // A session that asked hears whether we reach the core, now if we are
+    // cut off, and whenever that changes.
+    let wants_reach = session
+        .peer_setup()
+        .iter()
+        .any(|option| option.kind() == REACH_OPTION);
+    if wants_reach {
+        hub.reach_below
+            .borrow_mut()
+            .insert(session_id, session.clone());
+        if let Some(cut) = hub.cut_off_now() {
+            add(&hub.reach_sent, 1);
+            let below = session.clone();
+            spawn_local(async move {
+                let _ = below.send_reach(cut.core, cut.cut_off_ms).await;
+            });
+        }
+    }
+    let winding = spawn_local(wind_down(
+        hub.clone(),
+        session_id,
+        session.clone(),
+        is_relay_below,
+    ));
+    run_session(&hub, session_id, &session, grants, is_device).await;
+    winding.abort();
+    hub.reach_below.borrow_mut().remove(&session_id);
+    hub.devices.borrow_mut().remove(&session_id);
+    hub.device_names.borrow_mut().remove(&session_id);
+    hub.relays_below.borrow_mut().remove(&session_id);
+    // Each request's task removes what it registered once it sees the
+    // session end.
+    hub.sessions.set(hub.sessions.get() - 1);
+    // A newer session of the device may have taken its place.
+    if let Some(name) = &scope {
+        let mut ruled = hub.ruled.borrow_mut();
+        if ruled
+            .get(&**name)
+            .is_some_and(|ours| ours.session_id == session_id)
+        {
+            ruled.remove(&**name);
+        }
+        if let Some(register) = hub.register.borrow().as_ref() {
+            register.left(name, connect_count);
+        }
+    }
+    hub.scoped.borrow_mut().remove(&session_id);
+    hub.relay_names.borrow_mut().remove(&session_id);
+    hub.renewal_paths.borrow_mut().remove(&session_id);
+    if peer {
+        hub.peer_sessions.borrow_mut().remove(&session_id);
+    }
+    if let Some((locations, (device, _))) = &device {
+        locations.feed.departed(device, session_id);
+    }
+}
+
+/// How often a session waiting for its call to end, to be asked to
+/// reconnect, looks again; its call is over once it has had no live
+/// track for `CALL_QUIET` checks in a row (a second), not in a moment
+/// while the call's track is moved, as after a fault upstream.
+const CALL_CHECK: Duration = Duration::from_millis(200);
+const CALL_QUIET: u32 = 5;
+
+/// Keeps a session within the certificates it was opened with, as TLS checks them only at the handshake. A session whose
+/// peer's certificate is about to end is asked to reconnect (GOAWAY to the
+/// same relay) at random within `wind_down` before it ends; once this
+/// relay has a newer certificate, a session opened with the old one is
+/// asked at random over the time the old one has left, so the sessions of
+/// a relay do not all come back at once. Each is asked no later than
+/// `expiry_margin` before the end. A device or server in a call is asked
+/// once the call is over, a second without a live track; a relay below at its time, as it moves its
+/// tracks make before break. One that stays is closed: a device or server
+/// after the GOAWAY timeout, any session when the certificate ends.
+async fn wind_down(hub: Rc<Hub>, session_id: u64, session: Session, relay_below: bool) {
+    let own = hub.credentials.borrow().clone();
+    let peer_ends = device_auth::peer_not_after(session.connection());
+    // A device or server is asked only after its quiet second, which
+    // must fit before the margin too.
+    let margin = if relay_below {
+        hub.limits.expiry_margin
+    } else {
+        hub.limits.expiry_margin + CALL_CHECK * CALL_QUIET
+    };
+    let Some(going) = moqt_quic::time_to_go(
+        own.as_ref(),
+        peer_ends,
+        margin,
+        hub.limits.wind_down,
+        |first, last| hub.between(first, last),
+    )
+    .await
+    else {
+        return;
+    };
+    let ends_at = going.ends;
+    if !relay_below {
+        hub.call_ended(session_id, ends_at).await;
+    }
+    let left = ends_at.saturating_duration_since(Instant::now());
+    if !left.is_zero() && going.asked {
+        add(&hub.sent_to_reconnect, 1);
+        let stay = if relay_below {
+            left
+        } else {
+            hub.limits.goaway_timeout.min(left)
+        };
+        if session.send_goaway(b"", millis(stay)).await.is_ok()
+            && tokio::time::timeout(stay, session.closed()).await.is_ok()
+        {
+            return;
+        }
+        if stay < left {
+            // Not while a call runs on it, as one may have come since.
+            if !relay_below {
+                hub.call_ended(session_id, ends_at).await;
+            }
+            if Instant::now() < ends_at {
+                session.close(session_error::GOAWAY_TIMEOUT, "stayed after GOAWAY");
+                return;
+            }
+        }
+    }
+    tokio::time::sleep_until(ends_at).await;
+    // A call is never cut by a certificate's end: it ends
+    // first, within the longest call.
+    if !relay_below {
+        hub.call_ended(session_id, ends_at + hub.limits.longest_call)
+            .await;
+    }
+    if session.connection().close_reason().is_none() {
+        add(&hub.closed_at_expiry, 1);
+        session.close(session_error::UNAUTHORIZED, "certificate expired");
+    }
+}
+
+/// Ends this core's sessions of devices that connected again on another
+/// core of the server: at once after a crash, once the
+/// call is over for a device that moves.
+async fn end_for_other_cores(
+    hub: Rc<Hub>,
+    mut endings: tokio::sync::mpsc::UnboundedReceiver<cores::Ending>,
+) {
+    while let Some(ending) = endings.recv().await {
+        let older = hub
+            .ruled
+            .borrow()
+            .get(&ending.name)
+            .filter(|ours| ours.connect_count <= ending.connect_count)
+            .map(|ours| (ours.session_id, ours.session.clone()));
+        let Some((older_id, older)) = older else {
+            continue;
+        };
+        if ending.moves {
+            add(&hub.devices_moved, 1);
+            spawn_local(leave_when_idle(hub.clone(), older_id, older));
+        } else {
+            add(&hub.devices_replaced, 1);
+            older.close(session_error::NO_ERROR, "the device connected again");
+        }
+    }
+}
+
+/// An older session of a device that moved make before break:
+/// the device closes it once its new session has taken over; if it
+/// does not, it is ended once it carries no call, within the longest call.
+async fn leave_when_idle(hub: Rc<Hub>, session_id: u64, session: Session) {
+    let until = Instant::now() + hub.limits.longest_call;
+    tokio::select! {
+        _ = session.closed() => {}
+        _ = hub.call_ended(session_id, until) => {
+            session.close(session_error::NO_ERROR, "a newer session of the device took over");
+        }
+    }
+}
+
+/// A namespace the draft reserves (3.2.1), other than the one our own
+/// extension defines: `.relay/<role>/<name>`, where servers renew their
+/// certificates. A renewing session is held to its own
+/// path, a server's ordinary session may use only its own
+/// (`Hub::renewal_paths`), the issuer service watches them all, and no
+/// device ever has one.
+fn reserved(namespace: &Namespace) -> bool {
+    is_reserved(namespace)
+        && namespace.fields().first().map(Vec::as_slice)
+            != Some(moqt_location::renewal::RELAY_NAMESPACE.as_bytes())
+}
+
+/// Serves one session until it ends: its datagrams, its requests and its
+/// subgroup streams. Every session runs here, the link to the relay above
+/// included. A device's limits rise only to the device maximums.
+async fn run_session(
+    hub: &Rc<Hub>,
+    session_id: u64,
+    session: &Session,
+    grants: Option<GrantsWatch>,
+    device: bool,
+) {
+    let mut scratch = Vec::with_capacity(1500);
+    let connection = session.connection().clone();
+    let limits = &hub.limits;
+    let (requests_max, streams_max) = if device {
+        (
+            limits.requests_max.min(limits.device_requests_max),
+            limits.streams_max.min(limits.device_streams_max),
+        )
+    } else {
+        (limits.requests_max, limits.streams_max)
+    };
+    let mut requests = Allowance::new(limits.requests_start, requests_max);
+    connection.set_max_concurrent_bi_streams(requests.limit.into());
+    let mut streams = Allowance::new(limits.streams_start, streams_max);
+    connection.set_max_concurrent_uni_streams(streams.limit.into());
+    loop {
+        tokio::select! {
+            datagram = session.read_datagram() => {
+                let Ok(datagram) = datagram else { break };
+                if let Err(error) = hub.datagram(session_id, &datagram, &mut scratch) {
+                    let close = Close::from(error);
+                    session.close(close.code, close.reason);
+                    break;
+                }
+            }
+            incoming = session.accept_request() => {
+                let Ok(incoming) = incoming else { break };
+                if let Some(limit) = requests.opened() {
+                    connection.set_max_concurrent_bi_streams(limit.into());
+                }
+                let handling = request(
+                    hub.clone(),
+                    session_id,
+                    session.clone(),
+                    incoming,
+                    grants.clone(),
+                );
+                let open = requests.open.clone();
+                spawn_local(async move {
+                    handling.await;
+                    open.set(open.get() - 1);
+                });
+            }
+            stream = session.accept_subgroup() => {
+                let Ok(stream) = stream else { break };
+                if let Some(limit) = streams.opened() {
+                    connection.set_max_concurrent_uni_streams(limit.into());
+                }
+                let handling = subgroup(hub.clone(), session_id, stream);
+                let open = streams.open.clone();
+                spawn_local(async move {
+                    handling.await;
+                    open.set(open.get() - 1);
+                });
+            }
+        }
+    }
+}
+
+/// Who a session is, as far as devices go.
+struct Identity {
+    name: Vec<u8>,
+    connect_count: u64,
+    /// The namespace of a device that showed a certificate.
+    verified: Option<Namespace>,
+}
+
+/// Who a session is.
+enum Who {
+    /// A device: verified by its certificate, or only named in its SETUP
+    /// where devices are not checked.
+    Device(Identity),
+    /// A relay below, by its name, linking up to us.
+    RelayBelow {
+        name: Vec<u8>,
+        connect_count: u64,
+        /// What its certificate lets it serve, where certificates are
+        /// checked; without checks, anything.
+        scope: Option<device_auth::Scope>,
+    },
+    /// A peer core relay: its requests are never passed on.
+    Peer,
+    /// A relay or location server renewing its own certificate: it shows its certificate and claims nothing, and is held to
+    /// `.relay/<role>/<name>` as a device is to its namespace, with one
+    /// session per name. Not a device: it is in no location feed.
+    Renewing(Identity),
+    /// Any other server, by its certificate's role and name: telesto, a
+    /// director, the issuer service; without checks, anything at all.
+    Server(Option<(device_auth::ServerRole, String)>),
+}
+
+/// Finds out who a session is. Where certificates are checked, the certificate decides, which TLS has verified against the
+/// issuer: a device's name is its namespace; a server's name carries its
+/// role, and what a server claims in its SETUP must match it. A relay may
+/// link up only with a relay certificate of the name it gives, and only a
+/// core relay may be a peer; telesto and directors may connect; a
+/// session without a certificate may not. Without checks, the SETUP alone
+/// says who a session is. `Err` says why it must be closed.
+fn identify(hub: &Hub, session: &Session) -> Result<Who, &'static str> {
+    use device_auth::{Identity as Certified, ServerRole};
+    let setup = session.peer_setup();
+    let relay_claim = moqt_location::relay_name_of(setup);
+    let peer_claim = moqt_location::peer_name_of(setup);
+    let device_claim = moqt_location::device_name_of(setup);
+    let connect_count = moqt_location::connect_count_of(setup);
+    if !hub.checking {
+        if let Some(name) = relay_claim {
+            let connect_count = connect_count.ok_or("no connect count")?;
+            return Ok(Who::RelayBelow {
+                name,
+                connect_count,
+                scope: None,
+            });
+        }
+        if peer_claim.is_some() {
+            return Ok(Who::Peer);
+        }
+        return Ok(match (device_claim, connect_count) {
+            (Some(name), Some(connect_count)) => Who::Device(Identity {
+                name,
+                connect_count,
+                verified: None,
+            }),
+            _ => Who::Server(None),
+        });
+    }
+    match device_auth::peer_identity(session.connection()) {
+        None => Err("no certificate"),
+        Some(Certified::Device(name)) => {
+            if relay_claim.is_some() || peer_claim.is_some() {
+                return Err("a device is no relay");
+            }
+            if device_claim.is_some_and(|claimed| claimed != name.as_bytes()) {
+                return Err("name other than the certificate's");
+            }
+            let namespace =
+                moqt_location::device_namespace(name.as_bytes()).ok_or("name is no namespace")?;
+            Ok(Who::Device(Identity {
+                name: name.into_bytes(),
+                connect_count: connect_count.ok_or("no connect count")?,
+                verified: Some(namespace),
+            }))
+        }
+        Some(Certified::Server { role, name }) => {
+            if device_claim.is_some() {
+                return Err("a server is no device");
+            }
+            if let Some(claimed) = relay_claim {
+                if role != ServerRole::Relay || claimed != name.as_bytes() {
+                    return Err("relay name other than the certificate's");
+                }
+                let connect_count = connect_count.ok_or("no connect count")?;
+                let scope = device_auth::peer_scope(session.connection()).unwrap_or_default();
+                return Ok(Who::RelayBelow {
+                    name: claimed,
+                    connect_count,
+                    scope: Some(scope),
+                });
+            }
+            if let Some(claimed) = peer_claim {
+                if role != ServerRole::CoreRelay || claimed != name.as_bytes() {
+                    return Err("peer name other than the certificate's");
+                }
+                return Ok(Who::Peer);
+            }
+            if matches!(
+                role,
+                ServerRole::Relay | ServerRole::CoreRelay | ServerRole::LocationServer
+            ) {
+                let namespace = moqt_location::renewal::server_namespace(role, &name);
+                return Ok(Who::Renewing(Identity {
+                    name: namespace.fields().join(&b'/'),
+                    connect_count: connect_count.ok_or("no connect count")?,
+                    verified: Some(namespace),
+                }));
+            }
+            match role {
+                // The issuer service hears certificate requests and answers
+                // them in devices' namespaces.
+                ServerRole::CallServer | ServerRole::Director | ServerRole::Enroll => {
+                    Ok(Who::Server(Some((role, name))))
+                }
+                _ => Err("role not taken here"),
+            }
+        }
+    }
+}
+
+/// The soft limit: tells a new session where to go instead, refuses
+/// whatever it asks meanwhile (with GOING_AWAY, 10.4), and closes it if it
+/// stays past the timeout.
+async fn send_elsewhere(hub: &Hub, session: &Session, elsewhere: &[u8]) {
+    let timeout = hub.limits.goaway_timeout;
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    if session.send_goaway(elsewhere, timeout_ms).await.is_err() {
+        return;
+    }
+    let refusing = async {
+        while let Ok(incoming) = session.accept_request().await {
+            // Refused by the session, as a GOAWAY has been sent.
+            let _ = incoming.request().await;
+        }
+    };
+    if tokio::time::timeout(timeout, refusing).await.is_err() {
+        session.close(session_error::GOAWAY_TIMEOUT, "stayed after GOAWAY");
+    }
+}
+
+async fn request(
+    hub: Rc<Hub>,
+    session_id: u64,
+    session: Session,
+    incoming: Incoming,
+    grants: Option<GrantsWatch>,
+) {
+    let Ok(Some(request)) = incoming.request().await else {
+        return;
+    };
+    let want = Want::of(&request.message);
+    if !hub.may_renew_there(session_id, want.as_ref()) {
+        add(&hub.requests_outside, 1);
+        let outside = refusal(request_error::UNAUTHORIZED, "another server's renewal path");
+        let _ = request.reject(outside).await;
+        return;
+    }
+    let guard = Guard::new(grants, want);
+    if !guard.allowed_now() {
+        add(&hub.requests_outside, 1);
+        let outside = refusal(request_error::UNAUTHORIZED, "not allowed by the rules");
+        let _ = request.reject(outside).await;
+        return;
+    }
+    // The relay above asks for our location feed over our link;
+    // nobody else may read it.
+    if let (
+        Some(locations),
+        Message::Subscribe {
+            namespace, name, ..
+        },
+    ) = (&hub.locations, &request.message)
+    {
+        if *namespace == moqt_location::track_namespace(&locations.name)
+            && name == moqt_location::TRACK_NAME
+        {
+            // Over a standby link the feed starts once the link is active,
+            // so the relays above report us under one of them only.
+            let from_above = hub.link_sessions.borrow().contains(&session_id)
+                || hub
+                    .upstream
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == session_id);
+            if from_above {
+                let track_alias = hub.state.borrow_mut().next_id();
+                let active = active_link(hub.clone(), session_id);
+                return locations
+                    .feed
+                    .serve(request, &session, track_alias, active)
+                    .await;
+            }
+            let refused = refusal(request_error::UNAUTHORIZED, "only the relay above");
+            let _ = request.reject(refused).await;
+            return;
+        }
+    }
+    match request.kind() {
+        RequestKind::Subscribe => subscribe(hub, session_id, session, request, guard).await,
+        RequestKind::PublishNamespace => announce(hub, session_id, session, request, guard).await,
+        RequestKind::SubscribeNamespace => watch_namespaces(hub, session_id, request, guard).await,
+        RequestKind::Publish => publish(hub, session_id, session, request, guard).await,
+        RequestKind::SubscribeTracks => {
+            watch_tracks(hub, session_id, session, request, guard).await
+        }
+        RequestKind::Fetch => fetch::fetch(hub, session_id, request, guard).await,
+    }
+}
+
+/// A subscriber's SUBSCRIBE, for as long as the subscription lasts.
+async fn subscribe(
+    hub: Rc<Hub>,
+    session_id: u64,
+    session: Session,
+    mut request: Request,
+    mut guard: Guard,
+) {
+    let Message::Subscribe {
+        namespace,
+        name,
+        parameters,
+        ..
+    } = &request.message
+    else {
+        return;
+    };
+    if reserved(namespace) {
+        let reserved = refusal(request_error::DOES_NOT_EXIST, "reserved namespace");
+        let _ = request.reject(reserved).await;
+        return;
+    }
+    if matches!(
+        parameters.subscription_filter,
+        Some(Filter::AbsoluteRange(..))
+    ) {
+        let unsupported = refusal(request_error::NOT_SUPPORTED, "range filter needs a cache");
+        let _ = request.reject(unsupported).await;
+        return;
+    }
+    let streams = Rc::new(Cell::new(0));
+    let evicted = Rc::new(Notify::new());
+    let downstream = Downstream {
+        session_id,
+        session,
+        live: false,
+        forward: parameters.forward.unwrap_or(true),
+        streams: streams.clone(),
+        evicted: evicted.clone(),
+    };
+    // How long this subscriber waits for a publisher (10.2.6).
+    let wait = Duration::from_millis(parameters.rendezvous_timeout.unwrap_or(0));
+    let wait = wait.min(hub.limits.wait_max);
+    let joined = hub.join((namespace.clone(), name.clone()), downstream, wait);
+    let (track_id, mut status) = match joined {
+        Ok(joined) => joined,
+        Err(error) => {
+            let _ = request.reject(error).await;
+            return;
+        }
+    };
+
+    // The draft wants the upstream subscription established before
+    // SUBSCRIBE_OK goes downstream (9.4). Until then the subscriber may
+    // give up, and a track without a publisher is waited for only so long.
+    let deadline = tokio::time::sleep(wait);
+    tokio::pin!(deadline);
+    let properties = loop {
+        let current = status.borrow_and_update().clone();
+        let refused = match current {
+            Status::Live(properties) => break properties,
+            Status::Failed(error) => Some(error),
+            Status::Ended => Some(refusal(request_error::DOES_NOT_EXIST, "track ended")),
+            Status::Gone => Some(going_away()),
+            Status::Waiting if wait.is_zero() => Some(refusal(
+                request_error::DOES_NOT_EXIST,
+                "no publisher for this track",
+            )),
+            waiting @ (Status::Waiting | Status::Pending) => tokio::select! {
+                // Gone without a word: only a publisher ends a track.
+                changed = status.changed() => match changed {
+                    Ok(()) => continue,
+                    Err(_) => Some(going_away()),
+                },
+                _ = &mut deadline, if matches!(waiting, Status::Waiting) => {
+                    Some(refusal(request_error::TIMEOUT, "no publisher appeared"))
+                }
+                _ = request.cancelled() => None,
+                _ = guard.lost() => {
+                    add(&hub.requests_revoked, 1);
+                    Some(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
+                }
+                _ = evicted.notified() => Some(going_away()),
+            },
+        };
+        hub.leave(track_id, session_id);
+        if let Some(error) = refused {
+            let _ = request.reject(error).await;
+        }
+        return;
+    };
+    let accepted = Message::SubscribeOk {
+        track_alias: track_id,
+        parameters: Parameters {
+            largest_object: hub.largest(track_id),
+            ..Parameters::default()
+        },
+        properties,
+    };
+    let Ok(mut responder) = request.accept(accepted).await else {
+        hub.leave(track_id, session_id);
+        return;
+    };
+    hub.set_live(track_id, session_id);
+    hub.call_over(session_id);
+
+    let end = tokio::select! {
+        end = responder.ended() => Ending::Peer(end),
+        over = track_over(&mut status) => over,
+        _ = guard.lost() => Ending::Revoked,
+        _ = evicted.notified() => Ending::Gone,
+    };
+    hub.leave(track_id, session_id);
+    let _ = match end {
+        Ending::Peer(RequestEnd::Cancelled) => return,
+        Ending::Peer(RequestEnd::UpdateRefused) => {
+            let status = publish_done::UPDATE_FAILED;
+            responder
+                .done(status, streams.get(), "update not supported")
+                .await
+        }
+        Ending::TrackOver => {
+            let status = publish_done::TRACK_ENDED;
+            responder.done(status, streams.get(), "track ended").await
+        }
+        Ending::Gone => {
+            let status = publish_done::GOING_AWAY;
+            responder
+                .done(status, streams.get(), "publisher went away")
+                .await
+        }
+        Ending::Revoked => {
+            add(&hub.requests_revoked, 1);
+            let status = publish_done::UNAUTHORIZED;
+            responder
+                .done(status, streams.get(), "no longer allowed")
+                .await
+        }
+    };
+}
+
+/// How a subscription we serve ended.
+enum Ending {
+    /// The subscriber ended it, or asked for an update we refuse.
+    Peer(RequestEnd),
+    /// The publisher ended the track.
+    TrackOver,
+    /// The publisher went away: the subscriber, a relay, looks for the
+    /// track elsewhere.
+    Gone,
+    /// Changed rules no longer allow it.
+    Revoked,
+}
+
+/// Resolves once the track is over for its subscribers: ended by its
+/// publisher, or gone with it.
+async fn track_over(status: &mut watch::Receiver<Status>) -> Ending {
+    let over = status
+        .wait_for(|status| matches!(status, Status::Ended | Status::Failed(_) | Status::Gone))
+        .await;
+    // Gone without a word: only a publisher ends a track.
+    match over.as_deref() {
+        Ok(Status::Ended | Status::Failed(_)) => Ending::TrackOver,
+        _ => Ending::Gone,
+    }
+}
+
+fn going_away() -> RequestError {
+    refusal(request_error::GOING_AWAY, "publisher went away")
+}
+
+/// A publisher's PUBLISH, for as long as the track lasts (10.10).
+async fn publish(
+    hub: Rc<Hub>,
+    session_id: u64,
+    session: Session,
+    request: Request,
+    mut guard: Guard,
+) {
+    let Message::Publish {
+        namespace,
+        name,
+        track_alias,
+        parameters,
+        properties,
+        ..
+    } = &request.message
+    else {
+        return;
+    };
+    let refused = if reserved(namespace) {
+        Some(refusal(request_error::DOES_NOT_EXIST, "reserved namespace"))
+    } else if properties
+        .iter()
+        .any(|property| MANDATORY_PROPERTIES.contains(&property.kind()))
+    {
+        Some(refusal(
+            request_error::UNSUPPORTED_EXTENSION,
+            "track needs an extension this relay lacks",
+        ))
+    } else {
+        None
+    };
+    if let Some(error) = refused {
+        let _ = request.reject(error).await;
+        return;
+    }
+    let key = (namespace.clone(), name.clone());
+    let uplink = (session_id, *track_alias);
+    let properties = properties.clone();
+
+    // The relay below offers again, over another of its links, a track it
+    // sends us: the track moves to the new link. A track we get
+    // from a peer core relay or the relay above, published below us now,
+    // moves the same way: the device came here.
+    let below = !hub.routes_itself(session_id);
+    let moving = {
+        let siblings = hub.siblings(session_id);
+        let state = hub.state.borrow();
+        state.by_name.get(&key).copied().filter(|id| {
+            state.tracks.get(id).is_some_and(|track| {
+                track.moving.is_none()
+                    && track.uplink.is_some_and(|(publisher, _)| {
+                        siblings.contains(&publisher) || (below && hub.routes_itself(publisher))
+                    })
+            })
+        })
+    };
+    if let Some(id) = moving {
+        if below && hub.siblings(session_id).is_empty() {
+            add(&hub.taken_over, 1);
+        }
+        return take_over_publish(hub, id, uplink, session, request).await;
+    }
+
+    // The track is ours to fill if subscribers wait for it, or if it is
+    // new and somebody asked for the tracks of its namespace.
+    let above = hub.upstream_for(session_id);
+    let started = {
+        let mut state = hub.state.borrow_mut();
+        let known = state.by_name.get(&key).copied();
+        // A subscription that went up, or to a peer core relay, and still
+        // waits for its answer is taken over by a publisher below: a call
+        // between two devices of this relay stays here, and a device
+        // that moved here is served from here. The subscription
+        // elsewhere is cancelled; a late answer is ignored.
+        let taken_over = known.is_some_and(|id| {
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return false;
+            };
+            let elsewhere = track.source.is_some_and(|source| hub.routes_itself(source));
+            if !below || track.uplink.is_some() || !elsewhere {
+                return false;
+            }
+            track.cancel.notify_one();
+            track.cancel = Rc::new(Notify::new());
+            track.source = None;
+            add(&hub.taken_over, 1);
+            true
+        });
+        let track_id = match known {
+            Some(id) if taken_over => Ok(id),
+            Some(id) if state.waiting.remove(&key) => Ok(id),
+            Some(_) => Err(refusal(
+                request_error::NOT_SUPPORTED,
+                "track already has a publisher",
+            )),
+            None => Ok(state.add_track(key, Status::Pending)),
+        };
+        track_id.and_then(|id| {
+            let mut targets = state.targets(id, session_id);
+            let waits = {
+                let mut track = state.tracks.get_mut(&id).expect("found or just added");
+                // The relay above is offered the track like a session that
+                // asked for tracks, unless it subscribes to it already.
+                if let Some((above_id, above)) = &above {
+                    if !track.subscribers.iter().any(|s| s.session_id == *above_id) {
+                        targets.push(Target {
+                            session_id: *above_id,
+                            session: above.clone(),
+                            forward: true,
+                            blocked: mpsc::channel(1).0,
+                            grants: None,
+                        });
+                    }
+                }
+                if track.subscribers.is_empty() && targets.is_empty() {
+                    None
+                } else {
+                    track.uplink = Some(uplink);
+                    track.largest = parameters.largest_object;
+                    // A subscriber that was live with the publisher before,
+                    // and kept waiting when it left, takes objects at once.
+                    let live = track.subscribers.iter().any(|subscriber| subscriber.live);
+                    Some((track.cancel.clone(), track.ready.clone(), live))
+                }
+            };
+            let Some(waits) = waits else {
+                state.remove_track(id);
+                return Err(refusal(request_error::UNINTERESTED, "nobody listens"));
+            };
+            state.uplinks.insert(uplink, id);
+            Ok((id, targets, waits))
+        })
+    };
+    let (track_id, targets, (cancel, ready, live)) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = request.reject(error).await;
+            return;
+        }
+    };
+    // The subscribers that waited now get their SUBSCRIBE_OK, and the
+    // sessions that asked for tracks get our PUBLISH.
+    hub.set_status(track_id, Status::Live(properties.clone()));
+    hub.offer(track_id, &properties, targets);
+
+    // The publisher may send as soon as it has our answer, so the answer
+    // waits until one subscriber can take objects.
+    let taken = tokio::select! {
+        () = std::future::ready(()), if live => Ok(()),
+        taken = tokio::time::timeout(UPSTREAM_TIMEOUT, ready.notified()) => {
+            taken.map_err(|_| refusal(request_error::UNINTERESTED, "nobody listens"))
+        }
+        // Everybody left, or refused.
+        _ = cancel.notified() => Err(refusal(request_error::UNINTERESTED, "nobody listens")),
+        _ = guard.lost() => {
+            add(&hub.requests_revoked, 1);
+            Err(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
+        }
+    };
+    if let Err(refused) = taken {
+        if refused.code == request_error::UNAUTHORIZED {
+            // Not ended by its publisher: as below.
+            hub.source_ended(track_id, uplink, true);
+        } else {
+            hub.end(track_id, Status::Ended);
+        }
+        let _ = request.reject(refused).await;
+        return;
+    }
+    let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
+        let gone = session.connection().close_reason().is_some();
+        return hub.source_ended(track_id, uplink, gone);
+    };
+    tokio::select! {
+        done = subscription.done() => {
+            let gone = went_away(&done, &session);
+            hub.source_ended(track_id, uplink, gone);
+        }
+        // Dropping the subscription cancels it at the publisher.
+        _ = cancel.notified() => {}
+        // Only its publisher ends a track: one that may no longer
+        // publish it is gone, and subscribers that asked to wait wait on
+        // for another.
+        _ = guard.lost() => {
+            add(&hub.requests_revoked, 1);
+            hub.source_ended(track_id, uplink, true);
+        }
+    }
+}
+
+/// Our PUBLISH of one track to one session that asked for tracks, and the
+/// subscription it starts.
+async fn offer(
+    hub: Rc<Hub>,
+    track_id: u64,
+    name: TrackName,
+    properties: Vec<KeyValue>,
+    target: Target,
+) {
+    // Offered under a prefix the session may hear, so allowed now; it
+    // ends if the rules change.
+    let mut guard = Guard::new(target.grants.clone(), Some(Want::Subscribe(name.0.clone())));
+    let parameters = Parameters {
+        largest_object: hub.largest(track_id),
+        forward: (!target.forward).then_some(false),
+        ..Parameters::default()
+    };
+    let publishing = target.session.publish(
+        name.0.clone(),
+        name.1.clone(),
+        track_id,
+        parameters,
+        properties,
+    );
+    let publication = match tokio::time::timeout(UPSTREAM_TIMEOUT, publishing).await {
+        Ok(Ok(publication)) => Some(publication),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            // No stream to send it on, or no answer: the session can
+            // subscribe by itself (6.1).
+            let _ = target.blocked.try_send(name);
+            None
+        }
+    };
+    let streams = Rc::new(Cell::new(0));
+    let evicted = Rc::new(Notify::new());
+    let accepted = publication.as_ref().map(|publication| Downstream {
+        session_id: target.session_id,
+        session: target.session.clone(),
+        live: true,
+        forward: target.forward && publication.forward(),
+        streams: streams.clone(),
+        evicted: evicted.clone(),
+    });
+    let joined = hub.offer_answered(track_id, accepted);
+    let Some(mut publication) = publication else {
+        return;
+    };
+    hub.call_over(target.session_id);
+    // Gone here meanwhile, or the session gets it another way already:
+    // not ended by its publisher, so not TRACK_ENDED.
+    let Some(mut status) = joined else {
+        let gone = publish_done::GOING_AWAY;
+        let _ = publication.done(gone, 0, "track not here").await;
+        return;
+    };
+    let end = tokio::select! {
+        end = publication.ended() => Ending::Peer(end),
+        over = track_over(&mut status) => over,
+        _ = guard.lost() => Ending::Revoked,
+        _ = evicted.notified() => Ending::Gone,
+    };
+    hub.leave(track_id, target.session_id);
+    let _ = match end {
+        Ending::Peer(RequestEnd::Cancelled) => return,
+        Ending::Peer(RequestEnd::UpdateRefused) => {
+            let status = publish_done::UPDATE_FAILED;
+            publication
+                .done(status, streams.get(), "update not supported")
+                .await
+        }
+        Ending::TrackOver => {
+            let status = publish_done::TRACK_ENDED;
+            publication.done(status, streams.get(), "track ended").await
+        }
+        Ending::Gone => {
+            let status = publish_done::GOING_AWAY;
+            publication
+                .done(status, streams.get(), "publisher went away")
+                .await
+        }
+        Ending::Revoked => {
+            add(&hub.requests_revoked, 1);
+            let status = publish_done::UNAUTHORIZED;
+            publication
+                .done(status, streams.get(), "no longer allowed")
+                .await
+        }
+    };
+}
+
+/// A SUBSCRIBE_TRACKS, for as long as it lasts (10.19).
+async fn watch_tracks(
+    hub: Rc<Hub>,
+    session_id: u64,
+    session: Session,
+    request: Request,
+    mut guard: Guard,
+) {
+    let Message::SubscribeTracks {
+        prefix, parameters, ..
+    } = &request.message
+    else {
+        return;
+    };
+    let prefix = prefix.clone();
+    let only = parameters.track_name.clone();
+    let forward = parameters.forward.unwrap_or(true);
+    let (blocked_tx, mut blocked) = mpsc::channel(BLOCKED_BACKLOG);
+    let registered = {
+        let mut state = hub.state.borrow_mut();
+        let overlaps = state.track_watchers.iter().any(|watcher| {
+            watcher.session_id == session_id
+                && (watcher.prefix.is_prefix_of(&prefix) || prefix.is_prefix_of(&watcher.prefix))
+        });
+        if overlaps {
+            None
+        } else {
+            let id = state.next_id();
+            state.track_watchers.push(TrackWatcher {
+                id,
+                session_id,
+                session: session.clone(),
+                prefix: prefix.clone(),
+                name: only.clone(),
+                forward,
+                blocked: blocked_tx.clone(),
+                grants: guard.grants.clone(),
+            });
+            Some(id)
+        }
+    };
+    let Some(watcher_id) = registered else {
+        let overlap = refusal(request_error::PREFIX_OVERLAP, "prefix overlaps another");
+        let _ = request.reject(overlap).await;
+        return;
+    };
+    let unregister = || {
+        let mut state = hub.state.borrow_mut();
+        state
+            .track_watchers
+            .retain(|watcher| watcher.id != watcher_id);
+    };
+    let Ok(mut responder) = request.accept(request_ok()).await else {
+        return unregister();
+    };
+    // Asked above too, for as long as it stands here: tracks published
+    // above come down to us as PUBLISH, and on to this session; again to a
+    // new session above after a break.
+    let ask_above = || async {
+        match hub.upstream_for(session_id) {
+            Some((_, above)) => {
+                let parameters = Parameters {
+                    track_name: only.clone(),
+                    ..Parameters::default()
+                };
+                above
+                    .subscribe_tracks(prefix.clone(), parameters)
+                    .await
+                    .ok()
+            }
+            None => None,
+        }
+    };
+    let mut changes = hub.upstream_changes.0.subscribe();
+    // While the relay above is silent, our own request may end.
+    let mut _above = tokio::select! {
+        above = ask_above() => above,
+        _ = responder.ended() => return unregister(),
+        _ = guard.lost() => {
+            add(&hub.requests_revoked, 1);
+            return unregister();
+        }
+    };
+    // The tracks that exist now; later ones are offered as they appear.
+    let existing: Vec<(u64, Vec<KeyValue>)> = {
+        let state = hub.state.borrow();
+        let wanted = |track: &Track| {
+            prefix.is_prefix_of(&track.name.0)
+                && only.as_ref().is_none_or(|name| *name == track.name.1)
+                && track
+                    .uplink
+                    .is_some_and(|(publisher, _)| publisher != session_id)
+                && !track
+                    .subscribers
+                    .iter()
+                    .any(|subscriber| subscriber.session_id == session_id)
+        };
+        state
+            .tracks
+            .iter()
+            .filter(|(_, track)| wanted(track))
+            .filter_map(|(id, track)| match &*track.status.borrow() {
+                Status::Live(properties) => Some((*id, properties.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    for (track_id, properties) in existing {
+        let target = Target {
+            session_id,
+            session: session.clone(),
+            forward,
+            blocked: blocked_tx.clone(),
+            grants: guard.grants.clone(),
+        };
+        hub.offer(track_id, &properties, vec![target]);
+    }
+    drop(blocked_tx);
+    loop {
+        let name = tokio::select! {
+            name = blocked.recv() => name,
+            _ = responder.ended() => None,
+            _ = guard.lost() => {
+                add(&hub.requests_revoked, 1);
+                None
+            }
+            changed = changes.changed() => {
+                if changed.is_ok() {
+                    _above = tokio::select! {
+                        above = ask_above() => above,
+                        _ = responder.ended() => break,
+                        _ = guard.lost() => {
+                            add(&hub.requests_revoked, 1);
+                            break;
+                        }
+                    };
+                    continue;
+                }
+                None
+            }
+        };
+        let Some((namespace, name)) = name else { break };
+        let Some(suffix) = namespace.suffix_after(&prefix) else {
+            continue;
+        };
+        let message = Message::PublishBlocked { suffix, name };
+        let sent = tokio::time::timeout(WATCH_WRITE_TIMEOUT, responder.send(&message)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            break;
+        }
+    }
+    unregister();
+}
+
+/// One subgroup stream from a publisher, passed to the track's subscribers.
+async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream) {
+    add(&hub.streams_in, 1);
+    let intake = hub
+        .intakes
+        .borrow()
+        .get(&(session_id, stream.header.track_alias))
+        .cloned();
+    if let Some(intake) = intake {
+        let _ = intake.send(stream).await;
+        return;
+    }
+    let found = {
+        let mut state = hub.state.borrow_mut();
+        let uplink = (session_id, stream.header.track_alias);
+        let id = state.uplinks.get(&uplink).copied();
+        let start = Location {
+            group: stream.header.group,
+            object: 0,
+        };
+        // While the track moves, the same group may come both ways. Taken
+        // without the ledger's guard: a stream changes nobody's load.
+        let taken = id.and_then(|id| state.tracks.take(id, uplink, start));
+        if let Some((false, _)) = taken {
+            add(&hub.duplicates_dropped, 1);
+            stream.stop(reset::CANCELLED);
+            return;
+        }
+        id.and_then(|id| state.tracks.get(&id)).map(|track| {
+            let targets: Vec<(Session, Rc<Cell<u64>>)> = track
+                .subscribers
+                .iter()
+                .filter(|subscriber| subscriber.live && subscriber.forward)
+                .map(|subscriber| (subscriber.session.clone(), subscriber.streams.clone()))
+                .collect();
+            (id.unwrap_or_default(), targets)
+        })
+    };
+    let Some((track_id, targets)) = found else {
+        stream.stop(reset::CANCELLED);
+        return;
+    };
+    let header = SubgroupHeader {
+        track_alias: track_id,
+        ..stream.header
+    };
+    let mut writers: Vec<SubgroupWriter> = Vec::with_capacity(targets.len());
+    for (session, streams) in targets {
+        match session.try_open_subgroup(header) {
+            Ok(Some(writer)) => {
+                streams.set(streams.get() + 1);
+                add(&hub.streams_out, 1);
+                writers.push(writer);
+            }
+            _ => add(&hub.streams_dropped, 1),
+        }
+    }
+    let group = stream.header.group;
+    loop {
+        if writers.is_empty() {
+            // Nobody is left to take this subgroup.
+            stream.stop(reset::CANCELLED);
+            return;
+        }
+        match stream.next().await {
+            Ok(Some(received)) => {
+                {
+                    let at = Some(Location {
+                        group,
+                        object: received.object.object,
+                    });
+                    if let Some(at) = at {
+                        hub.state.borrow_mut().tracks.saw(track_id, at);
+                    }
+                }
+                // The object as sent: nothing in it depends on the session.
+                let mut index = 0;
+                while index < writers.len() {
+                    if let Ok(true) = writers[index].try_write_raw(received.raw) {
+                        index += 1;
+                    } else {
+                        // Too far behind, or gone: this subscriber loses
+                        // the stream and the others go on.
+                        let writer = writers.swap_remove(index);
+                        writer.reset(u64::from(reset::TOO_FAR_BEHIND));
+                        add(&hub.streams_dropped, 1);
+                    }
+                }
+            }
+            Ok(None) => {
+                for writer in writers {
+                    writer.finish();
+                }
+                return;
+            }
+            Err(error) => {
+                let code = match error {
+                    Error::Reset(code) => code,
+                    _ => u64::from(reset::INTERNAL_ERROR),
+                };
+                for writer in writers {
+                    writer.reset(code);
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn request_ok() -> Message {
+    Message::RequestOk {
+        parameters: Parameters::default(),
+        properties: Vec::new(),
+    }
+}
+
+/// A publisher's PUBLISH_NAMESPACE, for as long as it stands.
+async fn announce(
+    hub: Rc<Hub>,
+    session_id: u64,
+    session: Session,
+    request: Request,
+    mut guard: Guard,
+) {
+    let Message::PublishNamespace { namespace, .. } = &request.message else {
+        return;
+    };
+    // An empty namespace would match every track: the whole relay's
+    // subscriptions would go to one session.
+    if namespace.fields().is_empty() {
+        let empty = refusal(request_error::UNAUTHORIZED, "namespace without a field");
+        let _ = request.reject(empty).await;
+        return;
+    }
+    if reserved(namespace) {
+        let reserved = refusal(request_error::DOES_NOT_EXIST, "reserved namespace");
+        let _ = request.reject(reserved).await;
+        return;
+    }
+    let namespace = namespace.clone();
+    {
+        let mut state = hub.state.borrow_mut();
+        let publishers = state.published.entry(namespace.clone()).or_default();
+        let first = publishers.is_empty();
+        publishers.push(Publisher {
+            session_id,
+            session: session.clone(),
+        });
+        if first {
+            state.notify(&namespace, true);
+        }
+    }
+    if let Ok(mut responder) = request.accept(request_ok()).await {
+        hub.stop_waiting(&namespace);
+        hub.take_over(session_id, &session, &namespace);
+        // Announced above too, for as long as it stands here, so that
+        // subscriptions there for this namespace come down to us; again
+        // to a new session above after a break.
+        let mut changes = hub.upstream_changes.0.subscribe();
+        loop {
+            let above = hub.upstream_for(session_id);
+            let announcing = async {
+                match &above {
+                    Some((_, above)) => above
+                        .publish_namespace(namespace.clone(), Parameters::default())
+                        .await
+                        .ok(),
+                    None => None,
+                }
+            };
+            // However the request ends, the announcement ends with it,
+            // also while the relay above has not answered; a
+            // refused update closes the stream as the draft asks (10.9.1).
+            let _above = tokio::select! {
+                above = announcing => above,
+                _ = responder.ended() => break,
+                _ = guard.lost() => {
+                    add(&hub.requests_revoked, 1);
+                    break;
+                }
+            };
+            tokio::select! {
+                _ = responder.ended() => break,
+                _ = guard.lost() => {
+                    add(&hub.requests_revoked, 1);
+                    break;
+                }
+                changed = changes.changed() => if changed.is_err() { break },
+            }
+        }
+    }
+    let mut state = hub.state.borrow_mut();
+    let Some(publishers) = state.published.get_mut(&namespace) else {
+        return;
+    };
+    if let Some(at) = publishers
+        .iter()
+        .rposition(|publisher| publisher.session_id == session_id)
+    {
+        publishers.remove(at);
+    }
+    if publishers.is_empty() {
+        state.published.remove(&namespace);
+        state.notify(&namespace, false);
+    }
+}
+
+/// A SUBSCRIBE_NAMESPACE, for as long as it lasts.
+async fn watch_namespaces(hub: Rc<Hub>, session_id: u64, request: Request, mut guard: Guard) {
+    let Message::SubscribeNamespace { prefix, .. } = &request.message else {
+        return;
+    };
+    let prefix = prefix.clone();
+    let (changes_tx, mut changes) = mpsc::channel(WATCH_BACKLOG);
+    let registered = {
+        let mut state = hub.state.borrow_mut();
+        let overlaps = state.watchers.iter().any(|watcher| {
+            watcher.session_id == session_id
+                && (watcher.prefix.is_prefix_of(&prefix) || prefix.is_prefix_of(&watcher.prefix))
+        });
+        if overlaps {
+            None
+        } else {
+            // Namespaces under a prefix sort right after it.
+            let current: Vec<Namespace> = state
+                .published
+                .range(prefix.clone()..)
+                .map_while(|(namespace, _)| namespace.suffix_after(&prefix))
+                .collect();
+            let id = state.next_id();
+            state.watchers.push(Watcher {
+                id,
+                session_id,
+                prefix,
+                changes: changes_tx,
+            });
+            Some((id, current))
+        }
+    };
+    let Some((watcher_id, current)) = registered else {
+        let overlap = refusal(request_error::PREFIX_OVERLAP, "prefix overlaps another");
+        let _ = request.reject(overlap).await;
+        return;
+    };
+    let unregister = || {
+        let mut state = hub.state.borrow_mut();
+        state.watchers.retain(|watcher| watcher.id != watcher_id);
+    };
+    let Ok(mut responder) = request.accept(request_ok()).await else {
+        return unregister();
+    };
+    // What exists now, then every change. Changes that came while the list
+    // was being sent are waiting in the channel, in order.
+    let mut pending = current
+        .into_iter()
+        .map(|suffix| Message::Namespace { suffix })
+        .collect::<std::collections::VecDeque<_>>();
+    loop {
+        let message = match pending.pop_front() {
+            Some(message) => message,
+            None => {
+                let change = tokio::select! {
+                    change = changes.recv() => change,
+                    _ = responder.ended() => None,
+                    _ = guard.lost() => {
+                        add(&hub.requests_revoked, 1);
+                        None
+                    }
+                };
+                match change {
+                    Some(NamespaceChange::Published(suffix)) => Message::Namespace { suffix },
+                    Some(NamespaceChange::Withdrawn(suffix)) => Message::NamespaceDone { suffix },
+                    // The subscriber ended the request, or it fell too far
+                    // behind and was dropped: the stream is reset.
+                    None => break,
+                }
+            }
+        };
+        let sent = tokio::time::timeout(WATCH_WRITE_TIMEOUT, responder.send(&message)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            break;
+        }
+    }
+    unregister();
+}
+
+/// Keeps one link up, connecting again after a random wait whenever it
+/// drops, doubling up to a minute. Told GOAWAY to the same relay, as the
+/// relay above asks before a certificate the link was opened with ends,
+/// it links again at once and moves over, make before break;
+/// the old session is served until nothing is left on it.
+async fn hold_link(hub: Rc<Hub>, index: usize, link: Link, rules: Rc<HopRules>) {
+    let mut window = rules.retry;
+    let mut again: Option<(u64, Session)> = None;
+    loop {
+        if again.is_none() && rules.on_demand.is_some() {
+            standby_needed(&hub).await;
+        }
+        let opened = match again.take() {
+            Some(opened) => Some(opened),
+            None => open_link(&hub, &link).await,
+        };
+        if let Some((session_id, session)) = opened {
+            window = rules.retry;
+            {
+                let mut links = hub.links.borrow_mut();
+                let slot = &mut links[index];
+                slot.session = Some((session_id, session.clone()));
+                slot.health = Health::default();
+            }
+            hub.link_sessions.borrow_mut().insert(session_id);
+            // The first link up is the relay above; a link that comes up
+            // while the active one has been told GOAWAY takes over, make
+            // before break. A relay above that no link holds any more
+            // counts as none.
+            let told_away = hub
+                .upstream
+                .borrow()
+                .as_ref()
+                .filter(|(above, _)| hub.link_sessions.borrow().contains(above))
+                .map(|(_, above)| above.goaway().is_some());
+            match told_away {
+                None => hub.activate(session_id, &session),
+                Some(true) if !hub.hopping.get() => {
+                    hub.hopping.set(true);
+                    let settle = rules.settle;
+                    spawn_local(hub.clone().hop((session_id, session.clone()), settle));
+                }
+                Some(_) => {}
+            }
+            // Served on its own, so it goes on while a new link is made.
+            let mut running = {
+                let (hub, session) = (hub.clone(), session.clone());
+                spawn_local(async move {
+                    run_session(&hub, session_id, &session, None, false).await;
+                })
+            };
+            let unneeded = async {
+                match rules.on_demand {
+                    Some(linger) => standby_unneeded(&hub, session_id, linger).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let told = async {
+                match session.goaway_received().await {
+                    Ok(goaway) => goaway,
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let (idle, goaway) = tokio::select! {
+                _ = &mut running => (false, None),
+                _ = unneeded => (true, None),
+                goaway = told => (false, Some(goaway)),
+            };
+            if let Some(goaway) = goaway {
+                hub.link_told_away(session_id);
+                let next = if goaway.uri.is_empty() && !hub.stopped() {
+                    open_link(&hub, &link).await
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+                    if active != Some(session_id) {
+                        // A standby carries nothing to move.
+                        session.close(session_error::NO_ERROR, "linked again");
+                    }
+                    let hub = hub.clone();
+                    spawn_local(async move {
+                        let _ = running.await;
+                        let mut links = hub.links.borrow_mut();
+                        if links[index]
+                            .session
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == session_id)
+                        {
+                            links[index].session = None;
+                        }
+                        drop(links);
+                        hub.link_lost(session_id);
+                    });
+                    again = Some(next);
+                    continue;
+                }
+                let _ = running.await;
+            } else if idle {
+                session.close(session_error::NO_ERROR, "standby not needed");
+                let _ = running.await;
+            }
+            hub.links.borrow_mut()[index].session = None;
+            hub.link_lost(session_id);
+            if idle {
+                continue;
+            }
+        }
+        tokio::time::sleep(moqt_location::jitter(window)).await;
+        window = rules.retry_after(window);
+    }
+}
+
+/// Resolves once a mobile relay needs another link: calls run over the
+/// active one, it degrades, or there is none.
+async fn standby_needed(hub: &Hub) {
+    let mut wanted = hub.standby_wanted.0.subscribe();
+    let mut changes = hub.upstream_changes.0.subscribe();
+    loop {
+        if *wanted.borrow_and_update() || hub.upstream.borrow().is_none() {
+            return;
+        }
+        tokio::select! {
+            _ = wanted.changed() => {}
+            _ = changes.changed() => {}
+        }
+    }
+}
+
+/// Resolves once a mobile relay's standby link has been neither active nor
+/// wanted for `linger`.
+async fn standby_unneeded(hub: &Hub, session_id: u64, linger: Duration) {
+    let mut wanted = hub.standby_wanted.0.subscribe();
+    let mut changes = hub.upstream_changes.0.subscribe();
+    let idle = |wanted: bool| {
+        !wanted
+            && hub
+                .upstream
+                .borrow()
+                .as_ref()
+                .is_some_and(|(id, _)| *id != session_id)
+    };
+    loop {
+        let quiet = idle(*wanted.borrow_and_update());
+        tokio::select! {
+            _ = tokio::time::sleep(linger), if quiet => return,
+            _ = wanted.changed() => {}
+            _ = changes.changed() => {}
+        }
+    }
+}
+
+/// Connects one link and starts its session, giving our name, so the
+/// relay above takes our location feed over it once it is active.
+async fn open_link(hub: &Hub, link: &Link) -> Option<(u64, Session)> {
+    let linking = async {
+        let connection = link
+            .endpoint
+            .connect_with(link.config.clone(), link.address, &link.server_name)
+            .ok()?
+            .await
+            .ok()?;
+        if hub.checking && !is_server(&connection, &link.server_name, ABOVE) {
+            connection.close(0u32.into(), b"not the relay named");
+            return None;
+        }
+        // We want to hear whether the relay above reaches the core.
+        let mut options = vec![implementation_option(), KeyValue::Int(REACH_OPTION, 1)];
+        if let Some(locations) = &hub.locations {
+            let count = moqt_location::next_connect_count(0);
+            options.extend(moqt_location::relay_options(
+                locations.name.as_bytes(),
+                count,
+            ));
+        }
+        Session::start(connection, Role::Client, options).await.ok()
+    };
+    // A relay above that is down gives no refusal once its socket is gone,
+    // only silence: a try is given up soon and made again, so one that is
+    // back is reached within seconds, not at the idle timeout.
+    let session = tokio::time::timeout(LINK_CONNECT_TIMEOUT, linking)
+        .await
+        .ok()??;
+    let session_id = hub.state.borrow_mut().next_id();
+    Some((session_id, session))
+}
+
+/// Reads every link's QUIC figures each sample, and hops when the active
+/// link has degraded for long enough and a standby looks promising.
+/// No hop while the active link does the job.
+async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
+    let mut ticks = tokio::time::interval(rules.sample);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        let now = tokio::time::Instant::now();
+        let mut links = hub.links.borrow_mut();
+        let mut degraded = false;
+        let mut degrading = false;
+        for slot in links.iter_mut() {
+            let Some((id, session)) = &slot.session else {
+                continue;
+            };
+            let worn = slot.health.judge(Sample::of(session.connection()), &rules);
+            if Some(*id) == active {
+                degraded = worn;
+                degrading = slot.health.degrading;
+            }
+        }
+        // Whether the path up reaches the core; a relay above that
+        // says it is cut off makes us look for another route, and without
+        // one we tell those below once the time allowed has passed.
+        let above = |slot: &LinkSlot| {
+            slot.session
+                .as_ref()
+                .and_then(|(_, session)| *session.reach().borrow())
+        };
+        let usable = |slot: &LinkSlot| {
+            slot.session.is_some()
+                && !slot.health.silent
+                && above(slot).is_none_or(|reach| reach.core)
+        };
+        let current = links
+            .iter()
+            .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == active);
+        let broken_for = match current {
+            None => Some(Duration::ZERO),
+            Some(index) if links[index].health.silent => Some(links[index].health.unheard()),
+            Some(index) => above(&links[index])
+                .filter(|reach| !reach.core)
+                .map(|reach| Duration::from_millis(reach.cut_off_ms)),
+        };
+        let route = links
+            .iter()
+            .enumerate()
+            .filter(|(index, slot)| Some(*index) != current && usable(slot))
+            .min_by_key(|(_, slot)| slot.health.rtt)
+            .map(|(index, _)| index);
+        let cut_above = current.is_some_and(|index| {
+            !links[index].health.silent && above(&links[index]).is_some_and(|reach| !reach.core)
+        });
+        hub.judge_reach(broken_for, route.is_some(), now, &rules);
+        if cut_above && !hub.hopping.get() {
+            if let (Some(current), Some(route)) = (current, route) {
+                links[current].left = Some(now);
+                let to = links[route].session.clone().expect("up");
+                drop(links);
+                hub.hopping.set(true);
+                spawn_local(hub.clone().hop(to, rules.settle));
+                continue;
+            }
+        }
+        // A mobile relay opens its standby at the first sign of trouble,
+        // or while calls run over its link.
+        if rules.on_demand.is_some() {
+            let wanted = degrading || active.is_some_and(|id| hub.calls_over(id));
+            hub.standby_wanted.0.send_if_modified(|current| {
+                let changed = *current != wanted;
+                *current = wanted;
+                changed
+            });
+        }
+        if !degraded || hub.hopping.get() {
+            continue;
+        }
+        let Some(current) = links
+            .iter()
+            .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == active)
+        else {
+            continue;
+        };
+        let best = links
+            .iter()
+            .enumerate()
+            .filter(|(index, slot)| {
+                *index != current
+                    && slot.session.is_some()
+                    && slot
+                        .left
+                        .is_none_or(|left| now.duration_since(left) >= rules.hold_down)
+                    && slot.health.promising(&links[current].health, &rules)
+                    && usable(slot)
+            })
+            .min_by_key(|(_, slot)| slot.health.rtt)
+            .map(|(index, _)| index);
+        let Some(best) = best else {
+            continue;
+        };
+        links[current].left = Some(now);
+        let to = links[best].session.clone().expect("up");
+        drop(links);
+        hub.hopping.set(true);
+        spawn_local(hub.clone().hop(to, rules.settle));
+    }
+}
+
+/// Resolves once the link `session_id` is the relay above.
+async fn active_link(hub: Rc<Hub>, session_id: u64) {
+    let mut changes = hub.upstream_changes.0.subscribe();
+    loop {
+        let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        if active == Some(session_id) {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// Takes a track over from another link of the same relay below, which
+/// offers it again with PUBLISH, or from a peer core relay or the
+/// relay above, when the device publishes it below us now: switches at its
+/// first object, then drops the old uplink.
+async fn take_over_publish(
+    hub: Rc<Hub>,
+    id: u64,
+    uplink: (u64, u64),
+    session: Session,
+    request: Request,
+) {
+    hub.settled(id).await;
+    let Some(moving) = hub.begin_move(id) else {
+        let busy = refusal(
+            request_error::NOT_SUPPORTED,
+            "track already has a publisher",
+        );
+        let _ = request.reject(busy).await;
+        return;
+    };
+    // Expected before the answer: the publisher may send right after it.
+    moving.expect(&hub, uplink);
+    let Ok(subscription) = request.accept_publish(Parameters::default()).await else {
+        return moving.undo(&hub);
+    };
+    moving
+        .finish(hub, uplink, session, subscription, None)
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A moving track switches to its new uplink without waiting
+    /// for its first object there (`QUIET_SWITCH`), and objects then keep
+    /// coming on the old one while the new one, slow to start, brings the
+    /// same ones again: each must still be passed on once.
+    #[test]
+    fn a_track_that_switched_before_its_new_uplink_spoke_passes_each_object_once() {
+        let mut state = State::default();
+        let name = (
+            Namespace::new(["xx", "acme", "call", "b"]),
+            b"talk".to_vec(),
+        );
+        let id = state.add_track(name, Status::Pending);
+        let (old, new) = ((1, 7), (2, 9));
+        {
+            let mut track = state.tracks.get_mut(&id).unwrap();
+            track.uplink = Some(old);
+            track.source = Some(old.0);
+            track.incoming = Some(new);
+            track.moving = Some(Rc::new(Notify::new()));
+        }
+        let mut passed: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut bring = |state: &mut State, uplink: (u64, u64), group: u64| {
+            let at = Location { group, object: 0 };
+            let (taken, track) = state.tracks.take(id, uplink, at).unwrap();
+            if taken {
+                if track.largest < Some(at) {
+                    track.largest = Some(at);
+                }
+                *passed.entry(group).or_insert(0) += 1;
+            }
+        };
+        for group in 0..10 {
+            bring(&mut state, old, group);
+        }
+        // Nothing on the new uplink in time: the track switches anyway.
+        state.tracks.get_mut(&id).unwrap().switch(None);
+        // The old uplink goes on; the new one starts late, behind it.
+        for group in 10..20 {
+            bring(&mut state, old, group);
+        }
+        for group in 15..30 {
+            bring(&mut state, new, group);
+            bring(&mut state, old, group + 5);
+        }
+        for group in 30..35 {
+            bring(&mut state, new, group);
+        }
+        let twice: Vec<u64> = passed
+            .iter()
+            .filter(|(_, n)| **n > 1)
+            .map(|(g, _)| *g)
+            .collect();
+        assert!(twice.is_empty(), "passed twice: {twice:?}");
+        assert_eq!(passed.len(), 35, "lost: {passed:?}");
+    }
+
+    /// A track knows one retired uplink, so it must not move again
+    /// while the uplink it left first is still taken (`HopRules::drain`):
+    /// what that one brings late would pass unchecked. The second move
+    /// starts once the first uplink is dropped, and each object is passed
+    /// on once. Objects are found by their uplink as `Hub::datagram` finds
+    /// them.
+    #[test]
+    fn a_track_moved_twice_within_the_drain_passes_each_object_once() {
+        let relay = Relay::new();
+        let hub = &relay.hub;
+        let name = (
+            Namespace::new(["xx", "acme", "call", "b"]),
+            b"talk".to_vec(),
+        );
+        let (first, second, third) = ((1, 7), (2, 9), (3, 4));
+        let id = {
+            let mut state = hub.state.borrow_mut();
+            let id = state.add_track(name, Status::Pending);
+            let mut track = state.tracks.get_mut(&id).unwrap();
+            track.uplink = Some(first);
+            track.source = Some(first.0);
+            drop(track);
+            state.uplinks.insert(first, id);
+            id
+        };
+        let passed: RefCell<BTreeMap<u64, u32>> = RefCell::default();
+        let bring = |uplink: (u64, u64), group: u64| {
+            let mut state = hub.state.borrow_mut();
+            let Some(&id) = state.uplinks.get(&uplink) else {
+                return;
+            };
+            let at = Location { group, object: 0 };
+            let (taken, track) = state.tracks.take(id, uplink, at).unwrap();
+            if taken {
+                if track.largest < Some(at) {
+                    track.largest = Some(at);
+                }
+                *passed.borrow_mut().entry(group).or_insert(0) += 1;
+            }
+        };
+        for group in 0..10 {
+            bring(first, group);
+        }
+        // The first move: the track switches at the second uplink's first
+        // object, and the first uplink is taken on for the drain time.
+        let moving = hub.begin_move(id).expect("the first move starts");
+        assert!(moving.expect(hub, second));
+        bring(second, 10);
+        bring(first, 10);
+        bring(second, 11);
+        // A second move asked for before the drain time is over.
+        let early = hub.begin_move(id);
+        if let Some(early) = &early {
+            early.expect(hub, third);
+            bring(third, 12);
+            bring(second, 12);
+        }
+        // Objects still on their way over the first uplink arrive now.
+        bring(first, 11);
+        bring(first, 12);
+        let twice = || -> Vec<u64> {
+            passed
+                .borrow()
+                .iter()
+                .filter(|(_, n)| **n > 1)
+                .map(|(g, _)| *g)
+                .collect()
+        };
+        assert!(twice().is_empty(), "passed twice: {:?}", twice());
+        assert!(early.is_none(), "no second move within the drain");
+        // The drain time is over: the first uplink is dropped, as
+        // `Move::finish` does, and the second move starts.
+        {
+            let mut state = hub.state.borrow_mut();
+            let retired = state
+                .tracks
+                .get_mut(&id)
+                .and_then(|mut track| track.retired.take());
+            state.uplinks.remove(&retired.expect("retired").uplink);
+        }
+        let moving = hub.begin_move(id).expect("the second move starts");
+        assert!(moving.expect(hub, third));
+        bring(third, 12);
+        bring(second, 12);
+        bring(first, 12);
+        bring(third, 13);
+        assert!(twice().is_empty(), "passed twice: {:?}", twice());
+        assert_eq!(passed.borrow().len(), 14, "lost: {passed:?}");
+    }
+
+    /// While a track moves, the end of its old uplink is left to
+    /// the move. A move that is then undone must not leave the track live
+    /// on that uplink, which is gone and which nothing watches any more.
+    #[test]
+    fn a_move_undone_after_its_old_uplink_ended_leaves_no_dead_track() {
+        let relay = Relay::new();
+        let hub = &relay.hub;
+        let name = (
+            Namespace::new(["xx", "acme", "call", "b"]),
+            b"talk".to_vec(),
+        );
+        let (old, new) = ((1, 7), (2, 9));
+        let id = {
+            let mut state = hub.state.borrow_mut();
+            let id = state.add_track(name, Status::Pending);
+            let mut track = state.tracks.get_mut(&id).unwrap();
+            track.uplink = Some(old);
+            track.source = Some(old.0);
+            drop(track);
+            state.uplinks.insert(old, id);
+            id
+        };
+        let moving = hub.begin_move(id).expect("the move starts");
+        assert!(moving.expect(hub, new));
+        // The old uplink's session goes away: left to the move.
+        hub.source_ended(id, old, true);
+        assert!(hub.state.borrow().tracks.get(&id).is_some());
+        // The new subscription ends before its first object.
+        moving.undo(hub);
+        let state = hub.state.borrow();
+        let left = state.tracks.get(&id).map(|track| track.uplink);
+        // Nobody subscribed, so the track goes; with subscribers that
+        // wait it would wait here again, as `source_gone` has it.
+        assert_eq!(left, None, "the track is still on its old uplink");
+        assert!(!state.uplinks.contains_key(&old));
+        assert!(!state.uplinks.contains_key(&new));
+    }
+
+    #[test]
+    fn a_relay_line_is_told_apart_as_the_location_service_writes_it() {
+        assert_eq!(moqt_location::relay_entry(b""), RELAY_ENTRY);
+    }
+
+    /// Measurement, not run by default: what following departures costs a
+    /// relay per device leaving. Times `DEVICES` arrivals and
+    /// departures on a feed alone, as before, and on a relay's feed, which
+    /// looks among `WAITING` tracks waiting for other devices for those of
+    /// each device that left. `cargo test --release -p moqt-relay --lib --
+    /// --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_departures() {
+        let number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let devices = number("DEVICES", 200_000);
+        let waiting = number("WAITING", 10_000);
+        let names: Vec<Vec<u8>> = (0..devices)
+            .map(|device| format!("xx/acme/site{}/d{device}", device % 100).into_bytes())
+            .collect();
+        let time = |feed: &moqt_location::Feed| {
+            let started = std::time::Instant::now();
+            for (session, name) in names.iter().enumerate() {
+                feed.arrived(name, 1, session as u64);
+            }
+            for (session, name) in names.iter().enumerate() {
+                feed.departed(name, session as u64);
+            }
+            started.elapsed().as_secs_f64() * 1e9 / devices as f64
+        };
+        // The waiting set alone: its index by device against the ordered
+        // set, in time per track and memory.
+        let rss = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+            let pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|pages| pages.parse().ok())
+                .unwrap_or(0);
+            pages * 4096
+        };
+        let tracks: Vec<TrackName> = (0..waiting)
+            .map(|track| {
+                (
+                    Namespace::new(["xx", "acme", "site", &format!("d{track}")]),
+                    b"in".to_vec(),
+                )
+            })
+            .collect();
+        let before = rss();
+        let started = std::time::Instant::now();
+        let mut ordered = BTreeSet::new();
+        for name in &tracks {
+            ordered.insert(name.clone());
+        }
+        let ordered_ns = started.elapsed().as_secs_f64() * 1e9 / waiting as f64;
+        let ordered_bytes = rss().saturating_sub(before) / waiting as u64;
+        // The index alone, built while the ordered set is kept, so it
+        // reuses no memory the set freed.
+        let before = rss();
+        let mut index: HashMap<u64, u32> = HashMap::new();
+        for name in &tracks {
+            *index.entry(Waiting::of(&name.0)).or_default() += 1;
+        }
+        let index_bytes = rss().saturating_sub(before) / waiting as u64;
+        drop((ordered, index));
+        let mut indexed = Waiting::default();
+        let started = std::time::Instant::now();
+        for name in &tracks {
+            indexed.insert(name.clone());
+        }
+        let indexed_ns = started.elapsed().as_secs_f64() * 1e9 / waiting as f64;
+        let started = std::time::Instant::now();
+        for name in &tracks {
+            indexed.remove(name);
+        }
+        let removed_ns = started.elapsed().as_secs_f64() * 1e9 / waiting as f64;
+        println!(
+            "RESULT waiting={waiting} insert_ordered_ns={ordered_ns:.0} insert_indexed_ns={indexed_ns:.0} remove_indexed_ns={removed_ns:.0} bytes_ordered={ordered_bytes} bytes_index={index_bytes}"
+        );
+        drop(indexed);
+
+        let relay = Relay::with_locations(Limits::default(), "c1");
+        {
+            let mut state = relay.hub.state.borrow_mut();
+            for track in 0..waiting {
+                let name = (
+                    Namespace::new(["xx", "acme", "other", &format!("w{track}")]),
+                    b"to-a".to_vec(),
+                );
+                state.add_track(name.clone(), Status::Waiting);
+                state.waiting.insert(name);
+            }
+        }
+        let following = relay.hub.locations.as_ref().expect("named").feed.clone();
+        for round in 0..3 {
+            let plain = time(&moqt_location::Feed::new());
+            let hooked = moqt_location::Feed::new();
+            hooked.on_departure(|_| {});
+            let hook_only = time(&hooked);
+            let followed = time(&following);
+            println!(
+                "RESULT round={round} devices={devices} waiting={waiting} plain_ns={plain:.0} hook_only_ns={hook_only:.0} following_ns={followed:.0}"
+            );
+        }
+    }
+
+    /// Measurement, not run by default: the scans a drain and a hop make on
+    /// timers, at a core relay where every idle device is a waiting
+    /// track. `TRACKS` tracks, each with one device subscribed and waiting,
+    /// `IN_CALLS` of them live; every subscriber shares one real session, as
+    /// the scans look only at session numbers. Times one drain tick (the
+    /// sessions in calls, then the pick of devices to send away, early in
+    /// the drain and late), and one `carries` and `calls_over` of a session
+    /// that carries nothing, the full scan.
+    /// `TRACKS=1000000 cargo test --release -p moqt-relay --lib
+    /// measure_drain_scans -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_drain_scans() {
+        let number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let tracks = number("TRACKS", 100_000);
+        let in_calls = number("IN_CALLS", tracks / 100);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async move {
+            let issuer = device_auth::pki::Issuer::new("measure").expect("issuer");
+            let leaf = issuer
+                .server_role(device_auth::ServerRole::CoreRelay, "c1", "localhost")
+                .expect("leaf");
+            let idle = Duration::from_secs(60);
+            let server = quinn::Endpoint::server(
+                moqt_quic::server_config(
+                    vec![leaf.certificate.clone()],
+                    leaf.private_key(),
+                    moqt_quic::transport(8, 8, idle, None).expect("transport"),
+                )
+                .expect("server config"),
+                ([127, 0, 0, 1], 0).into(),
+            )
+            .expect("server");
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(issuer.certificate()).expect("root");
+            let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+            client.set_default_client_config(
+                moqt_quic::client_config(
+                    roots,
+                    moqt_quic::transport(8, 8, idle, None).expect("transport"),
+                )
+                .expect("client config"),
+            );
+            let address = server.local_addr().expect("address");
+            let accepting = spawn_local(async move {
+                let connection = server
+                    .accept()
+                    .await
+                    .expect("incoming")
+                    .await
+                    .expect("accepted");
+                Session::start(connection, Role::Server, vec![])
+                    .await
+                    .expect("setup")
+            });
+            let connection = client
+                .connect(address, "localhost")
+                .expect("connect")
+                .await
+                .expect("connected");
+            let _device = Session::start(connection, Role::Client, vec![])
+                .await
+                .expect("setup");
+            let session = accepting.await.expect("accepted");
+
+            let relay = Relay::with_locations(Limits::default(), "c1");
+            let hub = &relay.hub;
+            {
+                let mut state = hub.state.borrow_mut();
+                let mut devices = hub.devices.borrow_mut();
+                for track in 0..tracks {
+                    let device = track as u64 + 1_000;
+                    let name = (
+                        Namespace::new(["xx", "acme", "site", &format!("d{track}")]),
+                        b"in".to_vec(),
+                    );
+                    let id = state.add_track(name.clone(), Status::Waiting);
+                    let live = track < in_calls;
+                    if live {
+                        let mut entry = state.tracks.get_mut(&id).expect("added");
+                        entry.uplink = Some((device + 1, 1));
+                        entry.source = Some(device + 1);
+                    } else {
+                        state.waiting.insert(name);
+                    }
+                    let mut entry = state.tracks.get_mut(&id).expect("added");
+                    entry.subscribers.push(Downstream {
+                        session_id: device,
+                        session: session.clone(),
+                        live,
+                        forward: true,
+                        streams: Rc::new(Cell::new(0)),
+                        evicted: Rc::new(Notify::new()),
+                    });
+                    devices.insert(device, session.clone());
+                }
+            }
+            let time = |rounds: u32, mut work: Box<dyn FnMut() -> usize + '_>| {
+                let mut kept = 0;
+                let started = std::time::Instant::now();
+                for _ in 0..rounds {
+                    kept += work();
+                }
+                std::hint::black_box(kept);
+                started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)
+            };
+            // The drain's pick, as `Relay::drain` makes it each tick: the
+            // next devices from its queue, those in calls set aside.
+            let order: Vec<u64> = hub.devices.borrow().keys().copied().collect();
+            let pick = |from: usize, in_calls: &HashSet<u64>, credit: usize| {
+                let mut queue: std::collections::VecDeque<u64> =
+                    order[from..].iter().copied().take(credit * 2).collect();
+                let mut picked = 0;
+                while picked < credit {
+                    let Some(id) = queue.pop_front() else {
+                        break;
+                    };
+                    let session = hub.devices.borrow().get(&id).cloned();
+                    if session.is_some() && !in_calls.contains(&id) {
+                        picked += 1;
+                    }
+                }
+                picked
+            };
+            for round in 0..3 {
+                let calls_us = time(20, Box::new(|| hub.sessions_in_calls().len()));
+                let found = hub.sessions_in_calls();
+                let early_us = time(20, Box::new(|| pick(0, &found, 50)));
+                let late_us = time(20, Box::new(|| pick(order.len() * 9 / 10, &found, 50)));
+                let carries_us = time(20, Box::new(|| usize::from(hub.carries(1))));
+                let calls_over_us = time(20, Box::new(|| usize::from(hub.calls_over(1))));
+                println!(
+                    "RESULT round={round} tracks={tracks} in_calls={in_calls} \
+                     sessions_in_calls_us={calls_us:.0} pick_early_us={early_us:.0} \
+                     pick_late_us={late_us:.0} drain_tick_late_us={:.0} \
+                     carries_us={carries_us:.0} calls_over_us={calls_over_us:.0}",
+                    calls_us + late_us
+                );
+            }
+        });
+    }
+}

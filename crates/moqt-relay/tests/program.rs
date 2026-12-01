@@ -1,0 +1,1288 @@
+//! The relay program as a process, stopped by signals as Kubernetes stops
+//! a pod: SIGTERM drains it towards `--drain-to`, then it stops;
+//! without `--drain-to` it stops at once; a second SIGTERM cuts a drain
+//! short. A renewed certificate file is taken while it runs.
+
+use moqt::session::Role;
+use moqt::{Namespace, Parameters};
+use moqt_location::device_options;
+use moqt_quic::{client_config, implementation_option, transport, Session};
+use quinn::rustls::pki_types::CertificateDer;
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::task::{spawn_local, LocalSet};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn within<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+async fn run<F: std::future::Future>(test: F) -> F::Output {
+    LocalSet::new().run_until(test).await
+}
+
+/// A relay program running, its output line by line.
+struct Program {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    address: SocketAddr,
+    certificate: Vec<u8>,
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
+/// Starts the program on loopback, named, with `extra` options.
+async fn start(extra: &[&str]) -> Program {
+    start_panicking(extra, None).await
+}
+
+/// `start`, with the places where SIGUSR1 makes the program panic.
+async fn start_panicking(extra: &[&str], places: Option<&str>) -> Program {
+    let file = std::env::temp_dir().join(format!(
+        "moqt-relay-{}-{}.der",
+        std::process::id(),
+        STARTED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+    command
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--name", "r1", "--self-signed"])
+        .arg(&file)
+        .args(extra);
+    if let Some(places) = places {
+        // The panic's own report is not part of the test's output.
+        command
+            .env(moqt_quic::panics::TEST_PANIC, places)
+            .stderr(Stdio::null());
+    }
+    let mut program = launch(command).await;
+    program.certificate = std::fs::read(&file).unwrap();
+    let _ = std::fs::remove_file(&file);
+    program
+}
+
+/// Starts the program as `command` says, on loopback, and waits until it
+/// listens.
+async fn launch(mut command: Command) -> Program {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut program = Program {
+        child,
+        lines,
+        address: ([127, 0, 0, 1], 0).into(),
+        certificate: Vec::new(),
+    };
+    let listening = line_with(&mut program, "listening on").await;
+    program.address = listening.rsplit(' ').next().unwrap().parse().unwrap();
+    program
+}
+
+/// Waits for a line of the program's output that contains `needle`.
+async fn line_with(program: &mut Program, needle: &str) -> String {
+    within(async {
+        loop {
+            match program.lines.try_recv() {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("no line with {needle:?}"),
+            }
+        }
+    })
+    .await
+}
+
+fn signal(program: &Program, name: &str) {
+    let sent = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -{name} {}", program.child.id()))
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// Waits for the program to end; it must end well.
+async fn ended(program: &mut Program) {
+    within(async {
+        loop {
+            if let Some(status) = program.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// Waits for the program to end with the error status `code`.
+async fn failed(program: &mut Program, code: i32) {
+    within(async {
+        loop {
+            if let Some(status) = program.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(code), "{status}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// Waits for the program to end as the panic hook ends it: by SIGABRT,
+/// and not by the SIGUSR1 that asked for the panic.
+async fn aborted(program: &mut Program) {
+    use std::os::unix::process::ExitStatusExt;
+    within(async {
+        loop {
+            if let Some(status) = program.child.try_wait().unwrap() {
+                assert_eq!(status.signal(), Some(6), "{status}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// A device at the program, waiting on its incoming track.
+async fn device(program: &Program, name: &str) -> Session {
+    device_on(program, name, None).await
+}
+
+/// A device at the program, on core `core` if given, else wherever
+/// the kernel puts it.
+async fn device_on(program: &Program, name: &str, core: Option<usize>) -> Session {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(program.certificate.clone()))
+        .unwrap();
+    let mut config = client_config(roots, transport(8, 8, WAIT, None).unwrap()).unwrap();
+    if let Some(core) = core {
+        moqt_quic::shared_port::to_core(&mut config, core);
+    }
+    let connection = Endpoint::client(([127, 0, 0, 1], 0).into())
+        .unwrap()
+        .connect_with(config, program.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut options = device_options(name.as_bytes(), moqt_location::next_connect_count(0));
+    options.push(implementation_option());
+    let session = within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap();
+    let (holding, namespace) = (session.clone(), Namespace::new(name.split('/')));
+    spawn_local(async move {
+        let waiting = Parameters {
+            rendezvous_timeout: Some(1 << 40),
+            ..Parameters::default()
+        };
+        let _ = holding.subscribe(namespace, b"in".to_vec(), waiting).await;
+    });
+    session
+}
+
+#[tokio::test]
+async fn sigterm_drains_the_relay_then_stops_it() {
+    run(async {
+        let mut program = start(&["--drain-to", "127.0.0.1:9", "--drain-within", "5"]).await;
+        let device = device(&program, "xx/acme/4711").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        let goaway = within(device.goaway_received()).await.unwrap();
+        assert_eq!(goaway.uri, b"127.0.0.1:9");
+        line_with(&mut program, "SIGTERM: draining to 127.0.0.1:9").await;
+        // The device moves, as told.
+        device.close(0, "moved");
+        line_with(&mut program, "drained: 1 devices sent away, 0 left").await;
+        line_with(&mut program, "moqt-relay stopped").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sigterm_without_a_drain_stops_the_relay_at_once() {
+    run(async {
+        let mut program = start(&[]).await;
+        let device = device(&program, "xx/acme/4711").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        let reason = within(device.closed()).await;
+        assert!(reason.contains("relay shutting down"), "{reason}");
+        line_with(&mut program, "moqt-relay stopped").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_sigterm_cuts_a_drain_short() {
+    run(async {
+        let mut program = start(&["--drain-to", "127.0.0.1:9", "--drain-within", "60"]).await;
+        // A device that stays though told to go.
+        let device = device(&program, "xx/acme/4711").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        within(device.goaway_received()).await.unwrap();
+        signal(&program, "TERM");
+        line_with(&mut program, "SIGTERM again: stopping now").await;
+        let reason = within(device.closed()).await;
+        assert!(reason.contains("relay shutting down"), "{reason}");
+        ended(&mut program).await;
+    })
+    .await;
+}
+
+#[test]
+fn the_relay_starts_only_with_a_network_name() {
+    // A deployment names its network; the default is for tests.
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("--network NAME is needed"), "{said}");
+}
+
+/// The certificate the relay showed on a connection.
+fn shown(connection: &quinn::Connection) -> CertificateDer<'static> {
+    let chain = connection.peer_identity().unwrap();
+    chain.downcast::<Vec<CertificateDer<'static>>>().unwrap()[0].clone()
+}
+
+#[tokio::test]
+async fn a_renewed_certificate_file_is_taken_while_the_relay_runs() {
+    let issuer = device_auth::pki::Issuer::new("test issuer").unwrap();
+    let (old, new) = (
+        issuer.server("localhost").unwrap(),
+        issuer.server("localhost").unwrap(),
+    );
+    let dir = std::env::temp_dir().join(format!("moqt-relay-renewed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (certificate_file, key_file) = (dir.join("relay.der"), dir.join("relay.key.der"));
+    std::fs::write(&key_file, &old.key).unwrap();
+    std::fs::write(&certificate_file, &old.certificate).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--name",
+            "r1",
+            "--rules-reload",
+            "1",
+        ])
+        .arg("--cert")
+        .arg(&certificate_file)
+        .arg("--key")
+        .arg(&key_file)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut program = Program {
+        child,
+        lines,
+        address: ([127, 0, 0, 1], 0).into(),
+        certificate: Vec::new(),
+    };
+    let listening = line_with(&mut program, "listening on").await;
+    program.address = listening.rsplit(' ').next().unwrap().parse().unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.certificate()).unwrap();
+    let address = program.address;
+    let connect = || async {
+        let config = client_config(roots.clone(), transport(8, 8, WAIT, None).unwrap()).unwrap();
+        within(
+            Endpoint::client(([127, 0, 0, 1], 0).into())
+                .unwrap()
+                .connect_with(config, address, "localhost")
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let running = connect().await;
+    assert_eq!(shown(&running), old.certificate);
+
+    // Renewed: the key first, then the certificate.
+    std::fs::write(&key_file, &new.key).unwrap();
+    std::fs::write(&certificate_file, &new.certificate).unwrap();
+    line_with(&mut program, "certificate renewed").await;
+    assert_eq!(shown(&connect().await), new.certificate);
+    assert!(running.close_reason().is_none(), "the running one goes on");
+
+    // A certificate that does not match the key changes nothing.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(&certificate_file, &old.certificate).unwrap();
+    line_with(&mut program, "certificate not changed").await;
+    assert_eq!(shown(&connect().await), new.certificate);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A core relay `c1` whose certificate a third of its life old, from an
+/// issuer whose certificates for relays live 20 minutes, renewing through
+/// itself every second, with `extra` options; and the issuer service.
+struct Renewing {
+    program: Program,
+    enrollment: std::sync::Arc<issuer::Enrollment>,
+    dir: std::path::PathBuf,
+    certificate_file: std::path::PathBuf,
+    certificate: Vec<u8>,
+}
+
+impl Drop for Renewing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn renewing(extra: &[&str]) -> Renewing {
+    let dir = std::env::temp_dir().join(format!(
+        "moqt-relay-renews-{}-{}",
+        std::process::id(),
+        STARTED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = issuer::Rules {
+        server_lifetime: Duration::from_secs(1200),
+        ..issuer::Rules::default()
+    };
+    let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+    let working = issuer::Authority::new("test issuer", 20).unwrap();
+    let enrollment = std::sync::Arc::new(issuer::Enrollment::new(
+        working,
+        factory.der().to_vec(),
+        rules,
+        dir.clone(),
+    ));
+    let own_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, "c1");
+    let (certificate, key) = enrollment
+        .issue_server(
+            device_auth::ServerRole::CoreRelay,
+            "c1",
+            &["localhost".to_string(), own_name.clone()],
+            &[],
+            &[],
+        )
+        .unwrap();
+    let (certificate_file, key_file, issuer_file) = (
+        dir.join("c1.der"),
+        dir.join("c1.key.der"),
+        dir.join("issuer.der"),
+    );
+    std::fs::write(&certificate_file, &certificate).unwrap();
+    std::fs::write(&key_file, &key).unwrap();
+    std::fs::write(&issuer_file, enrollment.issuer().der()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+    command
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--name", "c1", "--renew", "1"])
+        .args(["--rules-reload", "1"])
+        .arg("--cert")
+        .arg(&certificate_file)
+        .arg("--key")
+        .arg(&key_file)
+        .arg("--device-issuer")
+        .arg(&issuer_file)
+        .args(extra);
+    let program = launch(command).await;
+    Renewing {
+        program,
+        enrollment,
+        dir,
+        certificate_file,
+        certificate,
+    }
+}
+
+impl Renewing {
+    /// The issuer service watches `.relay` at the relay, on every core of
+    /// it, as the issuer program does.
+    fn watch(&self) {
+        let watch = vec![Namespace::new([issuer::RELAY_NAMESPACE])];
+        spawn_local(issuer::watch_relay(
+            self.enrollment.clone(),
+            "e1".into(),
+            "c1".into(),
+            self.program.address,
+            watch,
+        ));
+    }
+
+    /// Waits for the renewal, and checks what was written.
+    async fn renewed(&mut self) {
+        line_with(&mut self.program, "certificate renewed over MoQT").await;
+        let renewed = std::fs::read(&self.certificate_file).unwrap();
+        assert_ne!(renewed, self.certificate);
+        assert_eq!(
+            device_auth::identity(&renewed),
+            device_auth::identity(&self.certificate)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_core_relay_renews_its_own_certificate_through_itself() {
+    run(async {
+        let mut relay = renewing(&[]).await;
+        relay.watch();
+        relay.renewed().await;
+        // The file it wrote is not taken a second time, as it is in.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        while let Ok(line) = relay.program.lines.try_recv() {
+            assert!(!line.contains("certificate renewed, valid"), "{line}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_core_relay_on_two_cores_renews_its_own_certificate_through_itself() {
+    // The request lands on any core, and the issuer service
+    // watches them all.
+    run(async {
+        let mut relay = renewing(&["--cores", "2"]).await;
+        relay.watch();
+        relay.renewed().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_issuer_service_watches_every_core_of_a_relay() {
+    run(async {
+        let mut relay = renewing(&["--cores", "4", "--stats", "1", "--renew", "3600"]).await;
+        relay.watch();
+        for core in 0..4 {
+            core_holds(&mut relay.program, core, 1).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_relay_enrolls_with_its_code_once() {
+    run(async {
+        // The issuer's door, with c1 in its inventory.
+        let dir = std::env::temp_dir().join(format!("moqt-relay-enrolls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let own_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, "c1");
+        std::fs::write(
+            dir.join("inventory.txt"),
+            format!("core-relay c1 host localhost host {own_name}\n"),
+        )
+        .unwrap();
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let working = issuer::Authority::new("test issuer", 20).unwrap();
+        let enrollment = std::sync::Arc::new(issuer::Enrollment::new(
+            working,
+            factory.der().to_vec(),
+            issuer::Rules::default(),
+            dir.clone(),
+        ));
+        let config = enrollment
+            .server_config("e1", &["localhost".to_string()])
+            .unwrap();
+        let door = quinn::Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let door_address = door.local_addr().unwrap();
+        tokio::spawn(issuer::serve(door, enrollment.clone()));
+        let issuer_file = dir.join("issuer.der");
+        std::fs::write(&issuer_file, enrollment.issuer().der()).unwrap();
+        let code_file = dir.join("code");
+        std::fs::write(
+            &code_file,
+            enrollment
+                .enrollment_code(device_auth::ServerRole::CoreRelay, "c1")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let start = {
+            let (dir, issuer_file, code_file) =
+                (dir.clone(), issuer_file.clone(), code_file.clone());
+            move |stem: &str| {
+                Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+                    .args(["--network", device_auth::DEFAULT_NETWORK])
+                    .args(["--listen", "127.0.0.1:0", "--name", "c1"])
+                    .arg("--cert")
+                    .arg(dir.join(format!("{stem}.der")))
+                    .arg("--key")
+                    .arg(dir.join(format!("{stem}.key.der")))
+                    .arg("--device-issuer")
+                    .arg(&issuer_file)
+                    .arg("--enroll-code")
+                    .arg(&code_file)
+                    .args(["--enroll-at", &door_address.to_string()])
+                    .args(["--enroll-name", "localhost"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+        let mut child = start("c1");
+        let stdout = child.stdout.take().unwrap();
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut program = Program {
+            child,
+            lines,
+            address: ([127, 0, 0, 1], 0).into(),
+            certificate: Vec::new(),
+        };
+        line_with(&mut program, "enrolled with a code").await;
+        line_with(&mut program, "listening on").await;
+        let certificate = std::fs::read(dir.join("c1.der")).unwrap();
+        assert_eq!(
+            device_auth::identity(&certificate),
+            Some(device_auth::Identity::Server {
+                role: device_auth::ServerRole::CoreRelay,
+                name: "c1".to_string()
+            })
+        );
+
+        // The same code again, for a relay with no certificate: refused.
+        let again = tokio::task::spawn_blocking(move || start("again").wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!again.status.success());
+        let said = String::from_utf8_lossy(&again.stderr);
+        assert!(said.contains("used already"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+#[test]
+fn the_longest_call_is_an_option() {
+    // A value that is no number is refused, so the option is read.
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--longest-call", "four hours"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("InvalidDigit"), "{said}");
+}
+
+/// Waits for a figures line of core `core` that shows `sessions` sessions.
+async fn core_holds(program: &mut Program, core: usize, sessions: u64) {
+    let wanted = format!("sessions: {sessions},");
+    let needle = format!("core {core}: Stats");
+    within(async {
+        loop {
+            match program.lines.try_recv() {
+                Ok(line) if line.contains(&needle) && line.contains(&wanted) => return,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("no line with {needle:?}"),
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_relay_on_two_cores_serves_both_on_one_port() {
+    // One relay per core, every core on the one
+    // address and port, each session on the core it names.
+    run(async {
+        let mut program = start(&["--cores", "2", "--stats", "1"]).await;
+        let _a = device_on(&program, "xx/acme/1", Some(0)).await;
+        let _b = device_on(&program, "xx/acme/2", Some(1)).await;
+        let _c = device_on(&program, "xx/acme/3", Some(1)).await;
+        core_holds(&mut program, 0, 1).await;
+        core_holds(&mut program, 1, 2).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sigterm_drains_every_core_then_stops_the_relay() {
+    run(async {
+        let mut program = start(&[
+            "--cores",
+            "2",
+            "--drain-to",
+            "127.0.0.1:9",
+            "--drain-within",
+            "5",
+        ])
+        .await;
+        let first = device_on(&program, "xx/acme/1", Some(0)).await;
+        let second = device_on(&program, "xx/acme/2", Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        for device in [&first, &second] {
+            let goaway = within(device.goaway_received()).await.unwrap();
+            assert_eq!(goaway.uri, b"127.0.0.1:9");
+            device.close(0, "moved");
+        }
+        line_with(&mut program, "drained: 2 devices sent away, 0 left").await;
+        line_with(&mut program, "moqt-relay stopped").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sigterm_without_a_drain_stops_every_core_at_once() {
+    run(async {
+        let mut program = start(&["--cores", "2"]).await;
+        let first = device_on(&program, "xx/acme/1", Some(0)).await;
+        let second = device_on(&program, "xx/acme/2", Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        for device in [&first, &second] {
+            let reason = within(device.closed()).await;
+            assert!(reason.contains("relay shutting down"), "{reason}");
+        }
+        line_with(&mut program, "moqt-relay stopped").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
+#[test]
+fn what_several_cores_do_not_take_yet_is_refused() {
+    // Links up and discovery across cores come with the next steps of
+    //
+    for extra in [
+        &["--upstream", "127.0.0.1:9"][..],
+        &["--discovery", "127.0.0.1"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1", "--cores", "2"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{extra:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("not yet with --cores"), "{extra:?}: {said}");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--cores", "0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("--cores"), "{said}");
+}
+
+#[tokio::test]
+async fn a_relay_on_two_cores_checks_devices_and_hands_them_over_between_cores() {
+    // One register of verified devices for the server's
+    // cores; a device back on the other core ends its older session at
+    // once.
+    run(async {
+        let dir = std::env::temp_dir().join(format!("moqt-relay-cores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let issuer = device_auth::pki::Issuer::new("device issuer").unwrap();
+        let own = issuer
+            .server_role(device_auth::ServerRole::CoreRelay, "c1", "localhost")
+            .unwrap();
+        let files = [
+            ("c1.der", own.certificate.to_vec()),
+            ("c1.key.der", own.key.clone()),
+            ("issuer.der", issuer.certificate().to_vec()),
+        ];
+        for (name, content) in &files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "c1"])
+            .args(["--cores", "2", "--stats", "1"])
+            .arg("--cert")
+            .arg(dir.join("c1.der"))
+            .arg("--key")
+            .arg(dir.join("c1.key.der"))
+            .arg("--device-issuer")
+            .arg(dir.join("issuer.der"));
+        let mut program = launch(command).await;
+        let leaf = issuer.client("xx/acme/4711").unwrap();
+        let address = program.address;
+        let device = |core: usize, connect_count: u64| {
+            let mut roots = RootCertStore::empty();
+            roots.add(issuer.certificate()).unwrap();
+            let mut config = moqt_quic::device_client_config(
+                roots,
+                transport(8, 8, WAIT, None).unwrap(),
+                leaf.certificate.clone(),
+                leaf.private_key(),
+            )
+            .unwrap();
+            moqt_quic::shared_port::to_core(&mut config, core);
+            async move {
+                let connection = Endpoint::client(([127, 0, 0, 1], 0).into())
+                    .unwrap()
+                    .connect_with(config, address, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let options = vec![
+                    moqt::KeyValue::Int(moqt_location::CONNECT_COUNT_OPTION, connect_count),
+                    implementation_option(),
+                ];
+                within(Session::start(connection, Role::Client, options))
+                    .await
+                    .unwrap()
+            }
+        };
+        let first = device(0, 1).await;
+        core_holds(&mut program, 0, 1).await;
+        let second = device(1, 2).await;
+        let reason = within(first.closed()).await;
+        assert!(reason.contains("the device connected again"), "{reason}");
+        within(async {
+            loop {
+                let line = line_with(&mut program, "core 0: Stats").await;
+                if line.contains("devices_replaced: 1,") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(second.connection().close_reason().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_core_tells_the_location_server_its_own_devices() {
+    // Each core pushes its own feed, and the location server
+    // knows each device's core.
+    run(async {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = CertificateDer::from(generated.cert.der().to_vec());
+        let key = quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()),
+        );
+        let server = moqt_location::LocationServer::new();
+        let endpoint = Endpoint::server(
+            moqt_quic::server_config(
+                vec![certificate.clone()],
+                key,
+                transport(4, 4, WAIT, None).unwrap(),
+            )
+            .unwrap(),
+            ([127, 0, 0, 1], 0).into(),
+        )
+        .unwrap();
+        let at = endpoint.local_addr().unwrap().to_string();
+        {
+            let server = server.clone();
+            spawn_local(async move { server.serve(endpoint).await });
+        }
+        let trust = std::env::temp_dir().join(format!(
+            "moqt-relay-location-trust-{}.der",
+            std::process::id()
+        ));
+        std::fs::write(&trust, &certificate).unwrap();
+        let trust_path = trust.to_string_lossy().into_owned();
+        let program = start(&[
+            "--cores",
+            "2",
+            "--location-server",
+            &at,
+            "--location-trust",
+            &trust_path,
+        ])
+        .await;
+        let _a = device_on(&program, "xx/acme/1", Some(0)).await;
+        let _b = device_on(&program, "xx/acme/2", Some(1)).await;
+        let core_of = |device: &[u8]| server.locate(device).and_then(|located| located.core);
+        within(async {
+            while core_of(b"xx/acme/1") != Some(0) || core_of(b"xx/acme/2") != Some(1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(&*server.locate(b"xx/acme/1").unwrap().relay, "r1");
+        let _ = std::fs::remove_file(&trust);
+    })
+    .await;
+}
+
+/// A location server on loopback, with its endpoint for relays' pushes and
+/// its endpoint for lookups, and a file with its certificate.
+struct Locations {
+    server: moqt_location::LocationServer,
+    pushes: String,
+    lookups: String,
+    trust: std::path::PathBuf,
+}
+
+impl Drop for Locations {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.trust);
+    }
+}
+
+/// Must be called inside a `LocalSet`.
+fn locations() -> Locations {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key_der = generated.key_pair.serialize_der();
+    let key = || {
+        quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()),
+        )
+    };
+    let server = moqt_location::LocationServer::new();
+    let pushed = Endpoint::server(
+        moqt_quic::server_config(
+            vec![certificate.clone()],
+            key(),
+            transport(4, 4, WAIT, None).unwrap(),
+        )
+        .unwrap(),
+        ([127, 0, 0, 1], 0).into(),
+    )
+    .unwrap();
+    let lookups = Endpoint::server(
+        moqt_location::lookup::server_config(vec![certificate.clone()], key()).unwrap(),
+        ([127, 0, 0, 1], 0).into(),
+    )
+    .unwrap();
+    let (pushes, lookups_at) = (
+        pushed.local_addr().unwrap().to_string(),
+        lookups.local_addr().unwrap().to_string(),
+    );
+    {
+        let server = server.clone();
+        spawn_local(async move { server.serve(pushed).await });
+    }
+    {
+        let server = server.clone();
+        spawn_local(async move { server.serve_lookups(lookups, 100).await });
+    }
+    let trust = std::env::temp_dir().join(format!(
+        "moqt-relay-locations-{}-{}.der",
+        std::process::id(),
+        STARTED.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&trust, &certificate).unwrap();
+    Locations {
+        server,
+        pushes,
+        lookups: lookups_at,
+        trust,
+    }
+}
+
+/// Waits until the location server has `device` on `relay`, core `core`.
+async fn located(locations: &Locations, device: &str, relay: &str, core: Option<u8>) {
+    within(async {
+        loop {
+            let found = locations.server.locate(device.as_bytes());
+            if found.is_some_and(|found| &*found.relay == relay && found.core == core) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+fn ns(name: &str) -> Namespace {
+    Namespace::new(name.split('/'))
+}
+
+/// The callee waits for the caller's track to it.
+fn wait_for_caller(
+    callee: &Session,
+    caller: &str,
+) -> tokio::task::JoinHandle<Result<moqt_quic::Subscription, moqt_quic::Error>> {
+    let (callee, namespace) = (callee.clone(), ns(caller));
+    spawn_local(async move {
+        let waiting = Parameters {
+            rendezvous_timeout: Some(1 << 40),
+            ..Parameters::default()
+        };
+        callee.subscribe(namespace, b"to-a".to_vec(), waiting).await
+    })
+}
+
+/// The caller's track to the callee: published, one object sent, and the
+/// callee's first object read.
+async fn call(caller: &Session, caller_name: &str, alias: u64, callee: &Session) -> Vec<u8> {
+    // Refused while the callee's subscription is still on its way.
+    let _publication = within(async {
+        loop {
+            let published = caller
+                .publish(
+                    ns(caller_name),
+                    b"to-a".to_vec(),
+                    alias,
+                    Parameters::default(),
+                    vec![moqt::KeyValue::Int(0x3800, 7)],
+                )
+                .await;
+            match published {
+                Ok(publication) => return publication,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await;
+    let header = moqt::SubgroupHeader {
+        track_alias: alias,
+        group: 0,
+        subgroup: moqt::SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: true,
+        first_object: true,
+    };
+    let mut writer = within(caller.open_subgroup(header)).await.unwrap();
+    let object = moqt::SubgroupObject {
+        object: 0,
+        properties: None,
+        content: moqt::ObjectContent::Payload(caller_name.as_bytes()),
+    };
+    writer.write(&object).await.unwrap();
+    writer.finish();
+    let mut stream = within(callee.accept_subgroup()).await.unwrap();
+    let object = within(stream.next()).await.unwrap().unwrap();
+    match object.object.content {
+        moqt::ObjectContent::Payload(bytes) => bytes.to_vec(),
+        other => panic!("not a payload: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_device_reaches_a_device_on_another_core_of_its_relay() {
+    // The core of the callee looks the caller up, finds it on
+    // another core of its own relay, and links there by naming that core.
+    run(async {
+        let locations = locations();
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let program = start(&[
+            "--cores",
+            "2",
+            "--location-server",
+            &locations.pushes,
+            "--location-trust",
+            &trust,
+            "--lookup",
+            &locations.lookups,
+            "--lookup-trust",
+            &trust,
+        ])
+        .await;
+        let callee = device_on(&program, "xx/acme/a", Some(0)).await;
+        let caller = device_on(&program, "xx/acme/b", Some(1)).await;
+        located(&locations, "xx/acme/b", "r1", Some(1)).await;
+        let held = wait_for_caller(&callee, "xx/acme/b");
+        assert_eq!(call(&caller, "xx/acme/b", 6, &callee).await, b"xx/acme/b");
+        within(held).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_core_relay_reaches_devices_on_every_core_of_a_peer() {
+    // A peer with two cores: each device is reached on its own core, over
+    // a link of its own.
+    run(async {
+        let locations = locations();
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let pushing = [
+            "--location-server",
+            &locations.pushes,
+            "--location-trust",
+            &trust,
+        ];
+        let mut peer_args = vec!["--name", "c2", "--cores", "2"];
+        peer_args.extend(pushing);
+        let peer = start(&peer_args).await;
+        let peer_trust = std::env::temp_dir().join(format!(
+            "moqt-relay-peer-{}-{}.der",
+            std::process::id(),
+            STARTED.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&peer_trust, &peer.certificate).unwrap();
+        let peer_trust_path = peer_trust.to_string_lossy().into_owned();
+        let peer_at = format!("c2={}", peer.address);
+        let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
+        own_args.extend(["--lookup-trust", &trust, "--peer", &peer_at]);
+        own_args.extend(["--peer-trust", &peer_trust_path]);
+        own_args.extend(pushing);
+        let own = start(&own_args).await;
+        let callee = device_on(&own, "xx/acme/a", None).await;
+        let callers = [
+            device_on(&peer, "xx/acme/b0", Some(0)).await,
+            device_on(&peer, "xx/acme/b1", Some(1)).await,
+        ];
+        for (core, name) in [(0, "xx/acme/b0"), (1, "xx/acme/b1")] {
+            located(&locations, name, "c2", Some(core)).await;
+        }
+        let held = [
+            wait_for_caller(&callee, "xx/acme/b0"),
+            wait_for_caller(&callee, "xx/acme/b1"),
+        ];
+        assert_eq!(
+            call(&callers[0], "xx/acme/b0", 6, &callee).await,
+            b"xx/acme/b0"
+        );
+        assert_eq!(
+            call(&callers[1], "xx/acme/b1", 7, &callee).await,
+            b"xx/acme/b1"
+        );
+        for held in held {
+            within(held).await.unwrap().unwrap();
+        }
+        let _ = std::fs::remove_file(&peer_trust);
+    })
+    .await;
+}
+
+const DRAINING: [&str; 4] = ["--drain-to", "127.0.0.1:9", "--drain-within", "60"];
+
+#[tokio::test]
+async fn a_core_that_panics_is_stopped_and_the_others_drain() {
+    //
+    run(async {
+        let mut options = vec!["--cores", "3"];
+        options.extend(DRAINING);
+        let mut program = start_panicking(&options, Some("core-0")).await;
+        let lost = device_on(&program, "xx/acme/0", Some(0)).await;
+        let kept = [
+            device_on(&program, "xx/acme/1", Some(1)).await,
+            device_on(&program, "xx/acme/2", Some(2)).await,
+        ];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        signal(&program, "USR1");
+        // The core that panicked does not drain: its device is cut off.
+        let reason = within(lost.closed()).await;
+        assert!(reason.contains("relay shutting down"), "{reason}");
+        assert!(lost.goaway_received().await.is_err());
+        line_with(&mut program, "core 0 panicked and is stopped").await;
+        // The others drain as on SIGTERM.
+        for device in &kept {
+            let goaway = within(device.goaway_received()).await.unwrap();
+            assert_eq!(goaway.uri, b"127.0.0.1:9");
+            device.close(0, "moved");
+        }
+        line_with(&mut program, "drained: 2 devices sent away, 0 left").await;
+        line_with(&mut program, "moqt-relay stopped").await;
+        failed(&mut program, 1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_core_that_ended_in_a_panic_leaves_its_socket_to_no_other_core() {
+    // The thread of core 0 ends, and its relay's socket with
+    // it. Were the socket closed, the kernel would move core 2's socket
+    // into its place, and what the devices on core 2 send would reach
+    // core 1 or core 2 by their addresses.
+    run(async {
+        let mut options = vec!["--cores", "3"];
+        options.extend(DRAINING);
+        let mut program = start_panicking(&options, Some("core-0-thread")).await;
+        let mut devices = Vec::new();
+        for number in 0..8 {
+            devices.push(device_on(&program, &format!("xx/acme/{number}"), Some(2)).await);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        signal(&program, "USR1");
+        line_with(&mut program, "core 0 panicked and is stopped").await;
+        for device in &devices {
+            within(device.goaway_received()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Their core hears every one of them leave, and at once: a device
+        // it does not hear is gone for it only when its session times out.
+        for device in &devices {
+            device.close(0, "moved");
+        }
+        let drained = line_with(&mut program, "drained: 8 devices sent away, 0 left");
+        tokio::time::timeout(Duration::from_secs(3), drained)
+            .await
+            .expect("a core did not hear its devices leave");
+        failed(&mut program, 1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_panic_ends_the_program_at_once() {
+    //
+    run(async {
+        let mut options = vec!["--cores", "3"];
+        options.extend(DRAINING);
+        let mut program = start_panicking(&options, Some("core-0 core-1")).await;
+        // A device that would hold the drain up for a minute.
+        let _staying = device_on(&program, "xx/acme/2", Some(2)).await;
+        let _first = device_on(&program, "xx/acme/0", Some(0)).await;
+        let _second = device_on(&program, "xx/acme/1", Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        signal(&program, "USR1");
+        aborted(&mut program).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_panic_where_nothing_can_drain_ends_the_program_at_once() {
+    // Without --drain-to, or with one core; and a panic on the
+    // main thread, which is no core.
+    run(async {
+        let setups: [(&[&str], &str); 4] = [
+            (&["--cores", "2"], "core-0"),
+            (&DRAINING, "main"),
+            (&[], "main"),
+            (&["--cores", "2", "--drain-to", "127.0.0.1:9"], "main"),
+        ];
+        for (options, place) in setups {
+            let mut program = start_panicking(options, Some(place)).await;
+            let _device = device_on(&program, "xx/acme/0", Some(0)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            signal(&program, "USR1");
+            aborted(&mut program).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_connect_to_the_core_that_panicked_is_refused_at_once() {
+    // The stopped core's socket stays open and refuses
+    // new connections, so a device tries again at once; silent, it waited
+    // for its idle timeout, 30 s here. Whether the core's task panicked or
+    // its thread ended.
+    run(async {
+        for place in ["core-0", "core-0-thread"] {
+            let mut options = vec!["--cores", "3"];
+            options.extend(DRAINING);
+            let mut program = start_panicking(&options, Some(place)).await;
+            let _staying = device_on(&program, "xx/acme/1", Some(1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            signal(&program, "USR1");
+            line_with(&mut program, "core 0 panicked and is stopped").await;
+            line_with(&mut program, "core 0 refuses new connections").await;
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(program.certificate.clone()))
+                .unwrap();
+            let limits = transport(8, 8, Duration::from_secs(30), None).unwrap();
+            let mut config = client_config(roots, limits).unwrap();
+            moqt_quic::shared_port::to_core(&mut config, 0);
+            let asked = std::time::Instant::now();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(5),
+                Endpoint::client(([127, 0, 0, 1], 0).into())
+                    .unwrap()
+                    .connect_with(config, program.address, "localhost")
+                    .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{place}: the connect was not answered within 5 s"));
+            let Err(error) = ended else {
+                panic!("{place}: the stopped core took a connection");
+            };
+            assert!(
+                matches!(error, quinn::ConnectionError::ConnectionClosed(ref close)
+                    if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED),
+                "{place}: {error}"
+            );
+            assert!(asked.elapsed() < Duration::from_secs(2), "{place}");
+        }
+    })
+    .await;
+}
+
+/// How long a device waits that connects to the core that panicked, while
+/// the others drain (its socket is open and refuses; it
+/// was silent, and the device waited its idle timeout). Run with
+/// `--ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn measure_a_connect_to_the_core_that_panicked() {
+    run(async {
+        let mut options = vec!["--cores", "3"];
+        options.extend(DRAINING);
+        let mut program = start_panicking(&options, Some("core-0")).await;
+        let _staying = device_on(&program, "xx/acme/1", Some(1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        signal(&program, "USR1");
+        line_with(&mut program, "core 0 panicked and is stopped").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for idle in [5, 10, 30] {
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(program.certificate.clone()))
+                .unwrap();
+            let limits = transport(8, 8, Duration::from_secs(idle), None).unwrap();
+            let mut config = client_config(roots, limits).unwrap();
+            moqt_quic::shared_port::to_core(&mut config, 0);
+            let asked = std::time::Instant::now();
+            let ended = Endpoint::client(([127, 0, 0, 1], 0).into())
+                .unwrap()
+                .connect_with(config, program.address, "localhost")
+                .unwrap()
+                .await;
+            println!(
+                "idle timeout {idle} s: the connect ended after {:.1} s: {:?}",
+                asked.elapsed().as_secs_f64(),
+                ended.err().map(|error| error.to_string())
+            );
+        }
+    })
+    .await;
+}

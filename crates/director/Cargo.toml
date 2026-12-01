@@ -1,0 +1,31 @@
+[package]
+name = "director"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The director: where a device or relay connects, and where a new device enrolls, in one answer on the one port"
+
+[dependencies]
+device-auth = { path = "../device-auth" }
+# Renewing and enrolling as every server program does.
+moqt-location = { path = "../moqt-location" }
+moqt-quic = { path = "../moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+# Telling a birth certificate from a working one by its issuer.
+x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies]
+# Certificates from a factory CA and a working issuer, as in production.
+issuer = { path = "../issuer" }
+# Reading the answer as a device would.
+serde_json = "1"
+# The renewal test: a core relay and the issuer service.
+moqt = { path = "../moqt" }
+moqt-relay = { path = "../moqt-relay" }
+
+[[bin]]
+name = "director"
+path = "src/bin/director.rs"

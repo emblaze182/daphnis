@@ -1,0 +1,38 @@
+# Dependency checks, run by `./run lint`. The advisory database is
+# downloaded by `./run fetch`; the check itself runs offline.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check: vulnerabilities, unmaintained
+# crates and yanked versions. An exception must name the advisory and why.
+yanked = "deny"
+ignore = []
+
+[sources]
+# Crates come from crates.io only: no git repositories, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[bans]
+# A wildcard version would let any release in.
+wildcards = "deny"
+allow-wildcard-paths = true
+multiple-versions = "allow"
+
+[licenses]
+# Permissive licences only.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9

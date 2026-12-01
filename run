@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# One command for everything. It all runs inside Docker, so Rust need not be
+# installed on this machine.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Builds and tests run with no network and a read-only project folder.
+# Crates and the advisory database are downloaded first, by `fetch`,
+# whenever Cargo.lock has changed; downloading runs no crate code.
+in_net() { docker compose run --rm net "$@"; }
+fetch() {
+  in_net sh -c 'cargo fetch --locked && cargo deny fetch'
+  shasum Cargo.lock > .fetched-lock
+}
+in_docker() {
+  shasum -s -c .fetched-lock 2>/dev/null || fetch
+  docker compose run --rm dev "$@"
+}
+
+case "${1:-help}" in
+  test)    in_docker cargo test --workspace --all-features ;;
+  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
+  fmt)     docker compose run --rm edit cargo fmt --all ;;
+  fetch)   fetch ;;
+  bench)   in_docker cargo bench --workspace --all-features ;;
+  moqt-relay-test) in_docker scripts/moqt-relay-sweep.sh ;;
+  moqt-idle-test) in_docker scripts/moqt-idle-sweep.sh ;;
+  moqt-saturation) in_docker scripts/moqt-saturation-sweep.sh ;;
+  moqt-location-test) in_docker scripts/moqt-location-sweep.sh ;;
+  device-auth-test) in_docker scripts/device-auth-sweep.sh ;;
+  discovery-test) in_docker scripts/discovery-check.sh ;;
+  moqt-profile)
+    # perf needs the PERFMON capability, granted to this command only.
+    shasum -s -c .fetched-lock 2>/dev/null || fetch
+    docker compose run --rm --cap-add PERFMON dev scripts/moqt-relay-profile.sh ;;
+  device-cert-profile)
+    # perf needs the PERFMON capability, granted to this command only.
+    shasum -s -c .fetched-lock 2>/dev/null || fetch
+    docker compose run --rm --cap-add PERFMON dev scripts/device-cert-profile.sh ;;
+  buffer-test) shift; in_docker scripts/buffer-sweep.sh "$@" ;;
+  idle-cost) shift; in_docker cargo run --release -p quic-idle -- "$@" ;;
+  check)   "$0" lint && "$0" test ;;
+  shell)   in_docker bash ;;
+  *)
+    cat <<'HELP'
+Usage: ./run <command>
+
+  test     Run all saved tests
+  lint     Check formatting, common mistakes, and dependencies against the
+           RustSec advisories, allowed sources and licences (cargo-deny)
+  fmt      Format the code (the only command that may change the project)
+  fetch    Download crates and the advisory database. Runs by itself when
+           Cargo.lock has changed; run it by hand for fresh advisories
+  bench    Run all benchmarks
+  idle-cost [--count N] [--window S] [--keepalive S] [--concurrency N]
+           Measure what idle QUIC connections cost
+  buffer-test [buffers|scale|all] [connections]
+           Measure handshake scaling: UDP buffers and load, or cores and sockets
+  moqt-relay-test
+           Load test of the MoQT relay on one core: devices send voice as
+           datagrams, subscribers receive it, 5 runs per case
+  moqt-idle-test
+           What idle MoQT devices cost the relay, and how long it takes to
+           reach one, 5 runs per case
+  moqt-saturation
+           Where one MoQT relay core saturates on voice, with the load
+           spread over several threads, 3 runs per case
+  moqt-location-test
+           The location service at 1,000,000 devices: catch-up, devices
+           moving at rising rates, lag and lookups, 3 runs
+  device-cert-profile
+           Where the relay spends the extra time of a connect with a device
+           certificate: perf, without and with certificates
+  device-auth-test
+           Device certificates: relay CPU per handshake without and
+           with a device certificate, full and resumed, and per connect
+           through the real relay, 5 runs per case
+  discovery-test
+           Devices finding a local relay over IPv6 on a dummy
+           interface, and what a question costs the relay
+  moqt-profile
+           Where one MoQT relay core spends its time under voice load
+           (perf, relay thread only)
+  check    Run lint and test
+  shell    Open a shell inside the build container
+HELP
+    ;;
+esac

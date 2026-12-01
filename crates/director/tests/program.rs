@@ -1,0 +1,213 @@
+//! The director program renews its certificate over MoQT as every server
+//! does: through a core relay, on `.relay/director/<name>`, where
+//! the issuer service answers.
+
+use moqt::session::Role;
+use moqt::Namespace;
+use moqt_quic::{
+    implementation_option, server_client_config, server_config_from, transport, Session,
+};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::Endpoint;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::task::{spawn_local, LocalSet};
+
+const WAIT: Duration = Duration::from_secs(15);
+
+async fn within<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+async fn line_with(lines: &mpsc::Receiver<String>, needle: &str) -> String {
+    within(async {
+        loop {
+            match lines.try_recv() {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => panic!("no line with {needle:?}"),
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_director_renews_its_certificate_through_a_core_relay() {
+    LocalSet::new()
+        .run_until(async {
+            // The issuer, whose servers' certificates live 20 minutes and
+            // are made valid from an hour ago: a third of their life has
+            // passed when they are made.
+            let dir = std::env::temp_dir().join(format!("director-renews-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rules = issuer::Rules {
+                server_lifetime: Duration::from_secs(1200),
+                ..issuer::Rules::default()
+            };
+            let enrollment = std::sync::Arc::new(issuer::Enrollment::new(
+                issuer::Authority::new("test issuer", 20).unwrap(),
+                issuer::Authority::new("test factory CA", 30)
+                    .unwrap()
+                    .der()
+                    .to_vec(),
+                rules,
+                dir.clone(),
+            ));
+            let issuer_der = CertificateDer::from(enrollment.issuer().der().to_vec());
+            let mut roots = RootCertStore::empty();
+            roots.add(issuer_der.clone()).unwrap();
+
+            // Core relay c1, and the issuer service watching `.relay` there.
+            let (core_certificate, core_key) = enrollment
+                .issue_server(
+                    device_auth::ServerRole::CoreRelay,
+                    "c1",
+                    &["localhost".to_string()],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let core = moqt_quic::Credentials::new(
+                CertificateDer::from(core_certificate),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(core_key)),
+            )
+            .unwrap();
+            let limits = || transport(64, 64, Duration::from_secs(10), None).unwrap();
+            let endpoint = Endpoint::server(
+                server_config_from(&core, limits(), Some(issuer_der.clone())).unwrap(),
+                ([127, 0, 0, 1], 0).into(),
+            )
+            .unwrap();
+            let core_at = endpoint.local_addr().unwrap();
+            let relay =
+                moqt_relay::Relay::with_device_certificates(moqt_relay::Limits::default(), "c1");
+            relay.set_credentials(core.clone());
+            spawn_local(async move { relay.serve(endpoint).await });
+            let (service_certificate, service_key) = enrollment
+                .issuer()
+                .server_certificate(device_auth::ServerRole::Enroll, "e1", &[], 7)
+                .unwrap();
+            let connection = within(
+                Endpoint::client(([127, 0, 0, 1], 0).into())
+                    .unwrap()
+                    .connect_with(
+                        server_client_config(
+                            roots.clone(),
+                            limits(),
+                            service_certificate,
+                            service_key,
+                        )
+                        .unwrap(),
+                        core_at,
+                        "localhost",
+                    )
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let session = within(Session::start(
+                connection,
+                Role::Client,
+                vec![implementation_option()],
+            ))
+            .await
+            .unwrap();
+            let serving = enrollment.clone();
+            spawn_local(async move {
+                let watch = vec![Namespace::new([issuer::RELAY_NAMESPACE])];
+                let _ = issuer::serve_renewals(session, watch, serving, "c1".into()).await;
+            });
+
+            // The director, its certificate due for renewal.
+            let (certificate, key) = enrollment
+                .issue_server(
+                    device_auth::ServerRole::Director,
+                    "d1",
+                    &["localhost".to_string()],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let (certificate_file, key_file, issuer_file) = (
+                dir.join("d1.der"),
+                dir.join("d1.key.der"),
+                dir.join("issuer.der"),
+            );
+            std::fs::write(&certificate_file, &certificate).unwrap();
+            std::fs::write(&key_file, &key).unwrap();
+            std::fs::write(&issuer_file, enrollment.issuer().der()).unwrap();
+            let factory_file = dir.join("factory.der");
+            std::fs::write(
+                &factory_file,
+                issuer::Authority::new("test factory CA", 30).unwrap().der(),
+            )
+            .unwrap();
+            let plan_file = dir.join("plan.txt");
+            std::fs::write(
+                &plan_file,
+                "regions here\nrelay c1.core-relay.relay-net here 127.0.0.1:17443\n",
+            )
+            .unwrap();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_director"))
+                .args(["--network", device_auth::DEFAULT_NETWORK])
+                .args(["--listen", "127.0.0.1:0"])
+                .arg("--factory")
+                .arg(&factory_file)
+                .arg("--plan")
+                .arg(&plan_file)
+                .args(["--renew", "1", "--reload", "1"])
+                .args([
+                    "--renew-at",
+                    &core_at.to_string(),
+                    "--renew-name",
+                    "localhost",
+                ])
+                .arg("--cert")
+                .arg(&certificate_file)
+                .arg("--key")
+                .arg(&key_file)
+                .arg("--issuer")
+                .arg(&issuer_file)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (sender, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+            });
+            line_with(&lines, "certificate renewed over MoQT").await;
+            let renewed = std::fs::read(&certificate_file).unwrap();
+            assert_ne!(renewed, certificate);
+            assert_eq!(
+                device_auth::identity(&renewed),
+                device_auth::identity(&certificate)
+            );
+            // The file it wrote is not taken a second time, as it is in.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            while let Ok(line) = lines.try_recv() {
+                assert!(!line.contains("certificate renewed, valid"), "{line}");
+            }
+            let log = std::fs::read_to_string(dir.join("enrolled.log")).unwrap();
+            assert!(
+                log.contains("server renewal d1.director.relay-net from c1"),
+                "{log}"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+}

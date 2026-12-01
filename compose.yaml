@@ -1,0 +1,53 @@
+# Three ways to run the same image. Builds, tests and benchmarks run
+# in `dev`: no network and a read-only project folder, so a crate's build
+# script can neither send anything out nor change the source, `.git` or
+# `Cargo.lock`. Only `net` reaches the network, to download crates and the
+# advisory database (`./run fetch`, which runs no crate code) and to run
+# the programs over a real network. `edit` may write the project folder, for
+# `./run fmt` only.
+x-common: &common
+  build:
+    context: ./docker
+    dockerfile: dev.Dockerfile
+  working_dir: /work
+  environment:
+    CARGO_TARGET_DIR: /target
+    CARGO_NET_OFFLINE: "true"
+  cap_add:
+    # Fault injection, and UDP buffers above the system limit.
+    - NET_ADMIN
+  security_opt:
+    # Docker blocks io_uring by default. This profile is Docker's default
+    # plus the three io_uring system calls.
+    - seccomp=./docker/seccomp-io-uring.json
+
+services:
+  dev:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  net:
+    <<: *common
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - .:/work:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  edit:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/target
+
+volumes:
+  cargo-registry:
+  cargo-advisories:
+  cargo-target:

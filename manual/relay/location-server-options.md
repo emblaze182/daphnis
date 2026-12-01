@@ -1,0 +1,45 @@
+# location-server options
+
+[Back to the relay manual](README.md)
+
+The location server keeps where every device is, in memory, from what
+the core relays push to it. It keeps no list of relays: a relay that
+connects and pushes is known by the name it pushes under, for as long as
+its connection lasts. When a relay's connection ends, its devices are
+dropped, unless it has connected again meanwhile.
+
+It needs no disk and no database. A restarted location server is filled
+again by the relays as they connect.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--network NAME` | required | The network's name, as for the relays |
+| `--listen ADDRESS` | `[::]:4460` | Where core relays push their devices |
+| `--lookup-listen ADDRESS` | `[::]:4461` | Where the SIP server and core relays ask where a device is. Same certificate |
+| `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
+| `--cert FILE`, `--key FILE` | | Its certificate and PKCS#8 key, DER. Give these or `--self-signed` |
+| `--max-waiting N` | `10000` | Most lookups one asker may have waiting at once |
+| `--stats SECONDS` | `10` | How often its figures are printed |
+| `--issuer FILE` | off | Checks roles in certificates against this issuer (DER) |
+| `--reload SECONDS` | `10` | How often the `--cert` file is checked for a renewed certificate |
+| `--expiry-margin SECONDS` | `600` | Connections on an old certificate are moved no later than this before it ends |
+| `--wind-down SECONDS` | `86400` | A peer whose certificate ends is asked to reconnect within this before |
+| `--renew SECONDS` | off | Renews its certificate once a third of its life has passed, retrying within this. Needs `--issuer` |
+| `--renew-at ADDRESS` | | The core relay it renews through |
+| `--renew-name NAME` | | The name in that core relay's certificate |
+| `--enroll-code FILE` | off | A new location server enrolls once with the code in this file, while `--cert` does not exist yet. Needs `--issuer` |
+| `--enroll-at ADDRESS` | | The issuer's door |
+| `--enroll-name NAME` | | The name in the door's certificate |
+| `--name NAME` | | Its name, for enrolling: it becomes `NAME.location-server.NETWORK` |
+
+With `--issuer`:
+
+- Only a core relay may push, and only under its own name.
+- Only the SIP server and core relays may look devices up.
+
+When its certificate is renewed:
+
+- relays' pushes are told to reconnect and move without a gap;
+- lookup connections are closed at a moment no lookup waits, at random
+  before the old certificate ends, and no later than `--expiry-margin`
+  before.

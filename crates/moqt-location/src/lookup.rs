@@ -1,0 +1,760 @@
+//! Lookups over the network: telesto and
+//! core relays ask a location server where a device is.
+//!
+//! A location server answers lookups on an endpoint of its own, with its
+//! own ALPN, beside the MoQT endpoint where relays push their tracks. Each
+//! asker holds one QUIC connection and sends its lookups one after another
+//! on one stream; every lookup carries a number, and its answer the same
+//! number, because a waiting lookup is answered later, when the
+//! device appears, while others are answered at once.
+//!
+//! A lookup is its number, how long to wait in milliseconds (0: answer at
+//! once) and the device's name; numbers as QUIC variable-length integers.
+//! An answer is the number, a status, and for a device found its connect
+//! count, the relay where others reach it (the top of its chain),
+//! its own relay when that is a different one (empty otherwise), and the
+//! core of the top relay one plus its number, 0 when it names none. Waiting lookups per connection are
+//! limited: beyond the limit a waiting lookup is answered `BUSY`.
+//!
+//! Not MoQT: a subscription per lookup would cost a stream each, many
+//! times the lookup itself, which takes about 50 ns in the table.
+
+use crate::LocationServer;
+use moqt::varint;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use quinn::rustls::{self, RootCertStore};
+use quinn::{
+    ClientConfig, Connection, Endpoint, IdleTimeout, RecvStream, SendStream, ServerConfig,
+    TransportConfig, VarInt,
+};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The protocol name of lookups (ALPN): `<network>-lookup-2`. The second
+/// version adds the device's core to an answer.
+pub fn alpn() -> Vec<u8> {
+    device_auth::alpn("lookup-2")
+}
+/// The longest device name looked up.
+pub const MAX_DEVICE: usize = 4096;
+/// Waiting lookups one connection may hold, by default.
+pub const MAX_WAITING: usize = 10_000;
+
+/// The status of an answer.
+pub mod status {
+    pub const FOUND: u8 = 0;
+    pub const NOT_FOUND: u8 = 1;
+    /// Too many waiting lookups on this connection.
+    pub const BUSY: u8 = 2;
+}
+
+/// How long a lookup connection may be silent before it counts as lost: a
+/// location server that died without a word is noticed within it, and its
+/// waiting lookups asked again elsewhere. One connection per asker, so the
+/// keep-alive every second costs nothing.
+const IDLE: Duration = Duration::from_secs(5);
+const KEEP_ALIVE: Duration = Duration::from_secs(1);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long past its wait a lookup may stay unanswered.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_CHUNK: usize = 16 * 1024;
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn transport(keep_alive: Option<Duration>) -> Result<TransportConfig, ConfigError> {
+    let mut transport = TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(VarInt::from_u32(4))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .max_idle_timeout(Some(IdleTimeout::try_from(IDLE)?))
+        .keep_alive_interval(keep_alive);
+    Ok(transport)
+}
+
+/// The connection close code for an asker whose certificate does not
+/// allow lookups.
+pub const UNAUTHORIZED: u32 = 0x1;
+
+/// The location server's configuration for its lookup endpoint, where
+/// askers show no certificate.
+pub fn server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, ConfigError> {
+    server_config_with(certificates, key, None)
+}
+
+/// The lookup endpoint's configuration where askers show a certificate
+/// from `issuer`, whose role [`LocationServer::checking`] checks.
+pub fn checking_server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    issuer: CertificateDer<'static>,
+) -> Result<ServerConfig, ConfigError> {
+    server_config_with(certificates, key, Some(issuer))
+}
+
+/// The lookup endpoint's configuration showing `credentials`, whatever
+/// they are at each handshake, so a renewal takes effect at once;
+/// with an `issuer`, as [`checking_server_config`]. A swap also forgets
+/// the tickets given before it.
+pub fn server_config_from(
+    credentials: &moqt_quic::Credentials,
+    issuer: Option<CertificateDer<'static>>,
+) -> Result<ServerConfig, ConfigError> {
+    let mut tls = server_builder(issuer)?.with_cert_resolver(credentials.server_resolver());
+    tls.ticketer = credentials.ticketer();
+    finish(tls)
+}
+
+fn server_config_with(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    issuer: Option<CertificateDer<'static>>,
+) -> Result<ServerConfig, ConfigError> {
+    let tls = server_builder(issuer)?.with_single_cert(certificates, key)?;
+    finish(tls)
+}
+
+type ServerBuilder = rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>;
+
+fn server_builder(issuer: Option<CertificateDer<'static>>) -> Result<ServerBuilder, ConfigError> {
+    let builder = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    Ok(match issuer {
+        None => builder.with_no_client_auth(),
+        Some(issuer) => {
+            let mut roots = RootCertStore::empty();
+            roots.add(issuer)?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider(),
+            )
+            .allow_unauthenticated()
+            .build()?;
+            builder.with_client_cert_verifier(verifier)
+        }
+    })
+}
+
+fn finish(mut tls: rustls::ServerConfig) -> Result<ServerConfig, ConfigError> {
+    tls.alpn_protocols = vec![alpn()];
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport(None)?));
+    Ok(config)
+}
+
+/// An asker's configuration: it trusts the given roots.
+pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, ConfigError> {
+    client_config_with(roots, None)
+}
+
+/// An asker's configuration that shows its certificate: a core
+/// relay's or telesto's.
+pub fn identified_client_config(
+    roots: RootCertStore,
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ClientConfig, ConfigError> {
+    client_config_with(roots, Some((certificate, key)))
+}
+
+/// An asker's configuration that shows `credentials`, whatever they are
+/// at each handshake: a core relay's, whose certificate is
+/// renewed while it runs.
+pub fn client_config_from(
+    roots: RootCertStore,
+    credentials: &moqt_quic::Credentials,
+) -> Result<ClientConfig, ConfigError> {
+    let mut tls = credentials.client_tls(roots)?;
+    tls.alpn_protocols = vec![alpn()];
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport(Some(KEEP_ALIVE))?));
+    Ok(config)
+}
+
+fn client_config_with(
+    roots: RootCertStore,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> Result<ClientConfig, ConfigError> {
+    let builder = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots);
+    let mut tls = match identity {
+        None => builder.with_no_client_auth(),
+        Some((certificate, key)) => builder.with_client_auth_cert(vec![certificate], key)?,
+    };
+    tls.alpn_protocols = vec![alpn()];
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport(Some(KEEP_ALIVE))?));
+    Ok(config)
+}
+
+/// Appends one lookup.
+pub fn put_lookup(out: &mut Vec<u8>, id: u64, wait: Duration, device: &[u8]) {
+    varint::put(out, id);
+    varint::put(out, u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+    varint::put(out, device.len() as u64);
+    out.extend_from_slice(device);
+}
+
+/// One lookup read: its number, wait and device, and the bytes used.
+struct Lookup<'a> {
+    id: u64,
+    wait: Duration,
+    device: &'a [u8],
+    length: usize,
+}
+
+/// Reads one lookup. `Ok(None)` means more bytes are needed.
+fn read_lookup(input: &[u8]) -> Result<Option<Lookup<'_>>, ()> {
+    let mut at = 0;
+    let mut next = || -> Option<u64> {
+        let (value, used) = varint::get(&input[at..])?;
+        at += used;
+        Some(value)
+    };
+    let (Some(id), Some(wait), Some(length)) = (next(), next(), next()) else {
+        return Ok(None);
+    };
+    let length = usize::try_from(length).map_err(|_| ())?;
+    if length > MAX_DEVICE {
+        return Err(());
+    }
+    let Some(device) = input[at..].get(..length) else {
+        return Ok(None);
+    };
+    Ok(Some(Lookup {
+        id,
+        wait: Duration::from_millis(wait),
+        device,
+        length: at + length,
+    }))
+}
+
+/// The answer to a lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// `relay` is where others reach the device: the top of its chain of
+    /// relays. `local` is the device's own relay, when different.
+    Found {
+        relay: String,
+        local: Option<String>,
+        connect_count: u64,
+        /// The top relay's core, on a relay server with a relay per core:
+        /// an asker connects to it there.
+        core: Option<u8>,
+    },
+    NotFound,
+    /// The location server holds too many waiting lookups of this asker.
+    Busy,
+}
+
+fn put_answer(out: &mut Vec<u8>, id: u64, answer: &Answer) {
+    varint::put(out, id);
+    match answer {
+        Answer::Found {
+            relay,
+            local,
+            connect_count,
+            core,
+        } => {
+            out.push(status::FOUND);
+            varint::put(out, *connect_count);
+            for name in [relay.as_str(), local.as_deref().unwrap_or("")] {
+                varint::put(out, name.len() as u64);
+                out.extend_from_slice(name.as_bytes());
+            }
+            varint::put(out, core.map_or(0, |core| u64::from(core) + 1));
+        }
+        Answer::NotFound => out.push(status::NOT_FOUND),
+        Answer::Busy => out.push(status::BUSY),
+    }
+}
+
+/// Reads one answer: the number, the answer and the bytes used.
+fn read_answer(input: &[u8]) -> Result<Option<(u64, Answer, usize)>, ()> {
+    let Some((id, mut at)) = varint::get(input) else {
+        return Ok(None);
+    };
+    let Some(&code) = input.get(at) else {
+        return Ok(None);
+    };
+    at += 1;
+    let answer = match code {
+        status::FOUND => {
+            let Some((connect_count, used)) = varint::get(&input[at..]) else {
+                return Ok(None);
+            };
+            at += used;
+            let mut names = [String::new(), String::new()];
+            for name in &mut names {
+                let Some((length, used)) = varint::get(&input[at..]) else {
+                    return Ok(None);
+                };
+                at += used;
+                let length = usize::try_from(length).map_err(|_| ())?;
+                let Some(bytes) = input[at..].get(..length) else {
+                    return Ok(None);
+                };
+                at += length;
+                *name = String::from_utf8(bytes.to_vec()).map_err(|_| ())?;
+            }
+            let [relay, local] = names;
+            let Some((core, used)) = varint::get(&input[at..]) else {
+                return Ok(None);
+            };
+            at += used;
+            let core = match core {
+                0 => None,
+                plus_one => Some(u8::try_from(plus_one - 1).map_err(|_| ())?),
+            };
+            Answer::Found {
+                relay,
+                local: (!local.is_empty()).then_some(local),
+                connect_count,
+                core,
+            }
+        }
+        status::NOT_FOUND => Answer::NotFound,
+        status::BUSY => Answer::Busy,
+        _ => return Err(()),
+    };
+    Ok(Some((id, answer, at)))
+}
+
+fn answer_of(located: Option<crate::Located>) -> Answer {
+    match located {
+        Some(located) => Answer::Found {
+            relay: located.relay.to_string(),
+            local: located.local.map(|local| local.to_string()),
+            connect_count: located.connect_count,
+            core: located.core,
+        },
+        None => Answer::NotFound,
+    }
+}
+
+impl LocationServer {
+    /// Answers lookups on the endpoint until it is closed. The endpoint
+    /// uses [`server_config`]. `max_waiting` limits the waiting lookups of
+    /// one connection. Must run inside a `tokio::task::LocalSet`.
+    pub async fn serve_lookups(&self, endpoint: Endpoint, max_waiting: usize) {
+        while let Some(incoming) = endpoint.accept().await {
+            let server = self.clone();
+            tokio::task::spawn_local(async move {
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                if !server.may_look_up(&connection) {
+                    connection.close(VarInt::from_u32(UNAUTHORIZED), b"not allowed to look up");
+                    return;
+                }
+                let waiting = Rc::new(Cell::new(0usize));
+                tokio::task::spawn_local(
+                    server
+                        .clone()
+                        .wind_down_lookups_owned(connection.clone(), waiting.clone()),
+                );
+                while let Ok((send, receive)) = connection.accept_bi().await {
+                    let server = server.clone();
+                    let waiting = waiting.clone();
+                    tokio::task::spawn_local(async move {
+                        server.lookups(send, receive, waiting, max_waiting).await;
+                    });
+                }
+            });
+        }
+    }
+
+    async fn lookups(
+        &self,
+        mut send: SendStream,
+        mut receive: RecvStream,
+        waiting: Rc<Cell<usize>>,
+        max_waiting: usize,
+    ) {
+        // Answers go out through one writer, as waiting lookups finish
+        // whenever their device appears.
+        let (answers, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+        let writer = tokio::task::spawn_local(async move {
+            let mut buffer = Vec::new();
+            while let Some(first) = outgoing.recv().await {
+                buffer.clear();
+                buffer.extend_from_slice(&first);
+                while let Ok(more) = outgoing.try_recv() {
+                    buffer.extend_from_slice(&more);
+                }
+                if send.write_all(&buffer).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut chunk = vec![0u8; READ_CHUNK];
+        let mut input = Vec::new();
+        let mut output = Vec::new();
+        // The waiting lookups of this stream: when the asker is gone, so
+        // are they, not kept for as long as each would wait.
+        let mut waits: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        'reading: while let Ok(Some(read)) = receive.read(&mut chunk).await {
+            input.extend_from_slice(&chunk[..read]);
+            let mut used = 0;
+            loop {
+                let lookup = match read_lookup(&input[used..]) {
+                    Ok(Some(lookup)) => lookup,
+                    Ok(None) => break,
+                    Err(()) => break 'reading,
+                };
+                used += lookup.length;
+                let located = self.locate(lookup.device);
+                if located.is_some() || lookup.wait.is_zero() {
+                    put_answer(&mut output, lookup.id, &answer_of(located));
+                } else if waiting.get() >= max_waiting {
+                    put_answer(&mut output, lookup.id, &Answer::Busy);
+                } else {
+                    waiting.set(waiting.get() + 1);
+                    let (server, waiting, answers) =
+                        (self.clone(), waiting.clone(), answers.clone());
+                    let (id, wait, device) = (lookup.id, lookup.wait, lookup.device.to_vec());
+                    if waits.len() >= 64 && waits.len().is_power_of_two() {
+                        waits.retain(|wait| !wait.is_finished());
+                    }
+                    waits.push(tokio::task::spawn_local(async move {
+                        // Counted down however it ends, answered or not.
+                        let _counted = Countdown(waiting);
+                        let found = server.wait_for(&device, wait).await;
+                        let located = found.and_then(|_| server.locate(&device));
+                        let mut answer = Vec::new();
+                        put_answer(&mut answer, id, &answer_of(located));
+                        let _ = answers.send(answer);
+                    }));
+                }
+            }
+            input.drain(..used);
+            if !output.is_empty() {
+                let _ = answers.send(std::mem::take(&mut output));
+            }
+        }
+        for wait in waits {
+            wait.abort();
+        }
+        drop(answers);
+        let _ = writer.await;
+    }
+}
+
+/// Counts a waiting lookup down when it ends, however it ends.
+struct Countdown(Rc<Cell<usize>>);
+
+impl Drop for Countdown {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Why no answer came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupError {
+    /// No location server could be reached, or the link broke.
+    Unavailable,
+    /// The device name is longer than [`MAX_DEVICE`].
+    TooLong,
+}
+
+type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>;
+
+struct Link {
+    /// Held for one request's write only.
+    send: tokio::sync::Mutex<SendStream>,
+    waiters: Waiters,
+    alive: Arc<AtomicBool>,
+    _connection: Connection,
+}
+
+/// The outcome of one try to connect, shared by every lookup that waits
+/// for it; `None` while it runs.
+type Connected = Option<Result<Arc<Link>, LookupError>>;
+
+enum LinkState {
+    Down,
+    /// One try runs, for all lookups that come meanwhile.
+    Connecting(watch::Receiver<Connected>),
+    Up(Arc<Link>),
+}
+
+struct ClientInner {
+    endpoint: Endpoint,
+    config: ClientConfig,
+    servers: Vec<SocketAddr>,
+    server_name: String,
+    /// Never held across an await: the connect runs outside it.
+    link: Mutex<LinkState>,
+    answer_within: Duration,
+    next_id: AtomicU64,
+}
+
+/// An asker's link to the location servers of its region (telesto, or
+/// a core relay). Clones share the link. It connects on first use,
+/// and again after the link breaks, trying the servers in order: the two
+/// copies of a region.
+#[derive(Clone)]
+pub struct LookupClient {
+    inner: Arc<ClientInner>,
+}
+
+impl LookupClient {
+    /// `config` comes from [`client_config`]; `server_name` is the name in
+    /// the location servers' certificate.
+    pub fn new(
+        endpoint: Endpoint,
+        config: ClientConfig,
+        servers: Vec<SocketAddr>,
+        server_name: &str,
+    ) -> LookupClient {
+        LookupClient {
+            inner: Arc::new(ClientInner {
+                endpoint,
+                config,
+                servers,
+                server_name: server_name.to_string(),
+                link: Mutex::new(LinkState::Down),
+                answer_within: ANSWER_TIMEOUT,
+                next_id: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Sets how long past its wait a lookup may stay unanswered, 5 s
+    /// unless set. To be called before the client is cloned; later it
+    /// changes nothing.
+    pub fn answer_within(mut self, limit: Duration) -> LookupClient {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.answer_within = limit;
+        }
+        self
+    }
+
+    /// Where the device is. With a `wait`, a device found nowhere is waited
+    /// for that long. A lookup not answered within its wait and the
+    /// time limit ends as unavailable, and the link is given up, so the
+    /// next lookup connects anew.
+    pub async fn lookup(&self, device: &[u8], wait: Duration) -> Result<Answer, LookupError> {
+        if device.len() > MAX_DEVICE {
+            return Err(LookupError::TooLong);
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut request = Vec::with_capacity(device.len() + 16);
+        put_lookup(&mut request, id, wait, device);
+        let link = self.link().await?;
+        let (sender, answer) = oneshot::channel();
+        link.waiters
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id, sender);
+        let asking = async {
+            {
+                let mut send = link.send.lock().await;
+                // A write cut short before ours leaves the stream broken.
+                if !link.alive.load(Ordering::Relaxed) {
+                    return Err(LookupError::Unavailable);
+                }
+                // So also when this lookup is dropped inside the write.
+                let cut = CutShort(&link.alive);
+                if send.write_all(&request).await.is_err() {
+                    return Err(LookupError::Unavailable);
+                }
+                std::mem::forget(cut);
+            }
+            answer.await.map_err(|_| LookupError::Unavailable)
+        };
+        let limit = wait.saturating_add(self.inner.answer_within);
+        match tokio::time::timeout(limit, asking).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) | Err(_) => {
+                link.alive.store(false, Ordering::Relaxed);
+                link.waiters
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&id);
+                Err(LookupError::Unavailable)
+            }
+        }
+    }
+
+    /// The link, connected if it must be. One try to connect runs at a
+    /// time, on a task of its own, and every lookup that comes meanwhile
+    /// waits for that one and shares what it finds.
+    async fn link(&self) -> Result<Arc<Link>, LookupError> {
+        let mut connecting = {
+            let mut state = self
+                .inner
+                .link
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match &*state {
+                LinkState::Up(link) if link.alive.load(Ordering::Relaxed) => {
+                    return Ok(link.clone())
+                }
+                // A try whose task is gone is no try.
+                LinkState::Connecting(running) if running.has_changed().is_ok() => running.clone(),
+                _ => {
+                    let (done, running) = watch::channel(None);
+                    *state = LinkState::Connecting(running.clone());
+                    let client = self.clone();
+                    tokio::spawn(async move {
+                        let connected = client.connect().await.map(Arc::new);
+                        *client
+                            .inner
+                            .link
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = match &connected {
+                            Ok(link) => LinkState::Up(link.clone()),
+                            Err(_) => LinkState::Down,
+                        };
+                        let _ = done.send(Some(connected));
+                    });
+                    running
+                }
+            }
+        };
+        let connected = connecting
+            .wait_for(|connected| connected.is_some())
+            .await
+            .map_err(|_| LookupError::Unavailable)?;
+        connected.clone().unwrap_or(Err(LookupError::Unavailable))
+    }
+
+    async fn connect(&self) -> Result<Link, LookupError> {
+        for &address in &self.inner.servers {
+            let Ok(connecting) = self.inner.endpoint.connect_with(
+                self.inner.config.clone(),
+                address,
+                &self.inner.server_name,
+            ) else {
+                continue;
+            };
+            let opening = async {
+                let connection = connecting.await.ok()?;
+                let (send, receive) = connection.open_bi().await.ok()?;
+                Some((connection, send, receive))
+            };
+            let Ok(Some((connection, send, receive))) =
+                tokio::time::timeout(CONNECT_TIMEOUT, opening).await
+            else {
+                continue;
+            };
+            let waiters: Waiters = Arc::default();
+            let alive = Arc::new(AtomicBool::new(true));
+            tokio::spawn(read_answers(receive, waiters.clone(), alive.clone()));
+            return Ok(Link {
+                send: tokio::sync::Mutex::new(send),
+                waiters,
+                alive,
+                _connection: connection,
+            });
+        }
+        Err(LookupError::Unavailable)
+    }
+}
+
+/// Gives the link up when dropped: a request written in part.
+struct CutShort<'a>(&'a AtomicBool);
+
+impl Drop for CutShort<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Hands each answer to the lookup with its number. When the link ends,
+/// every waiting lookup learns it.
+async fn read_answers(mut receive: RecvStream, waiters: Waiters, alive: Arc<AtomicBool>) {
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut input = Vec::new();
+    'reading: while let Ok(Some(read)) = receive.read(&mut chunk).await {
+        input.extend_from_slice(&chunk[..read]);
+        let mut used = 0;
+        loop {
+            match read_answer(&input[used..]) {
+                Ok(Some((id, answer, length))) => {
+                    used += length;
+                    let waiter = waiters
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(&id);
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(answer);
+                    }
+                }
+                Ok(None) => break,
+                Err(()) => break 'reading,
+            }
+        }
+        input.drain(..used);
+    }
+    alive.store(false, Ordering::Relaxed);
+    waiters
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookups_and_answers_read_back_in_pieces() {
+        let mut bytes = Vec::new();
+        put_lookup(&mut bytes, 7, Duration::from_millis(1500), b"xx/acme/4711");
+        put_lookup(&mut bytes, 8, Duration::ZERO, b"x");
+        let first = read_lookup(&bytes).unwrap().unwrap();
+        assert_eq!(
+            (first.id, first.wait, first.device),
+            (7, Duration::from_millis(1500), b"xx/acme/4711".as_slice())
+        );
+        let second = read_lookup(&bytes[first.length..]).unwrap().unwrap();
+        assert_eq!((second.id, second.device), (8, b"x".as_slice()));
+        for cut in 0..first.length {
+            assert!(matches!(read_lookup(&bytes[..cut]), Ok(None)));
+        }
+
+        let mut bytes = Vec::new();
+        let found = Answer::Found {
+            relay: "core-1".into(),
+            local: Some("site-7".into()),
+            connect_count: 1_731_400_000_000,
+            core: Some(3),
+        };
+        put_answer(&mut bytes, 7, &found);
+        put_answer(&mut bytes, 8, &Answer::NotFound);
+        put_answer(&mut bytes, 9, &Answer::Busy);
+        let (id, answer, used) = read_answer(&bytes).unwrap().unwrap();
+        assert_eq!((id, &answer), (7, &found));
+        for cut in 0..used {
+            assert_eq!(read_answer(&bytes[..cut]), Ok(None));
+        }
+        let (id, answer, more) = read_answer(&bytes[used..]).unwrap().unwrap();
+        assert_eq!((id, answer), (8, Answer::NotFound));
+        let (id, answer, _) = read_answer(&bytes[used + more..]).unwrap().unwrap();
+        assert_eq!((id, answer), (9, Answer::Busy));
+    }
+
+    #[test]
+    fn a_name_too_long_is_refused() {
+        let mut bytes = Vec::new();
+        put_lookup(&mut bytes, 1, Duration::ZERO, &[b'a'; MAX_DEVICE + 1]);
+        assert!(read_lookup(&bytes).is_err());
+    }
+}

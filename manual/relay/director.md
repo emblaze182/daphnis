@@ -1,0 +1,97 @@
+# The director
+
+[Back to the relay manual](README.md)
+
+A device or relay asks the director where to connect. A new device,
+which has only its birth certificate, also learns where to enroll. One
+answer carries all of it, on the same port as the relays, UDP 17443.
+
+This is the director's first version. It takes its relays from a plan
+file and chooses by region order alone. Relays reporting to it, their
+round-trip times and their load are planned, not built.
+
+## Starting
+
+```
+director --network relay-net \
+  --cert director.der --key director.key \
+  --issuer issuer.der --factory factory.der \
+  --plan plan.txt
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--network NAME` | required | The network's name, the same for every program |
+| `--listen ADDRESS` | `[::]:17443` | Where askers connect (QUIC, UDP) |
+| `--cert FILE` | required | The director's certificate, DER, named `<name>.director.<network>` |
+| `--key FILE` | required | Its private key, PKCS#8 DER |
+| `--issuer FILE` | required | The working issuer's certificate: askers that are enrolled |
+| `--factory FILE` | required | The factory CA's certificate: askers with a birth certificate |
+| `--plan FILE` | required | The relays, the enrollment service and the directors |
+| `--reload SECONDS` | `10` | How often the plan file is read again when it has changed |
+| `--per-address N` | `60` | New connections a minute from one address; more are refused before the handshake |
+| `--per-second N` | `1000` | New connections a second in all; more are refused before the handshake |
+| `--renew SECONDS` | off | Renews its certificate over MoQT once a third of its life has passed, retrying within SECONDS |
+| `--renew-at ADDRESS` | | The core relay it renews through |
+| `--renew-name NAME` | | The name in that core relay's certificate |
+| `--enroll-code FILE` | off | Enrolls once with a code from the provisioner when the `--cert` file is not there yet |
+| `--enroll-at ADDRESS` | | The enrollment service |
+| `--enroll-name NAME` | | The name in the enrollment service's certificate |
+| `--name NAME` | | The director's own name, as in `d1.director.relay-net` |
+
+Its certificate is renewed like every server's (see
+[Certificate renewal](../certificates/renewal.md)): a `--cert` file
+written anew is taken while it runs (write the key first), and with
+`--renew` it renews itself on `.relay/director/<name>` through a core
+relay where the issuer service watches `.relay`. Each asker's
+connection lasts one answer, so none outlives a certificate.
+
+It prints `director listening on ADDRESS`, one line about the plan, and
+`plan: N relays` whenever a changed plan is taken. A plan with a mistake
+is not taken: it prints `plan not changed: line N: ...` and keeps the
+one it has.
+
+Give the director a time service, such as chrony or systemd-timesyncd:
+it puts its clock in every answer only while the kernel says the clock
+is synchronised. New devices set their clock from it.
+
+## The plan file
+
+```
+# How long an asker keeps an answer, in seconds.
+valid-for 3600
+# Regions in the order they are tried; the first is this director's.
+regions eu-central eu-west us-east
+# relay NAME REGION ADDRESS [ADDRESS] [core N]
+relay c1.core-relay.relay-net eu-central 203.0.113.10:17443 [2001:db8::a]:17443 core 2
+relay c2.core-relay.relay-net eu-central 203.0.113.11:17443
+relay c7.core-relay.relay-net eu-west 192.0.2.20:17443
+relay c9.core-relay.relay-net us-east 192.0.2.40:17443
+# The enrollment service, for devices with a birth certificate.
+enroll e1.enroll.relay-net 198.51.100.50:17443
+# Every director, so askers keep a current list.
+director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
+director d2.director.relay-net 192.0.2.2:17443
+```
+
+- Each name is the name in that server's certificate.
+- Each place has an IPv4 address, an IPv6 address, or both, always with
+  the port.
+- `core N` names the core of a relay with several cores.
+
+## What it answers
+
+- `first`, `second`, `third`: relays of the first region, a different
+  one first for each asker in turn. If that region has fewer than
+  three, relays of the next regions fill in.
+- `failover`: the first relay of each further region, up to two.
+- `enroll`: only for an asker with a birth certificate.
+- `directors`: every director in the plan.
+- `time`: the director's clock in milliseconds, when it is
+  synchronised.
+
+An asker without a certificate is closed without an answer. A refused
+asker tries the next director on its list. A refusal is printed once a
+minute per address (`director: ADDRESS is at its limit of N a minute`),
+and the total once a minute (`director: at its limit of N connections a
+second`).

@@ -1,0 +1,31 @@
+[package]
+name = "issuer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The certificate issuer for devices and relays: init enrollment with birth certificates over QUIC, and the factory tool"
+
+[dependencies]
+device-auth = { path = "../device-auth" }
+moqt = { path = "../moqt" }
+# The requester's side of renewal and its track names.
+moqt-location = { path = "../moqt-location" }
+moqt-quic = { path = "../moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+# Signing enrollment codes, as rustls does its work with it.
+ring = "0.17"
+# Signing certificate requests needs rcgen's reading of them.
+rcgen = { version = "0.13", features = ["x509-parser"] }
+time = "0.3"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+# Reading certificates and requests, and checking a request's signature.
+x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies]
+moqt-relay = { path = "../moqt-relay" }
+
+[[bin]]
+name = "issuer"
+path = "src/bin/issuer.rs"

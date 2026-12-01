@@ -1,0 +1,1354 @@
+//! The relay over real QUIC on loopback, with our own sessions as devices
+//! and subscribers.
+
+use moqt::session::Role;
+use moqt::{
+    publish_done, request_error, session_error, Filter, KeyValue, Location, Message, Namespace,
+    ObjectContent, ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
+};
+use moqt_quic::{
+    client_config, implementation_option, refusal, server_config, transport, Error, NamespaceEvent,
+    Request, RequestEnd, Responder, Session,
+};
+use moqt_relay::{Limits, Relay};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use quinn::rustls::RootCertStore;
+use quinn::{Endpoint, TransportConfig, VarInt};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::task::LocalSet;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(WAIT, future).await.expect("timed out")
+}
+
+/// Waits until the relay's figures satisfy `check`. Its work is done by
+/// tasks, so a figure can lag the event that changes it.
+async fn until(relay: &Relay, check: impl Fn(moqt_relay::Stats) -> bool) {
+    within(async {
+        while !check(relay.stats()) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+}
+
+fn limits() -> TransportConfig {
+    transport(64, 64, Duration::from_secs(10), None).unwrap()
+}
+
+/// A relay running on loopback, and what a client needs to reach it.
+struct Fixture {
+    relay: Relay,
+    address: SocketAddr,
+    certificate: CertificateDer<'static>,
+    endpoint: Endpoint,
+}
+
+impl Fixture {
+    /// Must be called inside a `LocalSet`.
+    fn start() -> Fixture {
+        Fixture::start_with(Limits::default())
+    }
+
+    /// A relay with the given limits. Must be called inside a `LocalSet`.
+    fn start_with(limits: Limits) -> Fixture {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = CertificateDer::from(generated.cert.der().to_vec());
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+        // The relay starts every session at 8 requests and 8 subgroup
+        // streams, as its program does, and raises them with use.
+        let relay_start = transport(8, 8, Duration::from_secs(10), None).unwrap();
+        let config = server_config(vec![certificate.clone()], key, relay_start).unwrap();
+        let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let server = Endpoint::server(config, loopback).unwrap();
+        let address = server.local_addr().unwrap();
+        let relay = Relay::with_limits(limits);
+        let serving = relay.clone();
+        tokio::task::spawn_local(async move { serving.serve(server).await });
+        Fixture {
+            relay,
+            address,
+            certificate,
+            endpoint: Endpoint::client(loopback).unwrap(),
+        }
+    }
+
+    async fn client(&self) -> Session {
+        self.client_with(limits()).await
+    }
+
+    async fn client_with(&self, transport: TransportConfig) -> Session {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        let config = client_config(roots, transport).unwrap();
+        let connection = self
+            .endpoint
+            .connect_with(config, self.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        Session::start(connection, Role::Client, vec![implementation_option()])
+            .await
+            .unwrap()
+    }
+}
+
+fn device(number: u32) -> Namespace {
+    Namespace::new(["rs", "site1", &format!("dev{number}")])
+}
+
+async fn next_request(session: &Session) -> Request {
+    let incoming = within(session.accept_request()).await.unwrap();
+    within(incoming.request())
+        .await
+        .unwrap()
+        .expect("a request")
+}
+
+/// Accepts the relay's SUBSCRIBE at a publisher, with the given alias.
+async fn accept_subscribe(publisher: &Session, name: &[u8], track_alias: u64) -> Responder {
+    let request = next_request(publisher).await;
+    let Message::Subscribe {
+        name: asked,
+        parameters,
+        ..
+    } = &request.message
+    else {
+        panic!("not a SUBSCRIBE: {:?}", request.message)
+    };
+    assert_eq!(asked, name);
+    // The relay asks for objects whatever its subscribers said (9.2).
+    assert_ne!(parameters.forward, Some(false));
+    let accepted = Message::SubscribeOk {
+        track_alias,
+        parameters: Parameters::default(),
+        properties: vec![KeyValue::Int(0x3800, 7)],
+    };
+    request.accept(accepted).await.unwrap()
+}
+
+fn voice(track_alias: u64, group: u64, payload: &[u8]) -> ObjectDatagram<'_> {
+    ObjectDatagram {
+        track_alias,
+        group,
+        object: 0,
+        priority: None,
+        properties: None,
+        end_of_group: false,
+        content: ObjectContent::Payload(payload),
+    }
+}
+
+fn signal_header(track_alias: u64, group: u64) -> SubgroupHeader {
+    SubgroupHeader {
+        track_alias,
+        group,
+        subgroup: SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: true,
+        first_object: true,
+    }
+}
+
+fn payload(object: u64, bytes: &[u8]) -> SubgroupObject<'_> {
+    SubgroupObject {
+        object,
+        properties: None,
+        content: ObjectContent::Payload(bytes),
+    }
+}
+
+async fn run<F: Future>(test: F) -> F::Output {
+    LocalSet::new().run_until(test).await
+}
+
+#[tokio::test]
+async fn voice_and_signals_reach_every_subscriber_through_one_upstream_subscription() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+
+        // The first subscriber makes the relay subscribe to the publisher.
+        let first = fixture.client().await;
+        let subscribing = first.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 9);
+        let (first_subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let first_subscription = first_subscription.unwrap();
+        // The track's properties pass through unchanged (9.6).
+        assert_eq!(first_subscription.properties, [KeyValue::Int(0x3800, 7)]);
+
+        // The second joins the same upstream subscription: the publisher
+        // sees no new request.
+        let second = fixture.client().await;
+        let second_subscription =
+            within(second.subscribe(device(1), b"audio".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+        assert_eq!(
+            second_subscription.track_alias,
+            first_subscription.track_alias
+        );
+        assert_eq!(fixture.relay.stats().tracks, 1);
+
+        // Voice: the publisher's alias is replaced by the relay's.
+        let packet = [0x5A; 120];
+        publisher.send_object(&voice(9, 41, &packet)).unwrap();
+        for subscriber in [&first, &second] {
+            let datagram = within(subscriber.read_datagram()).await.unwrap();
+            let object = ObjectDatagram::decode(&datagram).unwrap();
+            assert_eq!(object.track_alias, first_subscription.track_alias);
+            assert_eq!((object.group, object.object), (41, 0));
+            assert_eq!(object.content, ObjectContent::Payload(&packet));
+        }
+
+        // A signal stream with two objects.
+        let mut writer = within(publisher.open_subgroup(signal_header(9, 42)))
+            .await
+            .unwrap();
+        writer.write(&payload(0, b"call request")).await.unwrap();
+        writer.write(&payload(1, b"end")).await.unwrap();
+        writer.finish();
+        for subscriber in [&first, &second] {
+            let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+            assert_eq!(
+                stream.header,
+                signal_header(first_subscription.track_alias, 42)
+            );
+            let object = within(stream.next()).await.unwrap().unwrap().object;
+            assert_eq!(object, payload(0, b"call request"));
+            let object = within(stream.next()).await.unwrap().unwrap().object;
+            assert_eq!(object, payload(1, b"end"));
+            assert!(within(stream.next()).await.unwrap().is_none());
+        }
+
+        let stats = fixture.relay.stats();
+        assert_eq!((stats.datagrams_in, stats.datagrams_out), (1, 2));
+        assert_eq!((stats.streams_in, stats.streams_out), (1, 2));
+        assert_eq!((stats.datagrams_dropped, stats.streams_dropped), (0, 0));
+
+        // A subscriber that joins later is told the largest object so far
+        // (10.2.11).
+        let third = fixture.client().await;
+        let third_subscription =
+            within(third.subscribe(device(1), b"audio".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+        assert_eq!(
+            third_subscription.parameters.largest_object,
+            Some(Location {
+                group: 42,
+                object: 1
+            })
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_subscription_without_a_publisher_is_refused() {
+    run(async {
+        let fixture = Fixture::start();
+        let subscriber = fixture.client().await;
+        for namespace in [device(1), Namespace::new([".session", "x"])] {
+            let refused =
+                within(subscriber.subscribe(namespace, b"audio".to_vec(), Parameters::default()))
+                    .await;
+            let Err(Error::Refused(error)) = refused else {
+                panic!("not refused")
+            };
+            assert_eq!(error.code, request_error::DOES_NOT_EXIST);
+        }
+
+        // A range filter needs a cache, which this relay has not.
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let range = Parameters {
+            subscription_filter: Some(Filter::AbsoluteRange(Location::default(), 3)),
+            ..Parameters::default()
+        };
+        let refused = within(subscriber.subscribe(device(1), b"audio".to_vec(), range)).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::NOT_SUPPORTED);
+        assert_eq!(fixture.relay.stats().tracks, 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_publisher_that_refuses_is_reported_to_the_subscriber() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing = subscriber.subscribe(device(1), b"video".to_vec(), Parameters::default());
+        let refusing = async {
+            let request = next_request(&publisher).await;
+            let mut error = refusal(request_error::UNAUTHORIZED, "not for you");
+            error.retry_interval = 3001;
+            request.reject(error).await.unwrap();
+        };
+        let (refused, ()) = within(async { tokio::join!(subscribing, refusing) }).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::UNAUTHORIZED);
+        assert_eq!(error.retry_interval, 3001);
+        assert_eq!(error.reason, "not for you");
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_track_is_subscribed_once_per_session() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _subscription = subscription.unwrap();
+        let again =
+            within(subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default())).await;
+        let Err(Error::Refused(error)) = again else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::DUPLICATE_SUBSCRIPTION);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_upstream_subscription_ends_with_its_last_subscriber() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let first = fixture.client().await;
+        let subscribing = first.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 4);
+        let (first_subscription, mut upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let first_subscription = first_subscription.unwrap();
+        let second = fixture.client().await;
+        let second_subscription =
+            within(second.subscribe(device(1), b"audio".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+
+        // One leaves: the other still gets voice.
+        drop(first_subscription);
+        publisher.send_object(&voice(4, 1, b"one")).unwrap();
+        let datagram = within(second.read_datagram()).await.unwrap();
+        let object = ObjectDatagram::decode(&datagram).unwrap();
+        assert_eq!(object.content, ObjectContent::Payload(b"one"));
+
+        // The last leaves: the relay cancels at the publisher.
+        drop(second_subscription);
+        assert_eq!(within(upstream.ended()).await, RequestEnd::Cancelled);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+
+        // Voice for a track nobody wants is dropped, and counted.
+        publisher.send_object(&voice(4, 2, b"two")).unwrap();
+        until(&fixture.relay, |stats| stats.datagrams_dropped == 1).await;
+
+        // A new subscriber starts a new upstream subscription.
+        let subscribing = first.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 5);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        assert!(subscription.is_ok());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_track_the_publisher_ends_is_ended_for_its_subscribers() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 2);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        let mut writer = within(publisher.open_subgroup(signal_header(2, 0)))
+            .await
+            .unwrap();
+        writer.write(&payload(0, b"event")).await.unwrap();
+        writer.finish();
+        let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+        assert!(within(stream.next()).await.unwrap().is_some());
+
+        upstream
+            .done(publish_done::TRACK_ENDED, 1, "device going down")
+            .await
+            .unwrap();
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::TRACK_ENDED);
+        // The streams the relay opened for this subscriber.
+        assert_eq!(done.stream_count, 1);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_publisher_that_disconnects_ends_its_tracks_and_namespaces() {
+    run(async {
+        let fixture = Fixture::start();
+        let watcher = fixture.client().await;
+        let mut watch =
+            within(watcher.subscribe_namespace(Namespace::new(["rs"]), Parameters::default()))
+                .await
+                .unwrap();
+
+        let publisher = fixture.client().await;
+        let announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(watch.next()).await,
+            Ok(NamespaceEvent::Published(device(1)))
+        );
+        let subscriber = fixture.client().await;
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        // The device vanishes without a word.
+        drop((announcement, upstream));
+        publisher.close(session_error::NO_ERROR, "");
+        // It did not end the track, so the subscriber hears that it went
+        // away: a relay told so looks for it elsewhere.
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::GOING_AWAY);
+        assert_eq!(
+            within(watch.next()).await,
+            Ok(NamespaceEvent::Withdrawn(device(1)))
+        );
+        until(&fixture.relay, |stats| {
+            (stats.tracks, stats.namespaces, stats.sessions) == (0, 0, 2)
+        })
+        .await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn namespaces_are_reported_under_a_prefix_as_they_come_and_go() {
+    run(async {
+        let fixture = Fixture::start();
+        let first = fixture.client().await;
+        let _one = within(first.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let _other_site = within(first.publish_namespace(
+            Namespace::new(["rs", "site2", "dev9"]),
+            Parameters::default(),
+        ))
+        .await
+        .unwrap();
+
+        // What exists under the prefix is reported first.
+        let watcher = fixture.client().await;
+        let prefix = Namespace::new(["rs", "site1"]);
+        let mut watch = within(watcher.subscribe_namespace(prefix.clone(), Parameters::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(watch.next()).await,
+            Ok(NamespaceEvent::Published(device(1)))
+        );
+
+        // Then changes: a second device, and a second announcer of the
+        // first, which is no change.
+        let second = fixture.client().await;
+        let two = within(second.publish_namespace(device(2), Parameters::default()))
+            .await
+            .unwrap();
+        let again = within(second.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(watch.next()).await,
+            Ok(NamespaceEvent::Published(device(2)))
+        );
+        drop(again);
+        drop(two);
+        assert_eq!(
+            within(watch.next()).await,
+            Ok(NamespaceEvent::Withdrawn(device(2)))
+        );
+
+        // A second watch on the same session may not overlap the first,
+        // in either direction; another session may.
+        for overlapping in [Namespace::new(["rs"]), device(3)] {
+            let refused =
+                within(watcher.subscribe_namespace(overlapping, Parameters::default())).await;
+            let Err(Error::Refused(error)) = refused else {
+                panic!("not refused")
+            };
+            assert_eq!(error.code, request_error::PREFIX_OVERLAP);
+        }
+        assert!(
+            within(second.subscribe_namespace(Namespace::new(["rs"]), Parameters::default()))
+                .await
+                .is_ok()
+        );
+
+        // Reserved and empty namespaces cannot be announced.
+        for (namespace, code) in [
+            (Namespace::new([".x"]), request_error::DOES_NOT_EXIST),
+            (Namespace::default(), request_error::UNAUTHORIZED),
+        ] {
+            let refused = within(first.publish_namespace(namespace, Parameters::default())).await;
+            let Err(Error::Refused(error)) = refused else {
+                panic!("not refused")
+            };
+            assert_eq!(error.code, code);
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_longest_announced_namespace_gets_the_subscription() {
+    run(async {
+        let fixture = Fixture::start();
+        let site = fixture.client().await;
+        let _site =
+            within(site.publish_namespace(Namespace::new(["rs", "site1"]), Parameters::default()))
+                .await
+                .unwrap();
+        let device_session = fixture.client().await;
+        let _device = within(device_session.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+
+        let subscriber = fixture.client().await;
+        // The device's own announcement wins for its tracks.
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&device_session, b"audio", 1);
+        let (subscription, _device_upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        assert!(subscription.is_ok());
+        // Another device of the site falls to the site's announcement.
+        let subscribing = subscriber.subscribe(device(2), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&site, b"audio", 1);
+        let (subscription, _site_upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        assert!(subscription.is_ok());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_broken_object_closes_its_publisher_and_nobody_else() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        // Datagram type 0x10 is not one the draft defines.
+        publisher
+            .send_datagram(vec![0x10, 0x01, 0x00].into())
+            .unwrap();
+        let reason = within(publisher.closed()).await;
+        assert!(reason.contains("invalid datagram type"), "{reason}");
+
+        // The subscriber is told the publisher went away, and its session
+        // is up.
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::GOING_AWAY);
+        assert!(subscriber.connection().close_reason().is_none());
+        assert_eq!(fixture.relay.stats().datagrams_out, 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_subscriber_that_cannot_keep_up_loses_its_stream_and_delays_nobody() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+
+        // One subscriber takes no stream beyond the relay's control
+        // stream, one takes a stream but only 2,000 bytes of it and never
+        // reads, and one is healthy.
+        let mut none = limits();
+        none.max_concurrent_uni_streams(VarInt::from_u32(1));
+        let closed = fixture.client_with(none).await;
+        let mut narrow = limits();
+        narrow.stream_receive_window(VarInt::from_u32(2000));
+        let stuck = fixture.client_with(narrow).await;
+        let healthy = fixture.client().await;
+
+        let subscribing = closed.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 1);
+        let (closed_subscription, mut upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _closed_subscription = closed_subscription.unwrap();
+        let _stuck_subscription =
+            within(stuck.subscribe(device(1), b"signal".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+        let _healthy_subscription =
+            within(healthy.subscribe(device(1), b"signal".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+
+        // 200 objects of 100 bytes on one stream: ten times what the stuck
+        // subscriber's window holds.
+        let sending = async {
+            let mut writer = publisher.open_subgroup(signal_header(1, 0)).await.unwrap();
+            for object in 0..200 {
+                writer.write(&payload(object, &[7; 100])).await.unwrap();
+            }
+            writer.finish();
+        };
+        let receiving = async {
+            let mut stream = healthy.accept_subgroup().await.unwrap();
+            let mut objects = 0;
+            while let Some(received) = stream.next().await.unwrap() {
+                assert_eq!(received.object.object, objects);
+                objects += 1;
+            }
+            objects
+        };
+        let ((), objects) = within(async { tokio::join!(sending, receiving) }).await;
+        assert_eq!(objects, 200);
+
+        let stats = fixture.relay.stats();
+        // Opened for the stuck and the healthy subscriber; refused by the
+        // closed one, and later lost by the stuck one.
+        assert_eq!((stats.streams_in, stats.streams_out), (1, 2));
+        assert_eq!(stats.streams_dropped, 2);
+        // The stuck subscriber's stream was reset, its session is still up.
+        assert!(stuck.connection().close_reason().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), upstream.ended())
+                .await
+                .is_err()
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_session_may_hold_more_requests_as_it_uses_them() {
+    run(async {
+        let fixture = Fixture::start();
+        // The publisher lets the relay open 400 requests toward it; the
+        // subscriber starts with the relay's 8 toward the relay.
+        let publisher = fixture
+            .client_with(transport(400, 64, Duration::from_secs(10), None).unwrap())
+            .await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let accepting = publisher.clone();
+        tokio::task::spawn_local(async move {
+            let mut upstream = Vec::new();
+            let mut alias = 0;
+            while let Ok(incoming) = accepting.accept_request().await {
+                let Ok(Some(request)) = incoming.request().await else {
+                    continue;
+                };
+                alias += 1;
+                let accepted = Message::SubscribeOk {
+                    track_alias: alias,
+                    parameters: Parameters::default(),
+                    properties: vec![],
+                };
+                upstream.extend(request.accept(accepted).await);
+            }
+        });
+
+        let subscriber = fixture.client().await;
+        let mut subscriptions = Vec::new();
+        for track in 0..300 {
+            let name = format!("track{track}").into_bytes();
+            let subscription =
+                within(subscriber.subscribe(device(1), name, Parameters::default())).await;
+            subscriptions.push(subscription.unwrap());
+        }
+        assert_eq!(fixture.relay.stats().tracks, 300);
+    })
+    .await
+}
+
+/// A device may hold only a few requests open, however many it opens:
+/// each costs the relay about 10 KB. A server may hold many.
+#[tokio::test]
+async fn a_device_holds_only_a_few_requests_open() {
+    run(async {
+        let fixture = Fixture::start();
+        let mut roots = RootCertStore::empty();
+        roots.add(fixture.certificate.clone()).unwrap();
+        let config = client_config(roots, limits()).unwrap();
+        let connection = fixture
+            .endpoint
+            .connect_with(config, fixture.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let name = "xx/acme/4711";
+        let mut options =
+            moqt_location::device_options(name.as_bytes(), moqt_location::next_connect_count(0));
+        options.push(implementation_option());
+        let device = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        // Waiting subscriptions in its own namespace, far more than it needs.
+        let mut held = Vec::new();
+        for track in 0..100 {
+            let session = device.clone();
+            held.push(tokio::task::spawn_local(async move {
+                session
+                    .subscribe(
+                        Namespace::new(name.split('/')),
+                        format!("t{track}").into_bytes(),
+                        waiting(),
+                    )
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let limit = u64::from(Limits::default().device_requests_max);
+        assert_eq!(fixture.relay.stats().tracks, limit);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_session_may_hold_more_subgroup_streams_as_it_uses_them() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 9);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        // Kept to the end: dropping it would cancel the subscription.
+        let subscription = subscription.unwrap();
+        let alias = subscription.track_alias;
+
+        // 50 streams open at once, none finished: the relay starts each
+        // session at 8 and must raise the limit as the publisher uses it.
+        let mut writers = Vec::new();
+        for group in 0..50 {
+            let mut writer = within(publisher.open_subgroup(signal_header(9, group)))
+                .await
+                .unwrap();
+            writer.write(&payload(0, b"open")).await.unwrap();
+            writers.push(writer);
+        }
+        let mut groups = Vec::new();
+        for _ in 0..50 {
+            let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+            assert_eq!(stream.header.track_alias, alias);
+            let object = within(stream.next()).await.unwrap().unwrap().object;
+            assert_eq!(object, payload(0, b"open"));
+            groups.push(stream.header.group);
+        }
+        groups.sort_unstable();
+        assert_eq!(groups, (0..50).collect::<Vec<_>>());
+        assert_eq!(fixture.relay.stats().streams_dropped, 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_subscriber_can_ask_not_to_be_sent_objects() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let quiet = fixture.client().await;
+        let paused = Parameters {
+            forward: Some(false),
+            ..Parameters::default()
+        };
+        let subscribing = quiet.subscribe(device(1), b"audio".to_vec(), paused);
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (quiet_subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _quiet_subscription = quiet_subscription.unwrap();
+        let listener = fixture.client().await;
+        let _listener_subscription =
+            within(listener.subscribe(device(1), b"audio".to_vec(), Parameters::default()))
+                .await
+                .unwrap();
+
+        publisher.send_object(&voice(1, 0, b"hello")).unwrap();
+        assert!(within(listener.read_datagram()).await.is_ok());
+        let nothing = tokio::time::timeout(Duration::from_millis(50), quiet.read_datagram()).await;
+        assert!(nothing.is_err());
+        assert_eq!(fixture.relay.stats().datagrams_out, 1);
+    })
+    .await
+}
+
+/// A SUBSCRIBE that waits for a publisher for as long as it takes.
+fn waiting() -> Parameters {
+    Parameters {
+        rendezvous_timeout: Some(1 << 40),
+        ..Parameters::default()
+    }
+}
+
+async fn publish(
+    session: &Session,
+    namespace: Namespace,
+    name: &[u8],
+    track_alias: u64,
+) -> Result<moqt_quic::Publication, Error> {
+    let properties = vec![KeyValue::Int(0x3800, 7)];
+    let parameters = Parameters::default();
+    session
+        .publish(
+            namespace,
+            name.to_vec(),
+            track_alias,
+            parameters,
+            properties,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_idle_device_waits_for_a_publish_and_then_gets_its_signal() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let server = fixture.client().await;
+
+        // The device holds one SUBSCRIBE for its incoming signals. Nothing
+        // of it reaches the server's session.
+        let holding = device_session.clone();
+        let held = tokio::task::spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(&fixture.relay, |stats| stats.waiting == 1).await;
+        assert!(!held.is_finished());
+
+        // The server has a signal for the device: it publishes the track.
+        let publication = within(publish(&server, device(1), b"in", 9)).await.unwrap();
+        let mut subscription = within(held).await.unwrap().unwrap();
+        assert_eq!(subscription.properties, vec![KeyValue::Int(0x3800, 7)]);
+        assert_eq!(fixture.relay.stats().waiting, 0);
+
+        let mut writer = within(server.open_subgroup(signal_header(9, 0)))
+            .await
+            .unwrap();
+        writer.write(&payload(0, b"call request")).await.unwrap();
+        writer.finish();
+        let mut stream = within(device_session.accept_subgroup()).await.unwrap();
+        assert_eq!(stream.header.track_alias, subscription.track_alias);
+        let received = within(stream.next()).await.unwrap().unwrap();
+        assert_eq!(
+            received.object.content,
+            ObjectContent::Payload(b"call request")
+        );
+
+        // The server ends the track, and the device is told.
+        publication
+            .done(publish_done::TRACK_ENDED, 1, "")
+            .await
+            .unwrap();
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::TRACK_ENDED);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_publish_nobody_listens_to_is_refused() {
+    run(async {
+        let fixture = Fixture::start();
+        let server = fixture.client().await;
+        // A tracks subscription of the publisher itself does not count.
+        let _own = within(server.subscribe_tracks(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let refused = within(publish(&server, device(1), b"in", 9)).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::UNINTERESTED);
+        assert_eq!(fixture.relay.stats().tracks, 0);
+
+        let reserved = Namespace::new([".session", "x"]);
+        let refused = within(publish(&server, reserved, b"in", 9)).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::DOES_NOT_EXIST);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_device_signal_reaches_the_session_that_asked_for_tracks() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let server = fixture.client().await;
+        let site = Namespace::new(["rs", "site1"]);
+        let _tracks = within(server.subscribe_tracks(site.clone(), Parameters::default()))
+            .await
+            .unwrap();
+        // The same session may not ask for an overlapping prefix (10.19).
+        let overlap = within(server.subscribe_tracks(device(1), Parameters::default())).await;
+        let Err(Error::Refused(error)) = overlap else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::PREFIX_OVERLAP);
+
+        // The device has something to say: it publishes its signal track,
+        // and the server is offered it.
+        let publishing = publish(&device_session, device(1), b"out", 3);
+        let taking = async {
+            let request = next_request(&server).await;
+            let Message::Publish {
+                namespace, name, ..
+            } = &request.message
+            else {
+                panic!("not a PUBLISH: {:?}", request.message)
+            };
+            assert_eq!((namespace, name.as_slice()), (&device(1), &b"out"[..]));
+            request.accept_publish(Parameters::default()).await.unwrap()
+        };
+        let (publication, subscription) = within(async { tokio::join!(publishing, taking) }).await;
+        let mut publication = publication.unwrap();
+        assert_eq!(subscription.properties, vec![KeyValue::Int(0x3800, 7)]);
+
+        let mut writer = within(device_session.open_subgroup(signal_header(3, 0)))
+            .await
+            .unwrap();
+        writer.write(&payload(0, b"call request")).await.unwrap();
+        writer.finish();
+        let mut stream = within(server.accept_subgroup()).await.unwrap();
+        assert_eq!(stream.header.track_alias, subscription.track_alias);
+        let received = within(stream.next()).await.unwrap().unwrap();
+        assert_eq!(
+            received.object.content,
+            ObjectContent::Payload(b"call request")
+        );
+        device_session.send_object(&voice(3, 1, b"voice")).unwrap();
+        let datagram = within(server.read_datagram()).await.unwrap();
+        let object = ObjectDatagram::decode(&datagram).unwrap();
+        assert_eq!(object.track_alias, subscription.track_alias);
+
+        // A track has one publisher here.
+        let other = fixture.client().await;
+        let second = within(publish(&other, device(1), b"out", 1)).await;
+        let Err(Error::Refused(error)) = second else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::NOT_SUPPORTED);
+
+        // The server lets go, and the device learns that nobody listens.
+        drop(subscription);
+        assert_eq!(within(publication.ended()).await, RequestEnd::Cancelled);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tracks_that_exist_are_offered_to_a_new_tracks_subscription() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let first = fixture.client().await;
+        let _tracks = within(first.subscribe_tracks(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let publishing = publish(&device_session, device(1), b"out", 3);
+        let taking = async {
+            let request = next_request(&first).await;
+            request.accept_publish(Parameters::default()).await.unwrap()
+        };
+        let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
+        let _publication = publication.unwrap();
+
+        // A second session asks later, and wants no objects yet.
+        let second = fixture.client().await;
+        let quiet = Parameters {
+            forward: Some(false),
+            ..Parameters::default()
+        };
+        let _later = within(second.subscribe_tracks(Namespace::new(["rs"]), quiet))
+            .await
+            .unwrap();
+        let request = next_request(&second).await;
+        let Message::Publish {
+            namespace,
+            name,
+            parameters,
+            ..
+        } = &request.message
+        else {
+            panic!("not a PUBLISH: {:?}", request.message)
+        };
+        assert_eq!((namespace, name.as_slice()), (&device(1), &b"out"[..]));
+        assert_eq!(parameters.forward, Some(false));
+        let _held = request.accept_publish(Parameters::default()).await.unwrap();
+
+        device_session.send_object(&voice(3, 0, b"voice")).unwrap();
+        within(first.read_datagram()).await.unwrap();
+        until(&fixture.relay, |stats| stats.datagrams_out == 1).await;
+        let nothing =
+            tokio::time::timeout(Duration::from_millis(100), second.read_datagram()).await;
+        assert!(nothing.is_err());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_waiting_subscription_ends_by_its_timeout_or_when_given_up() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let brief = Parameters {
+            rendezvous_timeout: Some(100),
+            ..Parameters::default()
+        };
+        let refused = within(device_session.subscribe(device(1), b"in".to_vec(), brief)).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::TIMEOUT);
+        assert_eq!(fixture.relay.stats().tracks, 0);
+
+        // Given up by the subscriber.
+        let subscribing = device_session.subscribe(device(1), b"in".to_vec(), waiting());
+        let waited = tokio::time::timeout(Duration::from_millis(100), subscribing).await;
+        assert!(waited.is_err());
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+
+        // Given up because the device is gone.
+        let holding = device_session.clone();
+        tokio::task::spawn_local(async move {
+            let _ = holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await;
+        });
+        until(&fixture.relay, |stats| stats.waiting == 1).await;
+        device_session.close(session_error::NO_ERROR, "");
+        until(&fixture.relay, |stats| {
+            stats.tracks == 0 && stats.sessions == 0
+        })
+        .await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_announced_namespace_is_asked_for_the_tracks_that_wait() {
+    run(async {
+        let fixture = Fixture::start();
+        let subscriber = fixture.client().await;
+        let holding = subscriber.clone();
+        let held = tokio::task::spawn_local(async move {
+            holding
+                .subscribe(device(1), b"audio".to_vec(), waiting())
+                .await
+        });
+        until(&fixture.relay, |stats| stats.waiting == 1).await;
+
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let _responder = accept_subscribe(&publisher, b"audio", 4).await;
+        let subscription = within(held).await.unwrap().unwrap();
+        assert_eq!(fixture.relay.stats().waiting, 0);
+
+        publisher.send_object(&voice(4, 0, b"voice")).unwrap();
+        let datagram = within(subscriber.read_datagram()).await.unwrap();
+        let object = ObjectDatagram::decode(&datagram).unwrap();
+        assert_eq!(object.track_alias, subscription.track_alias);
+    })
+    .await
+}
+
+/// A track whose publisher goes away is served at once by another session
+/// that announced its namespace meanwhile, as a relay below does over its
+/// new link while it moves. Found by the chaos test: the subscriber waited
+/// for an announcement that had come already.
+#[tokio::test]
+async fn a_track_whose_publisher_left_is_served_by_another_that_announced_it() {
+    run(async {
+        let fixture = Fixture::start();
+        let first = fixture.client().await;
+        let _first_announced = within(first.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let held = {
+            let subscriber = subscriber.clone();
+            tokio::task::spawn_local(async move {
+                subscriber
+                    .subscribe(device(1), b"talk".to_vec(), waiting())
+                    .await
+            })
+        };
+        let _first_serves = accept_subscribe(&first, b"talk", 1).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        // Another session announces the namespace too, then the first goes.
+        let second = fixture.client().await;
+        let _second_announced = within(second.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        first.close(0, "moved");
+        let _second_serves = accept_subscribe(&second, b"talk", 2).await;
+        assert_eq!(fixture.relay.stats().waiting, 0);
+    })
+    .await
+}
+
+/// A relay that takes one session and sends the next ones elsewhere.
+fn one_session(goaway_timeout: Duration) -> Limits {
+    Limits {
+        sessions_max: 1,
+        elsewhere: b"moqt://relay2.example:4443".to_vec(),
+        goaway_timeout,
+        ..Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn a_session_over_the_soft_limit_is_sent_elsewhere_and_the_first_stays() {
+    run(async {
+        let fixture = Fixture::start_with(one_session(Duration::from_secs(10)));
+        let first = fixture.client().await;
+        let second = fixture.client().await;
+
+        let goaway = within(second.goaway_received()).await.unwrap();
+        assert_eq!(goaway.uri, b"moqt://relay2.example:4443");
+        assert_eq!(goaway.timeout, 10_000);
+        let refused =
+            within(second.subscribe(device(1), b"audio".to_vec(), Parameters::default())).await;
+        let Err(Error::Refused(error)) = refused else {
+            panic!("not refused")
+        };
+        assert_eq!(error.code, request_error::GOING_AWAY);
+
+        // The first session is served as usual and is not told to go.
+        let _announcement = within(first.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        assert!(first.goaway().is_none());
+        let stats = fixture.relay.stats();
+        assert_eq!(
+            (stats.sessions, stats.redirected, stats.namespaces),
+            (1, 1, 1)
+        );
+    })
+    .await
+}
+
+/// The soft limit is for devices: a relay below linking up is taken
+/// whatever the count, as calls across the network need it.
+#[tokio::test]
+async fn a_relay_below_is_taken_over_the_soft_limit() {
+    run(async {
+        let fixture = Fixture::start_with(one_session(Duration::from_secs(10)));
+        let _first = fixture.client().await;
+        let below = Relay::with_locations(Limits::default(), "l1");
+        let mut roots = RootCertStore::empty();
+        roots.add(fixture.certificate.clone()).unwrap();
+        let config = client_config(roots, limits()).unwrap();
+        let (linking, endpoint, address) =
+            (below.clone(), fixture.endpoint.clone(), fixture.address);
+        tokio::task::spawn_local(async move {
+            let _ = linking
+                .connect_upstream(&endpoint, config, address, "localhost")
+                .await;
+        });
+        within(async {
+            while fixture.relay.stats().sessions < 2 && fixture.relay.stats().redirected == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        let stats = fixture.relay.stats();
+        assert_eq!((stats.sessions, stats.redirected), (2, 0));
+        // A further device is still sent elsewhere.
+        let third = fixture.client().await;
+        within(third.goaway_received()).await.unwrap();
+        assert_eq!(fixture.relay.stats().redirected, 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_session_that_stays_after_goaway_is_closed() {
+    run(async {
+        let fixture = Fixture::start_with(one_session(Duration::from_millis(200)));
+        let _first = fixture.client().await;
+        let second = fixture.client().await;
+        within(second.goaway_received()).await.unwrap();
+        let reason = within(second.closed()).await;
+        assert!(reason.contains("stayed after GOAWAY"), "{reason}");
+        assert_eq!(fixture.relay.stats().sessions, 1);
+    })
+    .await
+}
+
+/// A server reaches a waiting device and
+/// then leaves; another server must reach the device at once, as the
+/// device keeps waiting. Before, the next PUBLISH waited 10 s for the
+/// device's subscription, live already, and was refused "nobody listens".
+#[tokio::test]
+async fn a_waiting_device_is_reached_again_as_soon_as_its_publisher_leaves() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let holding = device_session.clone();
+        let held = tokio::task::spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(&fixture.relay, |stats| stats.waiting == 1).await;
+        let mut held = Some(held);
+        let mut subscription = None;
+        for round in 0..10u64 {
+            let server = fixture.client().await;
+            let publication = tokio::time::timeout(
+                Duration::from_secs(1),
+                publish(&server, device(1), b"in", 9),
+            )
+            .await;
+            match publication {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => panic!("round {round}: {error}"),
+                Err(_) => panic!("round {round}: no answer within 1 s"),
+            }
+            if round == 0 {
+                let first = held.take().expect("round 0");
+                subscription = Some(within(first).await.unwrap().unwrap());
+            }
+            let subscription = subscription.as_ref().expect("taken in round 0");
+            // The server's signal reaches the device.
+            let mut writer = within(server.open_subgroup(signal_header(9, round)))
+                .await
+                .unwrap();
+            writer.write(&payload(0, b"ring check")).await.unwrap();
+            writer.finish();
+            let mut stream = within(device_session.accept_subgroup()).await.unwrap();
+            assert_eq!(stream.header.track_alias, subscription.track_alias);
+            let received = within(stream.next()).await.unwrap().unwrap();
+            assert_eq!(
+                received.object.content,
+                ObjectContent::Payload(b"ring check")
+            );
+            // The server's session ends, as when a desk goes away, and the
+            // device waits again.
+            server.close(0, "desk left");
+            until(&fixture.relay, |stats| stats.waiting == 1).await;
+        }
+    })
+    .await
+}
+
+/// A session that asks for the tracks of one name under a prefix is
+/// offered only those, as the issuer service asks for certificate
+/// requests without hearing every device's voice.
+#[tokio::test]
+async fn a_track_name_filter_offers_only_tracks_of_that_name() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let issuer = fixture.client().await;
+        let only_requests = Parameters {
+            track_name: Some(b"cert-request".to_vec()),
+            ..Parameters::default()
+        };
+        let _tracks = within(issuer.subscribe_tracks(Namespace::new(["rs"]), only_requests))
+            .await
+            .unwrap();
+
+        // Another track of the device: nobody asked for it.
+        let voice = within(publish(&device_session, device(1), b"voice", 3)).await;
+        let Err(Error::Refused(error)) = voice else {
+            panic!("offered to the filtered session")
+        };
+        assert_eq!(error.code, request_error::UNINTERESTED);
+
+        // Its certificate request is offered.
+        let publishing = publish(&device_session, device(1), b"cert-request", 4);
+        let taking = async {
+            let request = next_request(&issuer).await;
+            let Message::Publish {
+                namespace, name, ..
+            } = &request.message
+            else {
+                panic!("not a PUBLISH: {:?}", request.message)
+            };
+            assert_eq!(
+                (namespace, name.as_slice()),
+                (&device(1), &b"cert-request"[..])
+            );
+            request.accept_publish(Parameters::default()).await.unwrap()
+        };
+        let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
+        assert!(publication.is_ok());
+    })
+    .await
+}
