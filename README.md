@@ -1,6 +1,8 @@
 # daphnis
 
-A relay network for devices over QUIC and MoQT (Media over QUIC Transport), written from scratch in Rust. Devices connect to the nearest relay; the network finds every device wherever it is, carries its calls, messages and firmware, and gives every device and server a short-lived certificate.
+A relay network for devices and clients over QUIC and MoQT (Media over QUIC Transport), written from scratch in Rust. They connect to the nearest relay; the network finds each one wherever it is, carries its calls, messages and large downloads, and gives every device, client and server a short-lived certificate.
+
+This page says "device" for anything that connects to a relay from outside: a piece of hardware, an app on a phone, a program on a desktop or another server's client.
 
 The name is that of the small moon that keeps a gap open in Saturn's rings.
 
@@ -8,7 +10,7 @@ The name is that of the small moon that keeps a gap open in Saturn's rings.
 
 ## Why it exists
 
-Devices in the field sit behind NAT, on mobile links and on networks nobody controls. Reaching one from a server is the hard part. daphnis turns that around:
+Devices and clients sit behind NAT, on mobile links and on networks nobody controls. Reaching one from a server is the hard part. daphnis turns that around:
 
 - **The device connects out, once, over QUIC.** One UDP port, one connection, kept alive cheaply. No inbound ports at the device, no port mapping.
 - **Everything is publish and subscribe.** A device publishes under its own name and subscribes to what it needs. A server that wants a device subscribes to its name, even before the device is online.
@@ -19,10 +21,10 @@ Devices in the field sit behind NAT, on mobile links and on networks nobody cont
 
 ```mermaid
 flowchart TB
-    subgraph field["In the field"]
-        d1["devices"]
-        d2["devices"]
-        d3["devices"]
+    subgraph out["Anywhere on the Internet"]
+        d1["devices and clients"]
+        d2["devices and clients"]
+        d3["devices and clients"]
     end
 
     subgraph edge["Relays below: a site or an access network"]
@@ -58,7 +60,7 @@ flowchart TB
 
 | Part | Program | What it does |
 |---|---|---|
-| **Relay below** | `moqt-relay --upstream` | Serves the devices of a site or access network. A call between two of its devices stays local. Links up to one or more relays above for everything else |
+| **Relay below** | `moqt-relay --upstream` | Serves the devices and clients of a site or access network. A call between two of its devices stays local. Links up to one or more relays above for everything else |
 | **Core relay** | `moqt-relay` | The top of the network. Tells the location servers which devices it has, looks up devices it does not have, and links to the core relay that has them |
 | **Location server** | `location-server` | Keeps where every device is, in memory, from what the core relays push. No database and no list of relays |
 | **Director** | `director` | Tells a device or relay where to connect, and a new device where to enroll |
@@ -66,11 +68,11 @@ flowchart TB
 
 Everything listens on one port, UDP 17443.
 
-## A device's first day
+## A device's or client's first day
 
 ```mermaid
 sequenceDiagram
-    participant D as device
+    participant D as device or client
     participant Dir as director
     participant I as issuer (the door)
     participant R as relay
@@ -97,7 +99,7 @@ sequenceDiagram
 - **Names.** A device has a name on a name tree, such as `xx/acme/site1/d7`. It may always publish and subscribe under its own name. A rules file allows more.
 - **Waiting subscriptions.** A subscriber can wait for a device that is not connected yet. The relay serves it the moment the device appears, on any relay of the network.
 - **Datagrams and streams.** Objects travel as the publisher sends them: voice as datagrams, larger things on streams.
-- **Firmware and other large objects** are fetched through the relays. A relay can keep them, so many devices fetching one image cost one fetch upstream. Only a few fetches are served at once, so that calls keep their latency while thousands of devices fetch.
+- **Software updates and other large objects** are fetched through the relays. A relay can keep them, so many devices fetching one image cost one fetch upstream. Only a few fetches are served at once, so that calls keep their latency while thousands of devices fetch.
 - **Failover without losing a call.** A relay below with several links up moves to a better one before the current one fails. A device can move to another relay "make before break": its new session takes over while the old one still carries the call.
 - **Local discovery.** A relay answers devices on its local network that look for a relay nearby.
 - **One relay per core.** A relay server runs one relay on each core, all on the one port. The cores share only the register of verified devices.
