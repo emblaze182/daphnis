@@ -16,6 +16,7 @@
 //!                       [--keepalive S] [--concurrency N] [--reach N]
 //!                       [--rounds N] [--only down|up] [--buffer BYTES]
 //!                       [--relay-requests N] [--relay-streams N]
+//!                       [--relay-buffer BYTES]
 //!                       [--located 0|1] [--auth 0|1]
 //!                       [--drain PACE [--drain-window S]]
 //!
@@ -29,6 +30,12 @@
 //! measures a drain instead of reaching devices: after the quiet
 //! window the relay is sent SIGTERM and drains at PACE devices a second,
 //! and its CPU is measured over `--drain-window` seconds of the drain.
+//! `--relay-buffer` is the relay's `--receive-buffer`; zero keeps the
+//! kernel's default. `relay_drops` counts the datagrams the kernel
+//! dropped at the relay's socket for a full buffer. A device that loses
+//! its session before it has subscribed ends the run with an error that
+//! says how many, as does a wait for the subscriptions longer than
+//! `SUBSCRIBED_WITHIN`.
 //! Prints one RESULT line.
 
 use moqt::session::Role;
@@ -51,6 +58,10 @@ use tokio::sync::{mpsc, Semaphore};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long the devices may take to connect and subscribe, under the
+/// sweep's limit of a run, so that a run that cannot finish says why.
+const SUBSCRIBED_WITHIN: Duration = Duration::from_secs(240);
+
 /// The next Track Alias for a publisher. A track that is ending still
 /// holds its alias, so every track gets a new one.
 static NEXT_ALIAS: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +83,8 @@ struct Options {
     /// subgroup streams. Zero keeps the relay's own.
     relay_requests: u32,
     relay_streams: u32,
+    /// The relay's receive buffer; `None` keeps the relay's own.
+    relay_buffer: Option<usize>,
     buffer: usize,
     located: bool,
     auth: bool,
@@ -132,6 +145,22 @@ fn resident_bytes(pid: u32) -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0)
         * 1024
+}
+
+/// Datagrams the kernel dropped at the socket on `port` for a full receive
+/// buffer, from `/proc/net/udp` (Linux; zero elsewhere).
+fn relay_drops(port: u16) -> u64 {
+    let table = std::fs::read_to_string("/proc/net/udp").unwrap_or_default();
+    let local = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let address = line.split_whitespace().nth(1).unwrap_or("");
+            address.ends_with(&local)
+        })
+        .filter_map(|line| line.split_whitespace().last()?.parse::<u64>().ok())
+        .sum()
 }
 
 /// CPU seconds the relay's one thread has run so far.
@@ -269,6 +298,7 @@ fn main() -> Result<(), Failure> {
         up: true,
         relay_requests: 0,
         relay_streams: 0,
+        relay_buffer: None,
         buffer: 8 * 1024 * 1024,
         located: false,
         auth: false,
@@ -288,6 +318,7 @@ fn main() -> Result<(), Failure> {
             "--rounds" => options.rounds = value.parse()?,
             "--relay-requests" => options.relay_requests = value.parse()?,
             "--relay-streams" => options.relay_streams = value.parse()?,
+            "--relay-buffer" => options.relay_buffer = Some(value.parse()?),
             "--only" => {
                 options.down = value == "down";
                 options.up = value == "up";
@@ -317,6 +348,10 @@ async fn measure(options: Options) -> Result<(), Failure> {
     if options.relay_streams > 0 {
         relay_limits.push("--streams-start".to_string());
         relay_limits.push(options.relay_streams.to_string());
+    }
+    if let Some(bytes) = options.relay_buffer {
+        relay_limits.push("--receive-buffer".to_string());
+        relay_limits.push(bytes.to_string());
     }
     // With device certificates, an issuer the relay checks them against.
     let issuer = if options.auth {
@@ -522,7 +557,29 @@ async fn run(
         sessions.push(session);
     }
     if options.subscribe {
+        // A device whose session is closed before its SUBSCRIBE arrived
+        // never subscribes: say so rather than wait for ever.
+        let mut polls = 0u32;
         while waiting.load(Ordering::Relaxed) < options.devices as u64 {
+            polls += 1;
+            let late = started.elapsed() > SUBSCRIBED_WITHIN;
+            if late || polls.is_multiple_of(10) {
+                let lost = sessions
+                    .iter()
+                    .filter(|session| session.connection().close_reason().is_some())
+                    .count();
+                if late || lost > 0 {
+                    return Err(format!(
+                        "{} of {} devices subscribed after {:.0} s; {lost} lost their \
+                         session; relay_drops={}",
+                        waiting.load(Ordering::Relaxed),
+                        options.devices,
+                        started.elapsed().as_secs_f64(),
+                        relay_drops(relay.port()),
+                    )
+                    .into());
+                }
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -606,7 +663,8 @@ async fn run(
          idle_cpu={:.4} idle_packets_per_s={:.0} \
          reached={reach} rounds={} down_p50_ms={:.2} down_p99_ms={:.2} down_cpu_us={:.0} \
          up_p50_ms={:.2} up_p99_ms={:.2} up_cpu_us={:.0} \
-         waiting_after={} relay_kb_per_device_after={:.2} relay_requests={} relay_streams={}",
+         waiting_after={} relay_kb_per_device_after={:.2} relay_requests={} relay_streams={} \
+         relay_drops={}",
         options.devices,
         u8::from(options.subscribe),
         options.keepalive,
@@ -629,6 +687,7 @@ async fn run(
         memory_after as f64 / options.devices as f64 / 1024.0,
         options.relay_requests,
         options.relay_streams,
+        relay_drops(relay.port()),
     );
     Ok(())
 }

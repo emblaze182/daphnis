@@ -16,6 +16,7 @@ Times are in seconds unless the option says otherwise.
 | `--idle SECONDS` | `30` | A connection that is silent this long is closed |
 | `--stats SECONDS` | off | Prints the relay's figures, and each link's, this often |
 | `--cores N` | `1` | Relays on this many cores, 1 to 255, on one port (Linux only) |
+| `--receive-buffer BYTES` | `8388608` (8 MiB) | The UDP receive buffer asked for on each socket, so that many devices connecting or subscribing at once wait there instead of being dropped. Above `net.core.rmem_max` it needs `CAP_NET_ADMIN`. `0` keeps the kernel's |
 
 ## Limits per session
 

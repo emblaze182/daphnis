@@ -169,11 +169,13 @@ So one core carries about 4,000 devices all talking at once, at about 5 µs a da
 
 | Devices connected | Memory a device | Relay CPU while idle | New connections a second |
 |---|---|---|---|
-| 1,000 | 43 KB | 0.3 % of a core | 7,500 |
-| 10,000 | 42 KB | 3 % | 7,700 |
-| 30,000 | 42 KB | 7 % | 7,800 |
+| 1,000 | 45 KB | 0.3 % of a core | 7,500 |
+| 10,000 | 42 KB | 3 % | 7,600 |
+| 30,000 | 42 KB | 8 % | 7,800 |
 
-A device that also waits on a subscription costs 62 KB. Reaching a waiting device takes 0.2 ms at the median and 0.4 ms at p99, and a new connection costs the relay about 130 µs of CPU. Of the five runs with 30,000 devices that each wait on a subscription, two failed or timed out and are not in these figures; the cause is not yet known.
+A device that also waits on a subscription costs 61 to 64 KB. Reaching a waiting device takes 0.2 ms at the median and 0.3 to 0.4 ms at p99, and a new connection costs the relay about 130 µs of CPU, 150 µs with its subscription.
+
+When 30,000 devices subscribe at once, all of them are subscribed within 6 s, in each of five runs. For such bursts the relay asks for an 8 MB UDP receive buffer (`--receive-buffer`). With the kernel's default of about 200 KB, the same burst lost about 280,000 datagrams at the relay, and in one or two runs of five a few devices lost every try and were closed at the 30 s idle timeout. With 8 MB it still loses about 190,000 datagrams, which QUIC sends again, and no device was lost in five runs.
 
 **The location service at a million devices** (`./run moqt-location-test`, 3 runs, all alike):
 

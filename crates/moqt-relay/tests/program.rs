@@ -1286,3 +1286,38 @@ async fn measure_a_connect_to_the_core_that_panicked() {
     })
     .await;
 }
+
+/// The KB a `receive buffer: N KB` line names.
+fn kilobytes(line: &str) -> usize {
+    let figure = line.split("receive buffer: ").nth(1).unwrap_or("");
+    let figure = figure.split(' ').next().unwrap_or("");
+    figure
+        .parse()
+        .unwrap_or_else(|_| panic!("no figure in {line:?}"))
+}
+
+#[tokio::test]
+async fn the_relay_asks_for_a_large_receive_buffer_and_says_what_it_got() {
+    // With the kernel's default buffer, 30,000 devices subscribing at once
+    // overflowed it, and devices whose every try was dropped were closed
+    // at the idle timeout. Above `net.core.rmem_max` the relay needs
+    // `CAP_NET_ADMIN`, which the test container has.
+    run(async {
+        for cores in ["1", "2"] {
+            let mut program = start(&["--cores", cores]).await;
+            let line = line_with(&mut program, "receive buffer: ").await;
+            assert_eq!(kilobytes(&line), 8192, "{cores} cores: {line}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_receive_buffer_of_zero_keeps_the_kernels() {
+    run(async {
+        let mut program = start(&["--receive-buffer", "0"]).await;
+        let line = line_with(&mut program, "receive buffer: ").await;
+        assert!(kilobytes(&line) < 8192, "{line}");
+    })
+    .await;
+}

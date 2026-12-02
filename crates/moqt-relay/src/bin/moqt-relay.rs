@@ -27,7 +27,7 @@
 //!                    [--discovery-port PORT] [--discovery-group GROUP ...]]
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
 //!                   [--cache PATTERN ... [--cache-bytes N]] [--fetch-streams N]
-//!                   [--cores N]
+//!                   [--cores N] [--receive-buffer BYTES]
 //!
 //! `--cores N` runs one relay per core, N of them, each on a
 //! thread of its own pinned to one CPU, all on the one `--listen` address
@@ -50,6 +50,14 @@
 //! it tells those who connect how many cores it has, and the issuer
 //! service watches every one. Not yet with more than one core:
 //! `--upstream` and `--discovery`.
+//!
+//! `--receive-buffer BYTES` is the UDP receive buffer asked for on the
+//! relay's socket, on each core's with `--cores`: 8 MiB by default, so
+//! that a burst of devices connecting or subscribing at once waits there
+//! instead of being dropped. Above `net.core.rmem_max` it needs
+//! `CAP_NET_ADMIN`; without it the kernel gives its limit and the relay
+//! warns. Zero keeps the kernel's default. The relay says at start what
+//! it got.
 //!
 //! FETCH is forwarded to the track's publisher, here or above.
 //! Tracks under a `--cache` pattern (as in the rules: `fw/**`), such as
@@ -288,6 +296,7 @@ fn main() -> Result<(), Failure> {
     let mut enroll_at: Option<SocketAddr> = None;
     let mut enroll_name: Option<String> = None;
     let mut cores = 1usize;
+    let mut receive_buffer = moqt_quic::RECEIVE_BUFFER;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
@@ -383,6 +392,7 @@ fn main() -> Result<(), Failure> {
             "--drain-pace" => drain_pace = value.parse()?,
             "--drain-within" => drain_within = Duration::from_secs(value.parse()?),
             "--cores" => cores = value.parse()?,
+            "--receive-buffer" => receive_buffer = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -686,7 +696,7 @@ fn main() -> Result<(), Failure> {
             stats,
         };
         let renewing = renew.zip(device_issuer.clone());
-        return run_cores(cores, listen, start, files, drain, renewing);
+        return run_cores(cores, listen, receive_buffer, start, files, drain, renewing);
     }
 
     // One core: the relay's state lives on this thread, with no locks.
@@ -695,8 +705,16 @@ fn main() -> Result<(), Failure> {
         .build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let endpoint = quinn::Endpoint::server(config, listen)?;
+        let socket = std::net::UdpSocket::bind(listen)?;
+        let kept = moqt_quic::size_receive_buffer(&socket, receive_buffer)?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         println!("moqt-relay listening on {}", endpoint.local_addr()?);
+        say_receive_buffer(kept, receive_buffer);
         limits.requests_max = limits.requests_max.max(limits.requests_start);
         limits.streams_max = limits.streams_max.max(limits.streams_start);
         let relay = match (&name, device_issuer.is_some()) {
@@ -968,6 +986,20 @@ enum Report {
     Failed(String),
 }
 
+/// Says what receive buffer the kernel gave the relay's sockets, and warns
+/// when it is short of the one asked for.
+fn say_receive_buffer(kept: usize, asked: usize) {
+    println!("receive buffer: {} KB", kept / 1024);
+    if kept < asked {
+        println!(
+            "warning: asked for a receive buffer of {} KB; a burst of devices may be \
+             dropped. Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to \
+             {asked} or more",
+            asked / 1024
+        );
+    }
+}
+
 /// Runs one relay per core on the one address and port, and
 /// stops them on signals as `stop_on_signal` stops one: every core drains
 /// at once, each at its share of the pace, within the one deadline.
@@ -979,12 +1011,17 @@ enum Report {
 fn run_cores(
     cores: usize,
     listen: SocketAddr,
+    receive_buffer: usize,
     mut start: CoreStart,
     files: Option<(String, String)>,
     drain: Option<Drain>,
     renewing: Option<(Duration, String)>,
 ) -> Result<(), Failure> {
     let sockets = moqt_quic::shared_port::bind(listen, cores)?;
+    let mut kept = usize::MAX;
+    for socket in &sockets {
+        kept = kept.min(moqt_quic::size_receive_buffer(socket, receive_buffer)?);
+    }
     let shared = sockets[0].local_addr()?;
     // Every socket stays open until the program ends, whatever becomes of
     // its core: when a socket closes, the kernel moves another core's
@@ -1078,6 +1115,7 @@ fn run_cores(
         None => println!("cores not pinned"),
     }
     println!("moqt-relay on {cores} cores listening on {shared}");
+    say_receive_buffer(kept, receive_buffer);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

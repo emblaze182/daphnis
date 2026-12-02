@@ -22,6 +22,7 @@ mod credentials;
 mod fetch;
 pub mod gate;
 pub mod panics;
+mod receive_buffer;
 mod request;
 pub mod shared_port;
 mod stream;
@@ -33,6 +34,7 @@ pub use config::{
 pub use credentials::{instant_of, time_to_go, Credentials, Going};
 pub use fetch::{Fetch, FetchWriter};
 pub use moqt;
+pub use receive_buffer::{size_receive_buffer, RECEIVE_BUFFER};
 pub use request::{
     refusal, Announcement, Done, Incoming, NamespaceEvent, NamespaceWatch, Publication, Request,
     RequestEnd, Responder, Subscription, TrackWatch,
