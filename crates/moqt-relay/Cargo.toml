@@ -10,6 +10,8 @@ description = "Our own minimal MoQT relay for the proof: one core, no cache; dev
 [dependencies]
 bytes = "1"
 device-auth = { path = "../device-auth" }
+# Reporting its state to the directors.
+director = { path = "../director" }
 moqt = { path = "../moqt" }
 moqt-location = { path = "../moqt-location" }
 moqt-quic = { path = "../moqt-quic" }

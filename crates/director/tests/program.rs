@@ -151,11 +151,7 @@ async fn the_director_renews_its_certificate_through_a_core_relay() {
             )
             .unwrap();
             let plan_file = dir.join("plan.txt");
-            std::fs::write(
-                &plan_file,
-                "regions here\nrelay c1.core-relay.relay-net here 127.0.0.1:17443\n",
-            )
-            .unwrap();
+            std::fs::write(&plan_file, "regions here\n").unwrap();
             let mut child = Command::new(env!("CARGO_BIN_EXE_director"))
                 .args(["--network", device_auth::DEFAULT_NETWORK])
                 .args(["--listen", "127.0.0.1:0"])

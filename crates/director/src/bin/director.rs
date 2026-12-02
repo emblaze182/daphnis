@@ -3,7 +3,7 @@
 //! Usage: director [-f FILE] --network NAME --cert FILE --key FILE
 //!                 --issuer FILE --factory FILE --plan FILE
 //!                 [--listen ADDRESS] [--reload SECONDS]
-//!                 [--per-address N] [--per-second N]
+//!                 [--per-address N] [--per-second N] [--silent-after SECONDS]
 //!                 [--renew SECONDS --renew-at ADDRESS --renew-name NAME]
 //!                 [--enroll-code FILE --enroll-at ADDRESS
 //!                  --enroll-name NAME --name NAME]
@@ -13,8 +13,10 @@
 //! certificate, `<name>.director.<network>`, and PKCS#8 key, in DER.
 //! Askers show a certificate from the working issuer (`--issuer`) or a
 //! birth certificate from the factory CA (`--factory`), both in DER.
-//! `--plan` lists the relays, the enrollment service and the directors
-//! (`director::Plan::read`); it is read again every `--reload` seconds
+//! `--plan` gives the region order, the enrollment service and the
+//! directors (`director::Plan::read`); the relays report themselves over
+//! MoQT on the same port, and one silent for `--silent-after` seconds (15)
+//! is given to no asker. The plan is read again every `--reload` seconds
 //! (10) when it has changed. The time goes into an answer only while the
 //! kernel says this host's clock is synchronised. New
 //! connections beyond `--per-address` (60) a minute from one address or
@@ -77,6 +79,7 @@ fn main() -> Result<(), Failure> {
             "--reload" => reload = value.parse()?,
             "--per-address" => limits.per_address = value.parse()?,
             "--per-second" => limits.per_second = value.parse()?,
+            "--silent-after" => limits.silent_after = Duration::from_secs(value.parse()?),
             "--renew" => renew = Some(Duration::from_secs(value.parse()?)),
             "--renew-at" => renew_at = Some(value.parse()?),
             "--renew-name" => renew_name = Some(value.clone()),
@@ -161,8 +164,7 @@ fn main() -> Result<(), Failure> {
     let plan_text = std::fs::read_to_string(&plan_file)?;
     let plan = Plan::read(&plan_text).map_err(|why| format!("{}: {why}", plan_file.display()))?;
     moqt_quic::say!(
-        "plan: {} relays in {} regions, {} directors, enrollment {}",
-        plan.relays.len(),
+        "plan: {} regions, {} directors, enrollment {}",
         plan.regions.len(),
         plan.directors.len(),
         if plan.enroll.is_some() {
@@ -214,7 +216,7 @@ fn main() -> Result<(), Failure> {
             }
             match Plan::read(&text) {
                 Ok(plan) => {
-                    moqt_quic::say!("plan: {} relays", plan.relays.len());
+                    moqt_quic::say!("plan: {} regions", plan.regions.len());
                     director.set_plan(plan);
                 }
                 Err(why) => moqt_quic::say!("plan not changed: {why}"),

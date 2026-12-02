@@ -27,6 +27,7 @@ case "${1:-help}" in
   moqt-idle-test) in_docker scripts/moqt-idle-sweep.sh ;;
   moqt-saturation) in_docker scripts/moqt-saturation-sweep.sh ;;
   moqt-location-test) in_docker scripts/moqt-location-sweep.sh ;;
+  director-test) in_docker scripts/director-sweep.sh ;;
   device-auth-test) in_docker scripts/device-auth-sweep.sh ;;
   discovery-test) in_docker scripts/discovery-check.sh ;;
   moqt-profile)
@@ -68,6 +69,10 @@ Usage: ./run <command>
   moqt-location-test
            The location service at 1,000,000 devices: catch-up, devices
            moving at rising rates, lag and lookups, 3 runs
+  director-test
+           The director: what the relays' state reports cost it at 100,
+           1,000 and 3,000 relay cores, and an answer with that many known,
+           3 runs
   device-cert-profile
            Where the relay spends the extra time of a connect with a device
            certificate: perf, without and with certificates

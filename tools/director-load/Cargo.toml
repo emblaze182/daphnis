@@ -1,0 +1,17 @@
+[package]
+name = "director-load"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Measures what the relays' state reports cost the director, and an answer with that many relays known"
+
+[dependencies]
+device-auth = { path = "../../crates/device-auth" }
+director = { path = "../../crates/director" }
+issuer = { path = "../../crates/issuer" }
+libc = "0.2"
+moqt-quic = { path = "../../crates/moqt-quic" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

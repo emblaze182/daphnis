@@ -11,6 +11,7 @@ members = [
   "crates/moqt-quic",
   "crates/moqt-relay",
   "tools/device-handshake-bench",
+  "tools/director-load",
   "tools/moqt-fetch-load",
   "tools/moqt-idle-load",
   "tools/moqt-location-load",

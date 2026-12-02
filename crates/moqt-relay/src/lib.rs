@@ -305,6 +305,67 @@ pub struct Drain {
     pub within: Duration,
 }
 
+/// What a relay tells the directors about itself, and how often.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reporting {
+    /// Its region, as the directors' plans name it.
+    pub region: String,
+    /// The addresses askers are to use, IPv4 and IPv6, with the port.
+    pub addresses: Vec<SocketAddr>,
+    /// How often it reports.
+    pub every: Duration,
+}
+
+/// The share of one CPU the calling thread used between two calls.
+struct CpuShare {
+    thread: Duration,
+    wall: Instant,
+}
+
+impl CpuShare {
+    fn new() -> CpuShare {
+        CpuShare {
+            thread: thread_cpu(),
+            wall: Instant::now(),
+        }
+    }
+
+    fn share(&mut self) -> f64 {
+        let (thread, wall) = (thread_cpu(), Instant::now());
+        let used = thread.saturating_sub(self.thread).as_secs_f64();
+        let span = wall.duration_since(self.wall).as_secs_f64();
+        (self.thread, self.wall) = (thread, wall);
+        if span > 0.0 {
+            used / span
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The CPU time the calling thread has used.
+#[cfg(target_os = "linux")]
+fn thread_cpu() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid timespec for the call to fill.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    if result != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        u64::try_from(time.tv_sec).unwrap_or(0),
+        u32::try_from(time.tv_nsec).unwrap_or(0),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu() -> Duration {
+    Duration::ZERO
+}
+
 /// The recommended pace for draining: a relay core takes about 4,600
 /// handshakes a second, so a thousand a second
 /// leaves room for the devices it serves already.
@@ -1442,6 +1503,63 @@ impl Relay {
                 config.clone(),
                 address,
                 server_name.to_string(),
+            )));
+        }
+    }
+
+    /// Reports this core's state to each director, through `endpoint`
+    /// with `config`, connecting again whenever a report ends
+    /// (`director::state::push_to`). `directors` are each director's full
+    /// name, which its certificate must name, and its address. Must run
+    /// inside a `tokio::task::LocalSet`, on this core's thread: the CPU
+    /// it reports is that thread's.
+    pub fn push_state(
+        &self,
+        endpoint: quinn::Endpoint,
+        config: quinn::ClientConfig,
+        directors: &[(String, SocketAddr)],
+        reporting: &Reporting,
+    ) {
+        let (core, cores) = match self.hub.register.borrow().as_ref() {
+            Some(register) => (
+                Some(register.core()),
+                u8::try_from(register.cores()).unwrap_or(u8::MAX),
+            ),
+            None => (None, 1),
+        };
+        for (name, address) in directors {
+            // A weak handle: the task is the hub's own, kept until it ends.
+            let hub = Rc::downgrade(&self.hub);
+            let reporting = reporting.clone();
+            let mut cpu = CpuShare::new();
+            let state = move || {
+                let mut state = director::state::State {
+                    region: reporting.region.clone(),
+                    addresses: reporting.addresses.clone(),
+                    cores,
+                    sessions: 0,
+                    in_calls: 0,
+                    max_sessions: None,
+                    cpu: cpu.share(),
+                    draining: true,
+                };
+                if let Some(hub) = hub.upgrade() {
+                    state.sessions = hub.sessions.get();
+                    state.in_calls = hub.sessions_in_calls().len() as u64;
+                    let max = hub.limits.sessions_max;
+                    state.max_sessions = (max != u64::MAX).then_some(max);
+                    state.draining = hub.draining.borrow().is_some();
+                }
+                state
+            };
+            self.hub.keep(spawn_local(director::state::push_to(
+                state,
+                core,
+                reporting.every,
+                endpoint.clone(),
+                config.clone(),
+                *address,
+                name.clone(),
             )));
         }
     }

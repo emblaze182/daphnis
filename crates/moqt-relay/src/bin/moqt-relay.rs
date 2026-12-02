@@ -28,6 +28,9 @@
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
 //!                   [--cache PATTERN ... [--cache-bytes N]] [--fetch-streams N]
 //!                   [--cores N] [--receive-buffer BYTES]
+//!                   [--director NAME=ADDRESS ... --director-trust FILE
+//!                    --region NAME --announce ADDRESS ...
+//!                    [--state-every SECONDS]]
 //!
 //! `-f FILE` takes options from a TOML file before the command line's
 //! (`moqt_quic::options`): each key an option without its `--`.
@@ -61,6 +64,15 @@
 //! `CAP_NET_ADMIN`; without it the kernel gives its limit and the relay
 //! warns. Zero keeps the kernel's default. The relay says at start what
 //! it got.
+//!
+//! With `--director NAME=ADDRESS`, repeated for each director, every core
+//! reports its state to every director (`director::state`): `--region`,
+//! the `--announce` addresses askers are to use (IPv4 and IPv6), its
+//! sessions, those in calls, its `--max-sessions`, its CPU and whether it
+//! drains, every `--state-every` seconds (5). The director must show a
+//! certificate from `--director-trust` naming `NAME.director.<network>`,
+//! and takes the relay's name from its certificate, so the relay needs
+//! `--cert`, `--key` and `--device-issuer`.
 //!
 //! FETCH is forwarded to the track's publisher, here or above.
 //! Tracks under a `--cache` pattern (as in the rules: `fw/**`), such as
@@ -304,6 +316,11 @@ fn main() -> Result<(), Failure> {
     let mut enroll_name: Option<String> = None;
     let mut cores = 1usize;
     let mut receive_buffer = moqt_quic::RECEIVE_BUFFER;
+    let mut directors: Vec<(String, SocketAddr)> = Vec::new();
+    let mut director_trust: Option<String> = None;
+    let mut region: Option<String> = None;
+    let mut announce: Vec<SocketAddr> = Vec::new();
+    let mut state_every = 5u64;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -399,6 +416,16 @@ fn main() -> Result<(), Failure> {
             "--drain-within" => drain_within = Duration::from_secs(value.parse()?),
             "--cores" => cores = value.parse()?,
             "--receive-buffer" => receive_buffer = value.parse()?,
+            "--director" => {
+                let (director, address) = value
+                    .split_once('=')
+                    .ok_or("--director takes NAME=ADDRESS")?;
+                directors.push((director.to_string(), address.parse()?));
+            }
+            "--director-trust" => director_trust = Some(value.clone()),
+            "--region" => region = Some(value.clone()),
+            "--announce" => announce.push(value.parse()?),
+            "--state-every" => state_every = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -406,6 +433,36 @@ fn main() -> Result<(), Failure> {
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
     }
+    // The directors' full names, now that the network is known.
+    let directors: Vec<(String, SocketAddr)> = directors
+        .into_iter()
+        .map(|(director, address)| {
+            let name = device_auth::server_name(device_auth::ServerRole::Director, &director);
+            (name, address)
+        })
+        .collect();
+    let reporting = if directors.is_empty() {
+        None
+    } else {
+        let region = region
+            .clone()
+            .ok_or("--director needs --region NAME: the director sends askers by region")?;
+        if announce.is_empty() {
+            return Err("--director needs --announce ADDRESS: where askers are to connect".into());
+        }
+        if name.is_none() || device_issuer.is_none() || certificate_file.is_none() {
+            return Err(
+                "--director needs --name, --cert, --key and --device-issuer: \
+                        the director takes only relays with a certificate"
+                    .into(),
+            );
+        }
+        Some(moqt_relay::Reporting {
+            region,
+            addresses: announce.clone(),
+            every: Duration::from_secs(state_every.max(1)),
+        })
+    };
     if cores == 0 || cores > 255 {
         return Err("--cores takes 1 to 255".into());
     }
@@ -566,6 +623,22 @@ fn main() -> Result<(), Failure> {
         })
     };
 
+    let director_config = match &reporting {
+        Some(_) => {
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(std::fs::read(
+                director_trust
+                    .as_ref()
+                    .ok_or("--director needs --director-trust FILE")?,
+            )?))?;
+            Some(connecting(
+                roots,
+                transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?,
+            )?)
+        }
+        None => None,
+    };
+
     if !upstreams.is_empty() && !location_servers.is_empty() {
         return Err(
             "a relay with --upstream reports its devices through its link: no --location-server"
@@ -689,6 +762,14 @@ fn main() -> Result<(), Failure> {
             checking: device_issuer.is_some(),
             locations: location_config
                 .map(|config| (config, location_servers, location_server_name)),
+            reporting: match (&director_config, &reporting) {
+                (Some(config), Some(reporting)) => Some(Reporting {
+                    config: config.clone(),
+                    directors: directors.clone(),
+                    about: reporting.clone(),
+                }),
+                _ => None,
+            },
             locating: locating.map(|(lookup_config, peer_config)| Locating {
                 lookup_config,
                 peer_config,
@@ -880,6 +961,13 @@ fn main() -> Result<(), Failure> {
                 &location_server_name,
             );
         }
+        if let (Some(config), Some(reporting)) = (director_config, &reporting) {
+            let any: SocketAddr = match directors[0].1 {
+                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            relay.push_state(quinn::Endpoint::client(any)?, config, &directors, reporting);
+        }
         if !discovery.networks.is_empty() {
             relay.answer_discovery(&discovery, endpoint.local_addr()?.port())?;
             say!("answering devices on {:?}", discovery.networks);
@@ -960,11 +1048,22 @@ struct CoreStart {
     locations: Option<(quinn::ClientConfig, Vec<SocketAddr>, String)>,
     /// How to find devices elsewhere (`--lookup`).
     locating: Option<Locating>,
+    /// How to report to the directors (`--director`).
+    reporting: Option<Reporting>,
     scopes_file: Option<std::path::PathBuf>,
     rules_file: Option<std::path::PathBuf>,
     rules_reload: u64,
     cache: Vec<moqt_relay::rules::Pattern>,
     stats: u64,
+}
+
+/// How every core reports to the directors: the connection, each director
+/// by its full name and address, and what the relay says of itself.
+#[derive(Clone)]
+struct Reporting {
+    config: quinn::ClientConfig,
+    directors: Vec<(String, SocketAddr)>,
+    about: moqt_relay::Reporting,
 }
 
 /// How a core finds devices elsewhere, and the peers it links to,
@@ -1380,6 +1479,20 @@ fn run_core(
                 config,
                 &servers,
                 &server_name,
+            );
+        }
+        // Each core reports its own state.
+        if let Some(reporting) = start.reporting {
+            let any: SocketAddr = match reporting.directors[0].1 {
+                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            let endpoint = quinn::Endpoint::client(any)?;
+            relay.push_state(
+                endpoint,
+                reporting.config,
+                &reporting.directors,
+                &reporting.about,
             );
         }
         if let Some(locating) = start.locating {

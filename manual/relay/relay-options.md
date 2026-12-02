@@ -63,6 +63,36 @@ cache-bytes = 67108864
 | `--cores N` | `1` | Relays on this many cores, 1 to 255, on one port (Linux only) |
 | `--receive-buffer BYTES` | `8388608` (8 MiB) | The UDP receive buffer asked for on each socket, so that many devices connecting or subscribing at once wait there instead of being dropped. Above `net.core.rmem_max` it needs `CAP_NET_ADMIN`. `0` keeps the kernel's |
 
+## Reporting to the directors
+
+A core relay or concentrator reports its state to every director, so the
+directors can send devices to it. Every core reports on its own.
+
+```sh
+moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
+  --director d1=203.0.113.2:17443 --director d2=192.0.2.2:17443 \
+  --director-trust issuer.der \
+  --region eu-central --announce 203.0.113.10:17443 --announce [2001:db8::a]:17443
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--director NAME=ADDRESS` | | A director to report to, by its name and address. Repeat for each director |
+| `--director-trust FILE` | | The issuer certificate, DER, the directors' certificates come from |
+| `--region NAME` | | The relay's region, as the directors' plans name it |
+| `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |
+| `--state-every SECONDS` | `5` | How often each core reports |
+
+- The director must show a certificate naming `NAME.director.<network>`;
+  the relay checks it.
+- The director takes the relay's name from the relay's certificate, so
+  the relay needs `--name`, `--cert`, `--key` and `--device-issuer`.
+- Each report carries the region, the announced addresses, the core's
+  sessions, those in calls, its `--max-sessions`, the share of a CPU it
+  used and whether the relay drains.
+- A report that ends is started again, after a wait that doubles up to a
+  minute.
+
 ## Limits per session
 
 | Option | Default | What it does |

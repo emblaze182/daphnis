@@ -1,26 +1,30 @@
-//! The director over real QUIC on loopback: what a device
-//! with a birth certificate, an enrolled one and one without a
-//! certificate are answered.
+//! The director over real QUIC on loopback: relays report their state to
+//! it, and what a device with a birth certificate, an enrolled one and one
+//! without a certificate are answered.
 
+use device_auth::ServerRole;
+use director::state::State;
 use director::{Director, Plan};
 use issuer::Authority;
 use quinn::rustls;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 const PLAN: &str = "
     valid-for 3600
     regions eu-central eu-west us-east
-    relay c1.core-relay.relay-net eu-central 203.0.113.10:17443 [2001:db8::a]:17443 core 2
-    relay c2.core-relay.relay-net eu-central 203.0.113.11:17443
-    relay k4.relay.relay-net eu-central [2001:db8::4]:17443
-    relay c7.core-relay.relay-net eu-west 192.0.2.20:17443
-    relay c9.core-relay.relay-net us-east 192.0.2.40:17443 [2001:db8:40::a]:17443
     enroll e1.enroll.relay-net 198.51.100.50:17443 [2001:db8:50::e]:17443
     director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
     director d2.director.relay-net 192.0.2.2:17443
 ";
+
+/// How often the test relays report.
+const FAST: Duration = Duration::from_millis(100);
+
+/// The director's name, which relays check.
+const DIRECTOR: &str = "d1.director.relay-net";
 
 struct Fixture {
     factory: Authority,
@@ -39,9 +43,9 @@ fn start_with(clock: moqt_quic::Clock, limits: director::Limits) -> Fixture {
     let issuer = Authority::new("test issuer", 20).unwrap();
     let (certificate, key) = issuer
         .server_certificate(
-            device_auth::ServerRole::Director,
+            ServerRole::Director,
             "d1",
-            &["localhost".to_string()],
+            &["localhost".to_string(), DIRECTOR.to_string()],
             1,
         )
         .unwrap();
@@ -63,11 +67,225 @@ fn start_with(clock: moqt_quic::Clock, limits: director::Limits) -> Fixture {
     }
 }
 
+/// A relay core's state.
+fn state(region: &str, addresses: &[&str], cores: u8, sessions: u64) -> State {
+    State {
+        region: region.to_string(),
+        addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+        cores,
+        sessions,
+        in_calls: 0,
+        max_sessions: None,
+        cpu: 0.1,
+        draining: false,
+    }
+}
+
+/// A relay core that reports to the director, from 127.0.0.2 so that it
+/// does not count against the askers' limit.
+struct Reporting {
+    task: tokio::task::JoinHandle<()>,
+    endpoint: quinn::Endpoint,
+}
+
+impl Reporting {
+    /// Ends the relay's session at once.
+    fn stop(self) {
+        self.endpoint.close(0u32.into(), b"stopped");
+        self.task.abort();
+    }
+}
+
+/// The server `role` named `name`, as core `core` if it runs several,
+/// reports `state` every `every`. Must be called inside a `LocalSet`.
+fn report(
+    fixture: &Fixture,
+    role: ServerRole,
+    name: &str,
+    core: Option<u8>,
+    state: State,
+    every: Duration,
+) -> Reporting {
+    let (certificate, key) = fixture
+        .issuer
+        .server_certificate(role, name, &[], 1)
+        .unwrap();
+    let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(fixture.issuer.der().to_vec()))
+        .unwrap();
+    let limits =
+        moqt_quic::transport(8, 8, Duration::from_secs(30), Some(Duration::from_secs(5))).unwrap();
+    let config = moqt_quic::client_config_from(roots, limits, &credentials).unwrap();
+    let endpoint = quinn::Endpoint::client(([127, 0, 0, 2], 0).into()).unwrap();
+    let task = tokio::task::spawn_local(director::state::push_to(
+        move || state.clone(),
+        core,
+        every,
+        endpoint.clone(),
+        config,
+        fixture.address,
+        DIRECTOR.to_string(),
+    ));
+    Reporting { task, endpoint }
+}
+
+/// The relays of these tests, each core reporting: c1 on four cores, the
+/// third with the fewest sessions; c2 and k4 in the home region, k4 with
+/// IPv6 alone; c7 and c9 in the next regions.
+fn report_all(fixture: &Fixture) -> Vec<Reporting> {
+    let c1 = ["203.0.113.10:17443", "[2001:db8::a]:17443"];
+    let mut reporting: Vec<Reporting> = [40, 50, 10, 30]
+        .into_iter()
+        .enumerate()
+        .map(|(core, sessions)| {
+            let state = state("eu-central", &c1, 4, sessions);
+            report(
+                fixture,
+                ServerRole::CoreRelay,
+                "c1",
+                Some(core as u8),
+                state,
+                FAST,
+            )
+        })
+        .collect();
+    for (role, name, region, addresses) in [
+        (
+            ServerRole::CoreRelay,
+            "c2",
+            "eu-central",
+            &["203.0.113.11:17443"][..],
+        ),
+        (
+            ServerRole::Relay,
+            "k4",
+            "eu-central",
+            &["[2001:db8::4]:17443"],
+        ),
+        (
+            ServerRole::CoreRelay,
+            "c7",
+            "eu-west",
+            &["192.0.2.20:17443"],
+        ),
+        (
+            ServerRole::CoreRelay,
+            "c9",
+            "us-east",
+            &["192.0.2.40:17443", "[2001:db8:40::a]:17443"],
+        ),
+    ] {
+        let state = state(region, addresses, 1, 5);
+        reporting.push(report(fixture, role, name, None, state, FAST));
+    }
+    reporting
+}
+
+/// An enrolled server's certificate and key, to ask with.
+fn enrolled(fixture: &Fixture) -> (Vec<u8>, Vec<u8>) {
+    let (certificate, key) = fixture
+        .issuer
+        .server_certificate(ServerRole::Relay, "l3", &[], 1)
+        .unwrap();
+    let PrivateKeyDer::Pkcs8(key) = key else {
+        panic!("not PKCS#8")
+    };
+    (certificate.to_vec(), key.secret_pkcs8_der().to_vec())
+}
+
+/// Asks again and again, from 127.0.0.3, until an answer passes `until`;
+/// that answer.
+async fn answer_with(
+    fixture: &Fixture,
+    until: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let shown = Some(enrolled(fixture));
+        let answered = ask_from(fixture, shown, [127, 0, 0, 3].into()).await;
+        if let Ok(answer) = &answered {
+            if until(answer) {
+                return answer.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the director never answered so: {answered:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The names of an answer's `first`, `second` and `third`, in order.
+fn three(answer: &serde_json::Value) -> Vec<String> {
+    ["first", "second", "third"]
+        .iter()
+        .map(|key| answer[key]["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The one of `first` to `third` named `name`.
+fn entry<'a>(answer: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    ["first", "second", "third"]
+        .iter()
+        .map(|key| &answer[key])
+        .find(|place| place["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {answer}"))
+}
+
+/// The home region's relays, in the order the director takes them.
+const HOME: [&str; 3] = [
+    "c1.core-relay.relay-net",
+    "c2.core-relay.relay-net",
+    "k4.relay.relay-net",
+];
+
+/// The home region's three starting at `at` in [`HOME`].
+fn home_from(at: usize) -> Vec<String> {
+    (0..3).map(|i| HOME[(at + i) % 3].to_string()).collect()
+}
+
+/// Waits until the director gives every relay of `report_all`.
+async fn all_known(fixture: &Fixture) {
+    answer_with(fixture, |answer| {
+        answer["first"]["core"] == 2
+            && answer["third"]["name"] == "k4.relay.relay-net"
+            && answer["failover"].as_array().is_some_and(|f| f.len() == 2)
+    })
+    .await;
+}
+
+/// Waits until the director answers no one.
+async fn none_known(fixture: &Fixture) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while ask_from(fixture, Some(enrolled(fixture)), [127, 0, 0, 3].into())
+        .await
+        .is_ok()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the director still answers"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Asks the director, showing `shown` if given: the answer as JSON, or
 /// why there is none.
 async fn ask(
     fixture: &Fixture,
     shown: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<serde_json::Value, String> {
+    ask_from(fixture, shown, [127, 0, 0, 1].into()).await
+}
+
+/// [`ask`] from the address `from`.
+async fn ask_from(
+    fixture: &Fixture,
+    shown: Option<(Vec<u8>, Vec<u8>)>,
+    from: IpAddr,
 ) -> Result<serde_json::Value, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
@@ -89,7 +307,7 @@ async fn ask(
     };
     tls.alpn_protocols = vec![director::alpn()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
-    let mut endpoint = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+    let mut endpoint = quinn::Endpoint::client((from, 0).into()).unwrap();
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let attempt = async {
         let connection = endpoint
@@ -112,7 +330,7 @@ async fn ask(
         connection.close(0u32.into(), b"");
         serde_json::from_slice(&answer).map_err(|error| format!("not JSON: {error}"))
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), attempt)
+    tokio::time::timeout(Duration::from_secs(5), attempt)
         .await
         .map_err(|_| "no answer in time".to_string())?
 }
@@ -139,6 +357,8 @@ fn now_ms() -> u64 {
 fn a_birth_certificate_gets_the_enrollment_service_the_relays_and_the_time() {
     run(async {
         let fixture = start(moqt_quic::Clock::Synchronised);
+        let _relays = report_all(&fixture);
+        all_known(&fixture).await;
         let born = fixture
             .factory
             .birth_certificate("0000000000a1", None, 30)
@@ -149,14 +369,19 @@ fn a_birth_certificate_gets_the_enrollment_service_the_relays_and_the_time() {
         assert_eq!(answer["enroll"]["name"], "e1.enroll.relay-net");
         assert_eq!(answer["enroll"]["address"], "198.51.100.50:17443");
         assert_eq!(answer["enroll"]["address6"], "[2001:db8:50::e]:17443");
-        // The home region's three, the first with both addresses and its
-        // core, the third with IPv6 alone.
-        assert_eq!(answer["first"]["name"], "c1.core-relay.relay-net");
-        assert_eq!(answer["first"]["address6"], "[2001:db8::a]:17443");
-        assert_eq!(answer["first"]["core"], 2);
-        assert_eq!(answer["second"]["name"], "c2.core-relay.relay-net");
-        assert_eq!(answer["third"]["name"], "k4.relay.relay-net");
-        assert!(answer["third"].get("address").is_none());
+        // The home region's three, by the names in their certificates and
+        // the addresses they announced: c1 with both and the core with the
+        // fewest sessions, k4 with IPv6 alone.
+        let mut names = three(&answer);
+        names.sort();
+        assert_eq!(names, home_from(0));
+        let c1 = entry(&answer, "c1.core-relay.relay-net");
+        assert_eq!(c1["address"], "203.0.113.10:17443");
+        assert_eq!(c1["address6"], "[2001:db8::a]:17443");
+        assert_eq!(c1["core"], 2);
+        let k4 = entry(&answer, "k4.relay.relay-net");
+        assert!(k4.get("address").is_none(), "{k4}");
+        assert!(k4.get("core").is_none(), "{k4}");
         // One failover from each further region, in order.
         let failover = answer["failover"].as_array().unwrap();
         assert_eq!(failover.len(), 2);
@@ -174,22 +399,15 @@ fn a_birth_certificate_gets_the_enrollment_service_the_relays_and_the_time() {
 fn an_enrolled_asker_gets_no_enrollment_service_and_the_next_asker_starts_further_along() {
     run(async {
         let fixture = start(moqt_quic::Clock::Synchronised);
-        let enrolled = || {
-            let (certificate, key) = fixture
-                .issuer
-                .server_certificate(device_auth::ServerRole::Relay, "l3", &[], 1)
-                .unwrap();
-            let PrivateKeyDer::Pkcs8(key) = key else {
-                panic!("not PKCS#8")
-            };
-            (certificate.to_vec(), key.secret_pkcs8_der().to_vec())
-        };
-        let answer = ask(&fixture, Some(enrolled())).await.unwrap();
+        let _relays = report_all(&fixture);
+        all_known(&fixture).await;
+        let answer = ask(&fixture, Some(enrolled(&fixture))).await.unwrap();
         assert!(answer.get("enroll").is_none(), "{answer}");
-        assert_eq!(answer["first"]["name"], "c1.core-relay.relay-net");
-        let next = ask(&fixture, Some(enrolled())).await.unwrap();
-        assert_eq!(next["first"]["name"], "c2.core-relay.relay-net");
-        assert_eq!(next["third"]["name"], "c1.core-relay.relay-net");
+        let first = three(&answer);
+        let at = HOME.iter().position(|name| *name == first[0]).unwrap();
+        assert_eq!(first, home_from(at));
+        let next = ask(&fixture, Some(enrolled(&fixture))).await.unwrap();
+        assert_eq!(three(&next), home_from(at + 1));
     });
 }
 
@@ -206,6 +424,8 @@ fn an_asker_without_a_certificate_is_answered_nothing() {
 fn no_time_is_given_while_the_clock_is_not_synchronised() {
     run(async {
         let fixture = start(moqt_quic::Clock::Unsynchronised);
+        let _relays = report_all(&fixture);
+        all_known(&fixture).await;
         let born = fixture
             .factory
             .birth_certificate("0000000000a1", None, 30)
@@ -228,7 +448,7 @@ fn the_program_answers_from_its_plan_file() {
         .server_certificate(
             device_auth::ServerRole::Director,
             "d1",
-            &["localhost".to_string()],
+            &["localhost".to_string(), DIRECTOR.to_string()],
             1,
         )
         .unwrap();
@@ -265,6 +485,8 @@ fn the_program_answers_from_its_plan_file() {
         address,
     };
     run(async {
+        let _relays = report_all(&fixture);
+        all_known(&fixture).await;
         let born = fixture
             .factory
             .birth_certificate("0000000000a1", None, 30)
@@ -275,7 +497,7 @@ fn the_program_answers_from_its_plan_file() {
         let _ = std::fs::remove_dir_all(&dir);
         let answer = answer.unwrap();
         assert_eq!(answer["enroll"]["name"], "e1.enroll.relay-net");
-        assert_eq!(answer["first"]["name"], "c1.core-relay.relay-net");
+        assert!(three(&answer).contains(&HOME[0].to_string()), "{answer}");
     });
 }
 
@@ -286,7 +508,7 @@ fn connections_beyond_the_limits_are_refused_before_the_handshake() {
             moqt_quic::Clock::Synchronised,
             director::Limits {
                 per_address: 2,
-                per_second: 1000,
+                ..director::Limits::default()
             },
         );
         let born = || {
@@ -295,8 +517,13 @@ fn connections_beyond_the_limits_are_refused_before_the_handshake() {
                 .birth_certificate("0000000000a1", None, 30)
                 .unwrap()
         };
-        ask(&fixture, Some(born())).await.unwrap();
-        ask(&fixture, Some(born())).await.unwrap();
+        // The first two pass the gate; with no relay known they are then
+        // closed without an answer, which is no refusal.
+        for _ in 0..2 {
+            let closed = ask(&fixture, Some(born())).await.unwrap_err();
+            assert!(!closed.contains("refused"), "{closed}");
+            assert!(!closed.contains("no answer in time"), "{closed}");
+        }
         let refused = ask(&fixture, Some(born())).await.unwrap_err();
         assert!(refused.contains("refused"), "{refused}");
     });
@@ -317,7 +544,7 @@ fn the_director_goes_on_when_its_output_is_gone() {
         .server_certificate(
             device_auth::ServerRole::Director,
             "d1",
-            &["localhost".to_string()],
+            &["localhost".to_string(), DIRECTOR.to_string()],
             1,
         )
         .unwrap();
@@ -351,7 +578,7 @@ fn the_director_goes_on_when_its_output_is_gone() {
                 .map(str::to_string)
         });
     let address: SocketAddr = said.expect("the director said nothing").parse().unwrap();
-    let more = "    relay c3.core-relay.relay-net eu-central 203.0.113.12:17443\n";
+    let more = "    director d3.director.relay-net 192.0.2.3:17443\n";
     std::fs::write(&plan, format!("{PLAN}{more}")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2500));
     let alive = program.try_wait().unwrap().is_none();
@@ -362,6 +589,8 @@ fn the_director_goes_on_when_its_output_is_gone() {
     };
     run(async {
         if alive {
+            let _relays = report_all(&fixture);
+            all_known(&fixture).await;
             let born = fixture
                 .factory
                 .birth_certificate("0000000000a1", None, 30)
@@ -387,7 +616,7 @@ fn the_director_takes_its_options_from_a_file() {
         .server_certificate(
             device_auth::ServerRole::Director,
             "d1",
-            &["localhost".to_string()],
+            &["localhost".to_string(), DIRECTOR.to_string()],
             1,
         )
         .unwrap();
@@ -429,4 +658,101 @@ fn the_director_takes_its_options_from_a_file() {
     let _ = program.wait();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(listening, "the director did not start from its file");
+}
+
+#[test]
+fn a_director_that_knows_no_relay_answers_no_one() {
+    // The asker tries the next director rather than take an empty answer.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let refused = ask(&fixture, Some(enrolled(&fixture))).await.unwrap_err();
+        assert!(!refused.contains("no answer in time"), "{refused}");
+    });
+}
+
+#[test]
+fn a_relay_is_given_by_its_certificate_where_it_said() {
+    // The name comes from the relay's certificate, the addresses and the
+    // region from its state.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let state = state("eu-west", &["198.51.100.7:17443"], 1, 3);
+        let _c5 = report(&fixture, ServerRole::CoreRelay, "c5", None, state, FAST);
+        let answer = answer_with(&fixture, |answer| answer["first"].is_object()).await;
+        assert_eq!(answer["first"]["name"], "c5.core-relay.relay-net");
+        assert_eq!(answer["first"]["address"], "198.51.100.7:17443");
+        assert!(answer["first"].get("address6").is_none());
+        assert!(answer["first"].get("core").is_none());
+    });
+}
+
+#[test]
+fn a_relay_is_forgotten_when_its_session_ends() {
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let c2 = report(&fixture, ServerRole::CoreRelay, "c2", None, state, FAST);
+        answer_with(&fixture, |answer| answer["first"].is_object()).await;
+        c2.stop();
+        none_known(&fixture).await;
+    });
+}
+
+#[test]
+fn a_relay_that_falls_silent_is_forgotten() {
+    // Its session is still open, but it has said nothing for longer than
+    // the director waits.
+    run(async {
+        let limits = director::Limits {
+            silent_after: Duration::from_millis(500),
+            ..director::Limits::default()
+        };
+        let fixture = start_with(moqt_quic::Clock::Synchronised, limits);
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let slow = Duration::from_secs(60);
+        let _c2 = report(&fixture, ServerRole::CoreRelay, "c2", None, state, slow);
+        answer_with(&fixture, |answer| answer["first"].is_object()).await;
+        none_known(&fixture).await;
+    });
+}
+
+#[test]
+fn a_draining_relay_is_given_to_no_asker() {
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let mut draining = state("eu-central", &["203.0.113.10:17443"], 1, 5);
+        draining.draining = true;
+        let _c1 = report(&fixture, ServerRole::CoreRelay, "c1", None, draining, FAST);
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let _c2 = report(&fixture, ServerRole::CoreRelay, "c2", None, state, FAST);
+        let answer = answer_with(&fixture, |answer| answer["first"].is_object()).await;
+        // Both have reported by now: the director sends nobody to c1.
+        tokio::time::sleep(FAST * 3).await;
+        let answer = ask(&fixture, Some(enrolled(&fixture)))
+            .await
+            .unwrap_or(answer);
+        assert_eq!(answer["first"]["name"], "c2.core-relay.relay-net");
+        assert!(!answer.to_string().contains("c1."), "{answer}");
+    });
+}
+
+#[test]
+fn only_a_relay_may_report() {
+    // A location server's certificate is from the issuer too, but it holds
+    // no devices: the director takes no state from it.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let state = state("eu-central", &["203.0.113.20:17443"], 1, 5);
+        let _ls = report(
+            &fixture,
+            ServerRole::LocationServer,
+            "ls1",
+            None,
+            state,
+            FAST,
+        );
+        tokio::time::sleep(FAST * 5).await;
+        let refused = ask(&fixture, Some(enrolled(&fixture))).await.unwrap_err();
+        assert!(!refused.contains("no answer in time"), "{refused}");
+    });
 }

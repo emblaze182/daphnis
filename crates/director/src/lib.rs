@@ -23,23 +23,32 @@
 //! clock is synchronised; `address` IPv4 and `address6` IPv6,
 //! one or both; every address an IP address and port.
 //!
-//! This first version takes its relays from a plan file and chooses by
-//! the region order alone: the first region's relays, in turn, for
-//! `first` to `third`, and the first relay of each further region for
-//! the failovers. Relays registering, their round-trip times and load
-//! come later.
+//! Core relays and concentrators report themselves: each core connects
+//! out to every director and publishes its state over MoQT, on the same
+//! port, told apart by protocol name ([`state`]). The director takes a
+//! relay's name from its certificate and its region and addresses from its
+//! state, and forgets it when its session ends or it has been silent for
+//! [`Limits::silent_after`]. It chooses by the region order of its plan
+//! file: the first region's relays, in turn, for `first` to `third`, and
+//! the first relay of each further region for the failovers; never one
+//! that drains. A director that knows no relay answers no asker, so the
+//! asker tries the next. Round-trip times and load come later.
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod state;
+
+use moqt_quic::moqt::{Message, Parameters};
 use quinn::rustls;
 use quinn::rustls::pki_types::CertificateDer;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -67,21 +76,21 @@ pub struct Place {
     pub core: Option<u64>,
 }
 
-/// A relay the director may send askers to.
+/// A relay the director may send askers to: where it is, and its region.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedRelay {
+pub struct KnownRelay {
     pub place: Place,
     pub region: String,
 }
 
-/// What the director knows, from its plan file.
+/// What the director is told by its plan file. The relays are not in it:
+/// they report themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
     /// How long an asker keeps an answer, in seconds.
     pub valid_for: u64,
     /// The regions in the order they are tried; the first is home.
     pub regions: Vec<String>,
-    pub relays: Vec<PlannedRelay>,
     /// The enrollment service, for askers with a birth certificate.
     pub enroll: Option<Place>,
     /// Every director, for the asker's list.
@@ -94,7 +103,6 @@ impl Plan {
     /// ```text
     /// valid-for 3600
     /// regions eu-central eu-west us-east
-    /// relay c1.core-relay.relay-net eu-central 203.0.113.10:17443 [2001:db8::a]:17443 core 2
     /// enroll e1.enroll.relay-net 198.51.100.50:17443
     /// director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
     /// ```
@@ -119,12 +127,10 @@ impl Plan {
                 ["regions", regions @ ..] if !regions.is_empty() => {
                     plan.regions = regions.iter().map(|region| region.to_string()).collect();
                 }
-                ["relay", name, region, rest @ ..] => {
-                    let place = place(name, rest).map_err(at)?;
-                    plan.relays.push(PlannedRelay {
-                        place,
-                        region: region.to_string(),
-                    });
+                ["relay", ..] => {
+                    return Err(at(
+                        "relays report themselves to the director now: no relay lines".into(),
+                    ))
                 }
                 ["enroll", name, rest @ ..] => plan.enroll = Some(place(name, rest).map_err(at)?),
                 ["director", name, rest @ ..] => {
@@ -135,16 +141,6 @@ impl Plan {
         }
         if plan.regions.is_empty() {
             return Err("no regions line".into());
-        }
-        if let Some(relay) = plan
-            .relays
-            .iter()
-            .find(|relay| !plan.regions.contains(&relay.region))
-        {
-            return Err(format!(
-                "{} is in {}, not in the regions line",
-                relay.place.name, relay.region
-            ));
         }
         Ok(plan)
     }
@@ -193,13 +189,28 @@ pub enum Asker {
     Enrolled,
 }
 
-/// The answer for an asker: the JSON object, as text. `turn` spreads
-/// askers over the home region's relays; `time` is left out when `None`.
-pub fn answer(plan: &Plan, asker: Asker, turn: usize, time: Option<u64>) -> String {
-    let home = plan.regions.first();
-    let in_home: Vec<&PlannedRelay> = plan
-        .relays
+/// The answer for an asker: the JSON object, as text, or `None` when no
+/// relay is known. `turn` spreads askers over the home region's relays;
+/// `time` is left out when `None`. Relays of a region the plan does not
+/// name are not given.
+pub fn answer(
+    plan: &Plan,
+    relays: &[KnownRelay],
+    asker: Asker,
+    turn: usize,
+    time: Option<u64>,
+) -> Option<String> {
+    let relays: Vec<&KnownRelay> = relays
         .iter()
+        .filter(|relay| plan.regions.contains(&relay.region))
+        .collect();
+    if relays.is_empty() {
+        return None;
+    }
+    let home = plan.regions.first();
+    let in_home: Vec<&KnownRelay> = relays
+        .iter()
+        .copied()
         .filter(|relay| Some(&relay.region) == home)
         .collect();
     let mut chosen: Vec<&Place> = Vec::new();
@@ -210,8 +221,9 @@ pub fn answer(plan: &Plan, asker: Asker, turn: usize, time: Option<u64>) -> Stri
     }
     // Fewer than three at home: the next regions' relays, in order.
     let elsewhere = plan.regions.iter().skip(1).flat_map(|region| {
-        plan.relays
+        relays
             .iter()
+            .copied()
             .filter(move |relay| &relay.region == region)
     });
     for relay in elsewhere.clone() {
@@ -226,8 +238,7 @@ pub fn answer(plan: &Plan, asker: Asker, turn: usize, time: Option<u64>) -> Stri
         if failover.len() == 2 {
             break;
         }
-        if let Some(relay) = plan
-            .relays
+        if let Some(relay) = relays
             .iter()
             .find(|relay| &relay.region == region && !chosen.contains(&&relay.place))
         {
@@ -257,7 +268,7 @@ pub fn answer(plan: &Plan, asker: Asker, turn: usize, time: Option<u64>) -> Stri
         out.push_str(&time.to_string());
     }
     out.push('}');
-    out
+    Some(out)
 }
 
 fn put_places(out: &mut String, places: &[&Place]) {
@@ -322,6 +333,8 @@ pub struct Limits {
     pub per_address: u32,
     /// In all, a second.
     pub per_second: u32,
+    /// A relay core that has reported nothing for this long is not given.
+    pub silent_after: Duration,
 }
 
 impl Default for Limits {
@@ -329,13 +342,32 @@ impl Default for Limits {
         Limits {
             per_address: 60,
             per_second: 1000,
+            silent_after: Duration::from_secs(15),
         }
     }
 }
 
-/// The director: its plan and its clock.
+/// How long the director answers from one list of the relays it knows
+/// before it builds the list again: building it copies every relay, which
+/// at a few thousand relays cost more than the rest of an answer.
+const KNOWN_FOR: Duration = Duration::from_millis(100);
+
+/// What a relay core last reported, and on which session.
+struct Reported {
+    state: state::State,
+    at: Instant,
+    session: u64,
+}
+
+/// The director: its plan, the relays' states and its clock.
 pub struct Director {
     plan: RefCell<Plan>,
+    /// Each relay core's last state, by the relay's name and the core.
+    relays: RefCell<BTreeMap<(String, Option<u8>), Reported>>,
+    /// Numbers the relays' sessions, to forget a core with its session.
+    sessions: Cell<u64>,
+    /// The relays to give, as built last, and when ([`KNOWN_FOR`]).
+    known: RefCell<Option<(Instant, Rc<Vec<KnownRelay>>)>>,
     clock: moqt_quic::Clock,
     /// Spreads askers over the home region's relays.
     turn: Cell<usize>,
@@ -356,6 +388,9 @@ impl Director {
             .map_err(|_| "the factory CA's certificate is unreadable".to_string())?;
         Ok(Rc::new(Director {
             plan: RefCell::new(plan),
+            relays: RefCell::new(BTreeMap::new()),
+            sessions: Cell::new(0),
+            known: RefCell::new(None),
             clock,
             turn: Cell::new(0),
             factory_subject: certificate.subject().as_raw().to_vec(),
@@ -370,6 +405,164 @@ impl Director {
     /// Takes a new plan, for the answers from now on.
     pub fn set_plan(&self, plan: Plan) {
         *self.plan.borrow_mut() = plan;
+    }
+
+    /// The relays to give now, in name order: each relay that has a core
+    /// that reported within `silent_after` and does not drain; for one with
+    /// several cores, the core with the fewest sessions.
+    pub fn known_relays(&self) -> Vec<KnownRelay> {
+        let mut relays: Vec<KnownRelay> = Vec::new();
+        let mut fewest: Vec<u64> = Vec::new();
+        let silent_after = self.limits.silent_after;
+        for ((name, core), reported) in self.relays.borrow().iter() {
+            let state = &reported.state;
+            if reported.at.elapsed() > silent_after || state.draining {
+                continue;
+            }
+            let at = match relays.last() {
+                Some(last) if &last.place.name == name => relays.len() - 1,
+                _ => {
+                    relays.push(KnownRelay {
+                        place: Place {
+                            address: state.addresses.iter().copied().find(SocketAddr::is_ipv4),
+                            address6: state.addresses.iter().copied().find(SocketAddr::is_ipv6),
+                            name: name.clone(),
+                            core: None,
+                        },
+                        region: state.region.clone(),
+                    });
+                    fewest.push(u64::MAX);
+                    relays.len() - 1
+                }
+            };
+            if state.cores > 1 && state.sessions < fewest[at] {
+                fewest[at] = state.sessions;
+                relays[at].place.core = core.map(u64::from);
+            }
+        }
+        relays
+    }
+
+    /// [`Director::known_relays`], built again at most every [`KNOWN_FOR`]
+    /// and at once after a relay's session ended.
+    fn relays_to_give(&self) -> Rc<Vec<KnownRelay>> {
+        let mut known = self.known.borrow_mut();
+        match &*known {
+            Some((built, relays)) if built.elapsed() < KNOWN_FOR => relays.clone(),
+            _ => {
+                let relays = Rc::new(self.known_relays());
+                *known = Some((Instant::now(), relays.clone()));
+                relays
+            }
+        }
+    }
+
+    /// Takes a relay's state track on an established MoQT connection, for
+    /// as long as it lasts. Only a core relay or a concentrator with a
+    /// certificate from the working issuer may report, under the name in
+    /// that certificate.
+    async fn follow_relay(self: Rc<Self>, connection: quinn::Connection) {
+        let shown = connection
+            .peer_identity()
+            .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .and_then(|chain| chain.first().map(|certificate| certificate.to_vec()));
+        let enrolled =
+            shown.as_deref().and_then(|shown| self.asker(shown)) == Some(Asker::Enrolled);
+        let name = match device_auth::peer_identity(&connection) {
+            Some(device_auth::Identity::Server {
+                role: role @ (device_auth::ServerRole::CoreRelay | device_auth::ServerRole::Relay),
+                name,
+            }) if enrolled => device_auth::server_name(role, &name),
+            _ => {
+                connection.close(UNAUTHORIZED.into(), b"only relays report here");
+                return;
+            }
+        };
+        let options = vec![moqt_quic::implementation_option()];
+        let Ok(session) =
+            moqt_quic::Session::start(connection, moqt_quic::moqt::session::Role::Server, options)
+                .await
+        else {
+            return;
+        };
+        let id = self.sessions.get() + 1;
+        self.sessions.set(id);
+        // One state track a session; anything else is refused.
+        let mut followed = None;
+        loop {
+            let incoming = tokio::select! {
+                incoming = session.accept_request() => incoming,
+                () = self.states(&name, &mut followed, &session, id) => break,
+            };
+            let Ok(incoming) = incoming else { break };
+            let Ok(Some(request)) = incoming.request().await else {
+                continue;
+            };
+            let core = match &request.message {
+                Message::Publish {
+                    namespace,
+                    name: track,
+                    ..
+                } if track == state::TRACK && followed.is_none() => state::core_of(namespace),
+                _ => None,
+            };
+            let Some(core) = core else {
+                let refused = moqt_quic::refusal(
+                    moqt_quic::moqt::request_error::NOT_SUPPORTED,
+                    "one state track a session",
+                );
+                let _ = request.reject(refused).await;
+                continue;
+            };
+            if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                followed = Some((core, subscription));
+            }
+        }
+        self.relays
+            .borrow_mut()
+            .retain(|_, reported| reported.session != id);
+        *self.known.borrow_mut() = None;
+    }
+
+    /// Reads the states of the track followed on `session`, if any, until
+    /// it ends; waits for ever while there is none.
+    async fn states(
+        &self,
+        name: &str,
+        followed: &mut Option<(Option<u8>, moqt_quic::Subscription)>,
+        session: &moqt_quic::Session,
+        id: u64,
+    ) {
+        let Some((core, subscription)) = followed else {
+            return std::future::pending().await;
+        };
+        loop {
+            let stream = tokio::select! {
+                stream = session.accept_subgroup() => stream,
+                _ = subscription.done() => return,
+            };
+            let Ok(mut stream) = stream else { return };
+            if stream.header.track_alias != subscription.track_alias {
+                stream.stop(0);
+                continue;
+            }
+            let Ok(Some(received)) = stream.next().await else {
+                continue;
+            };
+            let moqt_quic::moqt::ObjectContent::Payload(payload) = received.object.content else {
+                continue;
+            };
+            if let Some(state) = state::State::decode(payload) {
+                self.relays.borrow_mut().insert(
+                    (name.to_string(), *core),
+                    Reported {
+                        state,
+                        at: Instant::now(),
+                        session: id,
+                    },
+                );
+            }
+        }
     }
 
     /// Who showed `certificate`, which TLS has checked against our roots.
@@ -412,7 +605,16 @@ impl Director {
             }
             let director = self.clone();
             tokio::task::spawn_local(async move {
-                if let Ok(connection) = incoming.await {
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                let protocol = connection
+                    .handshake_data()
+                    .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                    .and_then(|data| data.protocol);
+                if protocol.as_deref() == Some(moqt_quic::moqt::ALPN) {
+                    director.follow_relay(connection).await;
+                } else {
                     director.answer_one(connection).await;
                 }
             });
@@ -428,6 +630,11 @@ impl Director {
             connection.close(UNAUTHORIZED.into(), b"a certificate is needed");
             return;
         };
+        let relays = self.relays_to_give();
+        if relays.is_empty() {
+            connection.close(NO_RELAY.into(), b"no relay known yet");
+            return;
+        }
         let asked = tokio::time::timeout(REQUEST_WAIT, async {
             let (send, mut recv) = connection.accept_bi().await.ok()?;
             recv.read_to_end(MAX_REQUEST).await.ok()?;
@@ -441,7 +648,10 @@ impl Director {
         let turn = self.turn.get();
         self.turn.set(turn.wrapping_add(1));
         let time = self.clock.synchronised().then(now_ms);
-        let text = answer(&self.plan.borrow(), asker, turn, time);
+        let Some(text) = answer(&self.plan.borrow(), &relays, asker, turn, time) else {
+            connection.close(NO_RELAY.into(), b"no relay of the plan's regions");
+            return;
+        };
         if send.write_all(text.as_bytes()).await.is_ok() && send.finish().is_ok() {
             // The asker closes once it has read the answer.
             let _ = tokio::time::timeout(REQUEST_WAIT, connection.closed()).await;
@@ -451,6 +661,9 @@ impl Director {
 
 /// The application close code for an asker that showed no certificate.
 pub const UNAUTHORIZED: u32 = 0x1;
+
+/// The application close code when the director knows no relay to give.
+pub const NO_RELAY: u32 = 0x2;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -463,6 +676,7 @@ fn now_ms() -> u64 {
 /// `credentials` hold at each handshake, so a renewed one is shown at once,
 /// and a certificate required of every asker, from the working
 /// issuer or, for a device or relay not yet enrolled, from the factory CA.
+/// It speaks its own protocol and MoQT, for the relays' states.
 pub fn server_config(
     credentials: &moqt_quic::Credentials,
     issuer: CertificateDer<'static>,
@@ -483,15 +697,17 @@ pub fn server_config(
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(credentials.server_resolver());
     tls.ticketer = credentials.ticketer();
-    tls.alpn_protocols = vec![alpn()];
+    tls.alpn_protocols = vec![alpn(), moqt_quic::moqt::ALPN.to_vec()];
     tls.max_early_data_size = 0;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
+    // An asker opens one bidirectional stream; a relay its control stream,
+    // one request and a unidirectional stream for each state it sends.
     transport
         .max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(10))?))
-        .max_concurrent_uni_streams(0u32.into())
-        .max_concurrent_bidi_streams(1u32.into());
+        .max_concurrent_uni_streams(4u32.into())
+        .max_concurrent_bidi_streams(4u32.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -503,41 +719,67 @@ mod tests {
     const PLAN: &str = "
         valid-for 600
         regions eu-central eu-west us-east
-        relay c1.core-relay.relay-net eu-central 203.0.113.10:17443 [2001:db8::a]:17443 core 2
-        relay c2.core-relay.relay-net eu-central 203.0.113.11:17443
-        relay k4.relay.relay-net eu-central [2001:db8::4]:17443 # IPv6 only
-        relay c7.core-relay.relay-net eu-west 192.0.2.20:17443
-        relay c9.core-relay.relay-net us-east 192.0.2.40:17443 [2001:db8:40::a]:17443
         enroll e1.enroll.relay-net 198.51.100.50:17443
         director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
     ";
 
+    fn relay(name: &str, region: &str, address: &str) -> KnownRelay {
+        let address: SocketAddr = address.parse().unwrap();
+        KnownRelay {
+            place: Place {
+                address: address.is_ipv4().then_some(address),
+                address6: address.is_ipv6().then_some(address),
+                name: name.to_string(),
+                core: None,
+            },
+            region: region.to_string(),
+        }
+    }
+
+    fn relays() -> Vec<KnownRelay> {
+        vec![
+            relay(
+                "c1.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.10:17443",
+            ),
+            relay(
+                "c2.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.11:17443",
+            ),
+            relay("k4.relay.relay-net", "eu-central", "[2001:db8::4]:17443"),
+            relay("c7.core-relay.relay-net", "eu-west", "192.0.2.20:17443"),
+            relay("c9.core-relay.relay-net", "us-east", "192.0.2.40:17443"),
+            relay("x1.core-relay.relay-net", "elsewhere", "192.0.2.99:17443"),
+        ]
+    }
+
     #[test]
-    fn a_plan_is_read_with_both_kinds_of_address_and_cores() {
+    fn a_plan_is_read_with_both_kinds_of_address() {
         let plan = Plan::read(PLAN).unwrap();
         assert_eq!(plan.valid_for, 600);
-        assert_eq!(plan.relays.len(), 5);
-        let c1 = &plan.relays[0].place;
-        assert_eq!(c1.address, Some("203.0.113.10:17443".parse().unwrap()));
-        assert_eq!(c1.address6, Some("[2001:db8::a]:17443".parse().unwrap()));
-        assert_eq!(c1.core, Some(2));
-        assert_eq!(plan.relays[2].place.address, None);
+        assert_eq!(plan.regions, ["eu-central", "eu-west", "us-east"]);
         assert_eq!(plan.directors.len(), 1);
+        let d1 = &plan.directors[0];
+        assert_eq!(d1.address, Some("203.0.113.2:17443".parse().unwrap()));
+        assert_eq!(d1.address6, Some("[2001:db8::2]:17443".parse().unwrap()));
+        assert!(plan.enroll.is_some());
     }
 
     #[test]
     fn a_wrong_plan_says_where() {
         for (text, said) in [
-            ("regions a\nrelay x.relay.n a", "line 2"),
             (
-                "regions a\nrelay x.relay.n b 192.0.2.1:1",
-                "not in the regions",
+                "regions a\nrelay x.relay.n a 192.0.2.1:1",
+                "relays report themselves",
             ),
+            ("regions a\nenroll x.enroll.n", "line 2"),
             (
-                "regions a\nrelay x.relay.n a 192.0.2.1:1 192.0.2.2:1",
+                "regions a\nenroll x.enroll.n 192.0.2.1:1 192.0.2.2:1",
                 "two addresses",
             ),
-            ("relay x.relay.n a 192.0.2.1:1", "no regions"),
+            ("enroll x.enroll.n 192.0.2.1:1", "no regions"),
             ("regions a\nwhatever", "line 2"),
         ] {
             let error = Plan::read(text).unwrap_err();
@@ -548,8 +790,9 @@ mod tests {
     #[test]
     fn askers_are_spread_over_the_home_region_and_failovers_come_from_others() {
         let plan = Plan::read(PLAN).unwrap();
+        let relays = relays();
         let names = |turn| {
-            let text = answer(&plan, Asker::Enrolled, turn, None);
+            let text = answer(&plan, &relays, Asker::Enrolled, turn, None).unwrap();
             ["c1.", "c2.", "k4."]
                 .iter()
                 .map(|name| text.find(name).unwrap())
@@ -560,9 +803,23 @@ mod tests {
         let second = names(1);
         assert!(first[0] < first[1] && first[1] < first[2], "{first:?}");
         assert!(second[1] < second[2] && second[2] < second[0], "{second:?}");
-        let text = answer(&plan, Asker::Enrolled, 0, None);
+        let text = answer(&plan, &relays, Asker::Enrolled, 0, None).unwrap();
         let failover = &text[text.find("\"failover\"").unwrap()..];
         assert!(failover.find("c7.").unwrap() < failover.find("c9.").unwrap());
+        // A relay of a region the plan does not name is not given.
+        assert!(!text.contains("x1."), "{text}");
+    }
+
+    #[test]
+    fn without_a_relay_of_the_plans_regions_there_is_no_answer() {
+        let plan = Plan::read(PLAN).unwrap();
+        assert_eq!(answer(&plan, &[], Asker::Born, 0, None), None);
+        let elsewhere = [relay(
+            "x1.core-relay.relay-net",
+            "elsewhere",
+            "192.0.2.99:1",
+        )];
+        assert_eq!(answer(&plan, &elsewhere, Asker::Born, 0, None), None);
     }
 
     #[test]

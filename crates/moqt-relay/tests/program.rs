@@ -1438,3 +1438,172 @@ fn the_relay_refuses_a_wrong_option_in_its_file_with_its_line() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(said.contains("line 2"), "{said}");
 }
+
+/// Asks the director at `at` as the server whose certificate and key are
+/// given, trusting `issuer`: the answer as text, or why there is none.
+async fn ask_director(
+    at: SocketAddr,
+    issuer: &[u8],
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+) -> Result<String, String> {
+    use quinn::rustls;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(issuer.to_vec())).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(certificate)],
+            quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![director::alpn()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(std::sync::Arc::new(tls))
+        .map_err(|error| error.to_string())?;
+    let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+    let config = quinn::ClientConfig::new(std::sync::Arc::new(crypto));
+    let connection = endpoint
+        .connect_with(config, at, "d1.director.relay-net")
+        .map_err(|error| error.to_string())?
+        .await
+        .map_err(|error| error.to_string())?;
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
+    send.write_all(b"relay").await.map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    let answer = recv.read_to_end(8192).await.map_err(|e| e.to_string())?;
+    connection.close(0u32.into(), b"");
+    String::from_utf8(answer).map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn the_relay_reports_its_state_to_the_directors() {
+    // A core relay with --director: the director sends askers to it, by the
+    // name in its certificate and at the address it announced.
+    use device_auth::ServerRole;
+    use quinn::rustls::pki_types::PrivateKeyDer;
+    run(async {
+        let dir = temporary("reporting");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        // The director, in this process.
+        let director_name = "d1.director.relay-net".to_string();
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::Director, "d1", &[director_name], 1)
+            .unwrap();
+        let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+        let config = director::server_config(
+            &credentials,
+            CertificateDer::from(issuer.der().to_vec()),
+            CertificateDer::from(factory.der().to_vec()),
+        )
+        .unwrap();
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let at = endpoint.local_addr().unwrap();
+        let director = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            factory.der(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits::default(),
+        )
+        .unwrap();
+        spawn_local(director.serve(endpoint));
+        // The relay, as a program.
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(key) = key else {
+            panic!("not PKCS#8")
+        };
+        let issuer_file = file("issuer.der", issuer.der());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+            .arg("--cert")
+            .arg(file("r1.der", &certificate))
+            .arg("--key")
+            .arg(file("r1.key", key.secret_pkcs8_der()))
+            .arg("--device-issuer")
+            .arg(&issuer_file)
+            .args(["--director", &format!("d1={at}")])
+            .arg("--director-trust")
+            .arg(&issuer_file)
+            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+            .args(["--state-every", "1"])
+            .stderr(Stdio::null());
+        let _program = launch(command).await;
+        // An enrolled asker is sent to it.
+        let (asker, asker_key) = issuer
+            .server_certificate(ServerRole::Relay, "l3", &[], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(asker_key) = asker_key else {
+            panic!("not PKCS#8")
+        };
+        let answer = within(async {
+            loop {
+                let asked = ask_director(
+                    at,
+                    issuer.der(),
+                    asker.to_vec(),
+                    asker_key.secret_pkcs8_der().to_vec(),
+                )
+                .await;
+                if let Ok(answer) = asked {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            answer.contains("\"name\":\"r1.core-relay.relay-net\""),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("\"address\":\"203.0.113.9:17443\""),
+            "{answer}"
+        );
+    })
+    .await;
+}
+
+#[test]
+fn a_relay_reports_to_directors_only_with_its_region_and_addresses() {
+    // Without them the director could send nobody to it.
+    for (leave_out, said) in [("--region", "--region"), ("--announce", "--announce")] {
+        let mut arguments = vec![
+            "--network",
+            device_auth::DEFAULT_NETWORK,
+            "--name",
+            "r1",
+            "--director",
+            "d1=127.0.0.1:9",
+            "--region",
+            "here",
+            "--announce",
+            "203.0.113.9:17443",
+        ];
+        let at = arguments
+            .iter()
+            .position(|word| *word == leave_out)
+            .unwrap();
+        arguments.drain(at..at + 2);
+        let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(said), "{leave_out}: {error}");
+    }
+}
