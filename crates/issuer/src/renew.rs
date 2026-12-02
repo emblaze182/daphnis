@@ -120,11 +120,11 @@ pub async fn serve_renewals(
                 let reply = match name_of(&namespace) {
                     Some(name) => match renew(&enrollment, &name, request, &place) {
                         Ok(issued) => {
-                            eprintln!("renewed {} through {place}", issued.name);
+                            moqt_quic::esay!("renewed {} through {place}", issued.name);
                             [&[0u8][..], &issued.certificate].concat()
                         }
                         Err(why) => {
-                            eprintln!("renewal of {name} through {place} refused: {why}");
+                            moqt_quic::esay!("renewal of {name} through {place} refused: {why}");
                             [&[1u8][..], why.as_bytes()].concat()
                         }
                     },
@@ -259,7 +259,7 @@ async fn watch_core(
                     // Every core, each on a connection of its own.
                     session.close(moqt::session_error::NO_ERROR, "watching every core");
                     let cores = usize::try_from(cores.min(255)).unwrap_or(255);
-                    eprintln!("{server_name} runs {cores} cores: watching each");
+                    moqt_quic::esay!("{server_name} runs {cores} cores: watching each");
                     for core in 0..cores {
                         spawn_local(watch_core(
                             enrollment.clone(),
@@ -272,12 +272,12 @@ async fn watch_core(
                     }
                     return;
                 }
-                eprintln!("watching for renewals at {at}");
+                moqt_quic::esay!("watching for renewals at {at}");
                 let ended =
                     serve_renewals(session, watch.clone(), enrollment.clone(), relay.clone()).await;
-                eprintln!("renewals at {at} ended: {ended:?}");
+                moqt_quic::esay!("renewals at {at} ended: {ended:?}");
             }
-            Err(why) => eprintln!("cannot reach {at} at {address}: {why}"),
+            Err(why) => moqt_quic::esay!("cannot reach {at} at {address}: {why}"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

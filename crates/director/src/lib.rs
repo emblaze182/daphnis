@@ -29,6 +29,10 @@
 //! the failovers. Relays registering, their round-trip times and load
 //! come later.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use quinn::rustls;
 use quinn::rustls::pki_types::CertificateDer;
 use std::cell::{Cell, RefCell};
@@ -387,7 +391,7 @@ impl Director {
                 moqt_quic::gate::Admit::Yes => {}
                 moqt_quic::gate::Admit::AddressFull { first } => {
                     if first {
-                        eprintln!(
+                        moqt_quic::esay!(
                             "director: {from} is at its limit of {} a minute",
                             self.limits.per_address
                         );
@@ -397,7 +401,7 @@ impl Director {
                 }
                 moqt_quic::gate::Admit::TotalFull { report } => {
                     if report {
-                        eprintln!(
+                        moqt_quic::esay!(
                             "director: at its limit of {} connections a second",
                             self.limits.per_second
                         );

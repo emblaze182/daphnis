@@ -1,0 +1,2 @@
+# Tests may print; the programs may not (see moqt_quic::say!).
+allow-print-in-tests = true

@@ -33,6 +33,10 @@
 //! certificate names `--enroll-name`, as `--name`, when the `--cert` file
 //! is not there yet.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use director::{Director, Plan};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
@@ -129,7 +133,7 @@ fn main() -> Result<(), Failure> {
                 &certificate_der,
                 &key_der,
             )?;
-            println!("enrolled with a code as {common_name}");
+            moqt_quic::say!("enrolled with a code as {common_name}");
         }
     }
     let certificate = read(Some(certificate_file.clone()), "--cert")?;
@@ -159,7 +163,7 @@ fn main() -> Result<(), Failure> {
     let plan_file = plan_file.ok_or("--plan FILE is needed")?;
     let plan_text = std::fs::read_to_string(&plan_file)?;
     let plan = Plan::read(&plan_text).map_err(|why| format!("{}: {why}", plan_file.display()))?;
-    println!(
+    moqt_quic::say!(
         "plan: {} relays in {} regions, {} directors, enrollment {}",
         plan.relays.len(),
         plan.regions.len(),
@@ -178,7 +182,7 @@ fn main() -> Result<(), Failure> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
         let endpoint = quinn::Endpoint::server(config, listen)?;
-        println!("director listening on {}", endpoint.local_addr()?);
+        moqt_quic::say!("director listening on {}", endpoint.local_addr()?);
         let director = Director::new(plan, &factory, moqt_quic::Clock::Kernel, limits)?;
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         tokio::task::spawn_local(director.clone().serve(endpoint.clone()));
@@ -189,9 +193,10 @@ fn main() -> Result<(), Failure> {
             reload,
         ));
         if let Some(renewal) = renewing {
-            println!(
+            moqt_quic::say!(
                 "renewing the certificate over MoQT through {} at {}",
-                renewal.server_name, renewal.to
+                renewal.server_name,
+                renewal.to
             );
             tokio::task::spawn_local(moqt_location::renewal::keep_renewed(renewal));
         }
@@ -212,16 +217,16 @@ fn main() -> Result<(), Failure> {
             }
             match Plan::read(&text) {
                 Ok(plan) => {
-                    println!("plan: {} relays", plan.relays.len());
+                    moqt_quic::say!("plan: {} relays", plan.relays.len());
                     director.set_plan(plan);
                 }
-                Err(why) => println!("plan not changed: {why}"),
+                Err(why) => moqt_quic::say!("plan not changed: {why}"),
             }
             last = text;
         }
         endpoint.close(0u32.into(), b"director stopping");
         endpoint.wait_idle().await;
-        println!("director stopped");
+        moqt_quic::say!("director stopped");
         Ok::<(), Failure>(())
     })
 }

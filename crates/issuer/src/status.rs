@@ -219,7 +219,7 @@ pub fn log_given(dir: &Path, kind: &str, name: &str, place: &str, ends: i64) {
 
 /// Raises an alert: on the console, and in `alerts.log` for `status`.
 pub fn alert(dir: &Path, text: &str) {
-    eprintln!("ALERT: {text}");
+    moqt_quic::esay!("ALERT: {text}");
     let line = format!(
         "{} {text}\n",
         time::OffsetDateTime::now_utc().unix_timestamp()

@@ -26,6 +26,10 @@
 //! regions. Device identities are taken as the device sends them; once the
 //! relay checks the PSK the verified identity takes their place.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod directory;
 pub mod enroll;
 pub mod envelope;
@@ -95,7 +99,7 @@ pub async fn push_to(
             });
             tokio::select! {
                 ended = &mut pushing => {
-                    eprintln!("location server {address}: push ended: {ended:?}");
+                    moqt_quic::esay!("location server {address}: push ended: {ended:?}");
                 }
                 Ok(_) = session.goaway_received() => {
                     // A GOAWAY names no other server here: the same one.

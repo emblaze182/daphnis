@@ -19,7 +19,7 @@ again by the relays as they connect.
 | `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
 | `--cert FILE`, `--key FILE` | | Its certificate and PKCS#8 key, DER. Give these or `--self-signed` |
 | `--max-waiting N` | `10000` | Most lookups one asker may have waiting at once |
-| `--stats SECONDS` | `10` | How often its figures are printed |
+| `--stats SECONDS` | `10` | How often its figures are printed. If its output goes away, as when the program reading its log ends, the server goes on without it |
 | `--issuer FILE` | off | Checks roles in certificates against this issuer (DER) |
 | `--reload SECONDS` | `10` | How often the `--cert` file is checked for a renewed certificate |
 | `--expiry-margin SECONDS` | `600` | Connections on an old certificate are moved no later than this before it ends |

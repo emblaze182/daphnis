@@ -16,6 +16,10 @@
 //! recognised but not decoded, so a session can refuse them with
 //! NOT_SUPPORTED instead of closing.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod codec;
 pub mod data;
 pub mod message;

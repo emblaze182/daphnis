@@ -21,6 +21,10 @@
 //! other name is a device's; the issuer never gives a device a name that
 //! ends in the network's name (`relay-net` unless set, `set_network`).
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod pki;
 
 use quinn::rustls::pki_types::CertificateDer;

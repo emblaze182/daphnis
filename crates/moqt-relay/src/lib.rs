@@ -155,6 +155,10 @@
 //! - An AbsoluteRange filter is refused; other filters are taken as "from
 //!   now", since there is no cache to serve earlier objects from.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod cores;
 pub mod discovery;
 mod fetch;

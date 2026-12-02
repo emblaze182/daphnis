@@ -18,7 +18,7 @@ pub fn install(survives: impl Fn(Option<&str>) -> bool + Send + Sync + 'static) 
     std::panic::set_hook(Box::new(move |info| {
         usual(info);
         if !survives(std::thread::current().name()) {
-            eprintln!("a panic: the program ends");
+            crate::esay!("a panic: the program ends");
             std::process::abort();
         }
     }));

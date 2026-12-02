@@ -220,7 +220,11 @@
 //! the relay's clock a device's connect count may be, 600 s by
 //! default.
 
-use moqt_quic::{server_config_from, transport};
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+use moqt_quic::{say, server_config_from, transport};
 use moqt_relay::rules::{RelayScopes, Rules};
 use moqt_relay::{Drain, Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -230,16 +234,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
-
-/// Writes a line to stdout as `println!` does, and goes on when stdout is
-/// gone, where `println!` panics: a log reader that ended must not end the
-/// relay.
-macro_rules! say {
-    ($($line:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($line)*);
-    }};
-}
 
 /// Where the panic hook tells which core panicked, set when the other
 /// cores can drain.

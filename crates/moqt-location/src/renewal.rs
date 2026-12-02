@@ -191,10 +191,12 @@ pub async fn keep_renewed(renewal: Renewal) {
         tokio::time::sleep_until(due).await;
         match renew_once(&renewal).await {
             Ok(not_after) => {
-                println!("certificate renewed over MoQT, valid until {not_after} (Unix seconds)");
+                moqt_quic::say!(
+                    "certificate renewed over MoQT, valid until {not_after} (Unix seconds)"
+                );
             }
             Err(why) => {
-                println!("certificate not renewed: {why}");
+                moqt_quic::say!("certificate not renewed: {why}");
                 tokio::time::sleep(crate::jitter(renewal.retry)).await;
             }
         }
@@ -415,13 +417,13 @@ pub async fn take_renewed_files(
                 CertificateDer::from(certificate),
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
             ) {
-                Ok(()) => println!(
+                Ok(()) => moqt_quic::say!(
                     "certificate renewed, valid until {} (Unix seconds)",
                     credentials.not_after()
                 ),
-                Err(error) => println!("certificate not changed: {error}"),
+                Err(error) => moqt_quic::say!("certificate not changed: {error}"),
             },
-            Err(error) => println!("certificate not changed: {error}"),
+            Err(error) => moqt_quic::say!("certificate not changed: {error}"),
         }
     })
     .await

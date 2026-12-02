@@ -242,3 +242,32 @@ async fn a_panic_ends_the_location_server_at_once() {
     // By the panic hook's SIGABRT, not by the signal that asked.
     assert_eq!(status.signal(), Some(6), "{status}");
 }
+
+#[tokio::test]
+async fn the_location_server_goes_on_when_its_output_is_gone() {
+    // A log reader that ends closes the server's stdout, and its next
+    // figures find nobody to read them. That must not end it.
+    let file = std::env::temp_dir().join(format!("location-gone-{}.der", std::process::id()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--lookup-listen", "127.0.0.1:0"])
+        .args(["--stats", "1", "--self-signed"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The reader ends with this statement, and stdout with it.
+    let started = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("lookups on"));
+    assert!(started);
+    // Two periods of figures written to nobody.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&file);
+    assert!(alive, "the location server ended");
+}

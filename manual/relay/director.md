@@ -49,7 +49,8 @@ connection lasts one answer, so none outlives a certificate.
 It prints `director listening on ADDRESS`, one line about the plan, and
 `plan: N relays` whenever a changed plan is taken. A plan with a mistake
 is not taken: it prints `plan not changed: line N: ...` and keeps the
-one it has.
+one it has. If its output goes away, as when the program reading its log
+ends, the director goes on without it.
 
 Give the director a time service, such as chrony or systemd-timesyncd:
 it puts its clock in every answer only while the kernel says the clock

@@ -17,6 +17,13 @@
 
 There is no database. Everything the issuer keeps is in these files.
 
+## Its output
+
+The service notes every certificate it gives and every refusal on
+stderr. If that output goes away, as when the program reading its log
+ends, it goes on without it. The commands below fail instead when they
+cannot write their output.
+
 ## Checking with status
 
 ```sh

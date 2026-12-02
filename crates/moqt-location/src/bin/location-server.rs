@@ -53,6 +53,10 @@
 //! whose certificate names `--enroll-name`, as `--name`, when the `--cert`
 //! file is not there yet. It needs `--issuer`.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use moqt_location::LocationServer;
 use moqt_quic::{server_config_from, transport, Credentials};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -149,7 +153,7 @@ fn main() -> Result<(), Failure> {
                 &certificate_der,
                 &key_der,
             )?;
-            println!("enrolled with a code as {common_name}");
+            moqt_quic::say!("enrolled with a code as {common_name}");
         }
     }
 
@@ -198,9 +202,9 @@ fn main() -> Result<(), Failure> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let endpoint = Endpoint::server(config, listen)?;
-        println!("location-server listening on {}", endpoint.local_addr()?);
+        moqt_quic::say!("location-server listening on {}", endpoint.local_addr()?);
         let lookups = Endpoint::server(lookup_config, lookup_listen)?;
-        println!("location-server lookups on {}", lookups.local_addr()?);
+        moqt_quic::say!("location-server lookups on {}", lookups.local_addr()?);
         let server = match issuer {
             Some(_) => LocationServer::checking(),
             None => LocationServer::new(),
@@ -226,16 +230,17 @@ fn main() -> Result<(), Failure> {
             ));
         }
         if let Some(renewal) = renewing {
-            println!(
+            moqt_quic::say!(
                 "renewing the certificate over MoQT through {} at {}",
-                renewal.server_name, renewal.to
+                renewal.server_name,
+                renewal.to
             );
             tokio::task::spawn_local(moqt_location::renewal::keep_renewed(renewal));
         }
         let mut tick = tokio::time::interval(Duration::from_secs(stats.max(1)));
         loop {
             tick.tick().await;
-            println!(
+            moqt_quic::say!(
                 "{:?} reconnects={} moved={} closed_at_expiry={}",
                 server.stats(),
                 server.reconnects(),

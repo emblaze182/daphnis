@@ -301,3 +301,76 @@ fn connections_beyond_the_limits_are_refused_before_the_handshake() {
         assert!(refused.contains("refused"), "{refused}");
     });
 }
+
+#[test]
+fn the_director_goes_on_when_its_output_is_gone() {
+    // A log reader that ends closes the director's stdout, and the line it
+    // writes for a changed plan finds nobody to read it. That must not end
+    // the director.
+    use std::io::{BufRead, BufReader};
+    let dir = std::env::temp_dir().join(format!("director-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let factory = Authority::new("test factory CA", 30).unwrap();
+    let issuer = Authority::new("test issuer", 20).unwrap();
+    let (certificate, key) = issuer
+        .server_certificate(
+            device_auth::ServerRole::Director,
+            "d1",
+            &["localhost".to_string()],
+            1,
+        )
+        .unwrap();
+    let PrivateKeyDer::Pkcs8(key) = key else {
+        panic!("not PKCS#8")
+    };
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let plan = file("plan.txt", PLAN.as_bytes());
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_director"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--reload", "1"])
+        .args(["--cert", &file("director.der", &certificate)])
+        .args(["--key", &file("director.key", key.secret_pkcs8_der())])
+        .args(["--issuer", &file("issuer.der", issuer.der())])
+        .args(["--factory", &file("factory.der", factory.der())])
+        .args(["--plan", &plan])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The reader ends with this statement, and stdout with it.
+    let said = BufReader::new(program.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            line.strip_prefix("director listening on ")
+                .map(str::to_string)
+        });
+    let address: SocketAddr = said.expect("the director said nothing").parse().unwrap();
+    let more = "    relay c3.core-relay.relay-net eu-central 203.0.113.12:17443\n";
+    std::fs::write(&plan, format!("{PLAN}{more}")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let alive = program.try_wait().unwrap().is_none();
+    let fixture = Fixture {
+        factory,
+        issuer,
+        address,
+    };
+    run(async {
+        if alive {
+            let born = fixture
+                .factory
+                .birth_certificate("0000000000a1", None, 30)
+                .unwrap();
+            ask(&fixture, Some(born)).await.unwrap();
+        }
+    });
+    let _ = program.kill();
+    let _ = program.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(alive, "the director ended");
+}

@@ -17,6 +17,10 @@
 //! incoming unidirectional streams. Everything else runs in the caller's
 //! tasks.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod config;
 mod credentials;
 mod fetch;
@@ -24,6 +28,7 @@ pub mod gate;
 pub mod panics;
 mod receive_buffer;
 mod request;
+mod say;
 pub mod shared_port;
 mod stream;
 

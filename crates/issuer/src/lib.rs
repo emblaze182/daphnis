@@ -23,6 +23,10 @@
 //! at every core relay of its region (`serve_renewals`);
 //! `renew_over` is the requester's side.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod renew;
 pub mod status;
 pub use renew::{name_of, renew_over, serve_renewals, watch_relay, RELAY_NAMESPACE};
@@ -326,7 +330,7 @@ impl Enrollment {
             moqt_quic::gate::Admit::Yes => true,
             moqt_quic::gate::Admit::AddressFull { first } => {
                 if first {
-                    eprintln!(
+                    moqt_quic::esay!(
                         "enrollment door: {from} is at its limit of {} a minute",
                         self.rules.door_per_address
                     );
@@ -1077,7 +1081,7 @@ pub async fn serve(endpoint: quinn::Endpoint, enrollment: Arc<Enrollment>) {
             let from = incoming.remote_address();
             match incoming.await {
                 Ok(connection) => answer(&enrollment, connection).await,
-                Err(error) => eprintln!("enrollment handshake from {from} failed: {error}"),
+                Err(error) => moqt_quic::esay!("enrollment handshake from {from} failed: {error}"),
             }
         });
     }
@@ -1100,13 +1104,13 @@ async fn answer(enrollment: &Enrollment, connection: quinn::Connection) {
     let place = from.ip().to_string();
     let reply = match door(enrollment, shown.as_deref(), &request, &place) {
         Ok((what, answer)) => {
-            eprintln!("{what} from {from}");
+            moqt_quic::esay!("{what} from {from}");
             let mut reply = vec![0u8];
             reply.extend(answer);
             reply
         }
         Err(why) => {
-            eprintln!("enrollment from {from} refused: {why}");
+            moqt_quic::esay!("enrollment from {from} refused: {why}");
             let mut reply = vec![1u8];
             reply.extend(why.as_bytes());
             reply

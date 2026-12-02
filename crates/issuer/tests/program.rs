@@ -354,3 +354,64 @@ fn the_door_listens_on_the_one_port_by_default() {
     assert!(said.contains(&format!("]:{}", device_auth::PORT)), "{said}");
     assert_eq!(device_auth::PORT, 17443);
 }
+
+#[test]
+fn the_issuer_service_goes_on_when_its_output_is_gone() {
+    // A log reader that ends closes the service's stderr, where it notes
+    // every enrollment and every failed handshake; the next note finds
+    // nobody to read it. That must not end the service.
+    use std::io::{BufRead, BufReader};
+    let dir = std::env::temp_dir().join(format!("issuer-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("issuer")).unwrap();
+    let network = ["--network", device_auth::DEFAULT_NETWORK];
+    let dir_of = |path: &str| dir.join(path).to_string_lossy().into_owned();
+    let factory = Command::new(env!("CARGO_BIN_EXE_issuer"))
+        .args(["birth", "--factory-dir", &dir_of("factory")])
+        .args(network)
+        .output()
+        .unwrap();
+    assert!(
+        factory.status.success(),
+        "{}",
+        String::from_utf8_lossy(&factory.stderr)
+    );
+    let at: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut serving = Command::new(env!("CARGO_BIN_EXE_issuer"))
+        .args(["serve", "--dir", &dir_of("issuer")])
+        .args(["--factory", &dir_of("factory/factory.der")])
+        .args(["--listen", &at.to_string(), "--host", "localhost"])
+        .args(network)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The reader ends with this statement, and stderr with it.
+    let listening = BufReader::new(serving.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("enrollment on udp"));
+    assert!(listening);
+    // A handshake that fails, which the service notes: this client trusts
+    // nothing.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let config = moqt_quic::client_config(
+            quinn::rustls::RootCertStore::empty(),
+            moqt_quic::transport(4, 4, std::time::Duration::from_secs(5), None).unwrap(),
+        )
+        .unwrap();
+        let endpoint = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+        let connecting = endpoint.connect_with(config, at, "localhost").unwrap();
+        assert!(connecting.await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    });
+    let alive = serving.try_wait().unwrap().is_none();
+    let _ = serving.kill();
+    let _ = serving.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(alive, "the issuer service ended");
+}

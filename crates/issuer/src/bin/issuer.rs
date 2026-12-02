@@ -119,7 +119,12 @@
 //! `--force` makes it again, for the same board on purpose. A unique ID
 //! after the serial goes into the certificate's serialNumber.
 
+// Output goes through `moqt_quic::say!` and `esay!`, which go on when
+// nobody reads it any more.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use issuer::{serial_ok, write_private, Authority, Enrollment, Rules};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -207,7 +212,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
     }
     tokio::task::LocalSet::new().block_on(&runtime, async move {
         let endpoint = quinn::Endpoint::server(config, listen)?;
-        eprintln!("enrollment on udp {listen}, birth certificates only");
+        moqt_quic::esay!("enrollment on udp {listen}, birth certificates only");
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         for (relay, address) in relays {
             let (enrollment, watch, name) = (enrollment.clone(), watch.clone(), name.clone());
@@ -270,10 +275,11 @@ fn birth(args: &[String]) -> Result<(), Failure> {
             factory.birth_certificate(&serial, unique_id.as_deref(), BIRTH_YEARS)?;
         std::fs::write(&certificate_path, &certificate)?;
         write_private(&key_path(&dir, &serial), &key)?;
-        println!(
+        writeln!(
+            std::io::stdout(),
             "birth certificate for {serial}: {}",
             certificate_path.display()
-        );
+        )?;
     }
     Ok(())
 }
@@ -337,11 +343,12 @@ fn relay(args: &[String]) -> Result<(), Failure> {
     let certificate_path = out.join(format!("{name}.der"));
     write_private(&key_path(&out, &name), &key)?;
     std::fs::write(&certificate_path, &certificate)?;
-    println!(
+    writeln!(
+        std::io::stdout(),
         "certificate for {}: {}",
         device_auth::server_name(role, &name),
         certificate_path.display()
-    );
+    )?;
     Ok(())
 }
 
@@ -398,11 +405,12 @@ fn provisioner(args: &[String]) -> Result<(), Failure> {
         "the PKI tool",
         ends,
     );
-    println!(
+    writeln!(
+        std::io::stdout(),
         "provisioner {}: {}",
         device_auth::server_name(device_auth::ServerRole::Provisioner, &name),
         certificate_path.display()
-    );
+    )?;
     Ok(())
 }
 
@@ -436,7 +444,7 @@ fn code(args: &[String]) -> Result<(), Failure> {
         role,
         &name,
     ))?;
-    println!("{code}");
+    writeln!(std::io::stdout(), "{code}")?;
     Ok(())
 }
 
@@ -469,7 +477,7 @@ fn status(args: &[String]) -> Result<(), Failure> {
     let all = found.get("--all").is_some_and(|all| all == "yes");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let report = issuer::status::report(&dir, now, &settings)?;
-    print!("{}", report.render(now, all));
+    write!(std::io::stdout(), "{}", report.render(now, all))?;
     if report.problems() > 0 {
         std::process::exit(2);
     }
@@ -486,15 +494,16 @@ fn block(args: &[String]) -> Result<(), Failure> {
         settings.birth_name = template.clone();
     }
     if !issuer::status::block(&dir, name, &reason)? {
-        println!("{name} is blocked already");
+        writeln!(std::io::stdout(), "{name} is blocked already")?;
         return Ok(());
     }
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let report = issuer::status::report(&dir, now, &settings)?;
-    print!(
+    write!(
+        std::io::stdout(),
         "{}",
         issuer::status::blocked_means(&report, name, &settings, now)
-    );
+    )?;
     Ok(())
 }
 
@@ -518,7 +527,10 @@ fn renew(args: &[String]) -> Result<(), Failure> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let force = found.get("--force").is_some_and(|force| force == "yes");
     if now < due && !force {
-        println!("not due: renews from {due} (Unix seconds), a third of its life");
+        writeln!(
+            std::io::stdout(),
+            "not due: renews from {due} (Unix seconds), a third of its life"
+        )?;
         return Ok(());
     }
     let mut roots = quinn::rustls::RootCertStore::empty();
@@ -548,6 +560,9 @@ fn renew(args: &[String]) -> Result<(), Failure> {
     write_private(&key_file, &key.serialize_der())?;
     std::fs::write(&cert_file, &certificate)?;
     let ends = device_auth::validity(&certificate).map_or(0, |(_, ends)| ends);
-    println!("renewed {name}, valid until {ends} (Unix seconds)");
+    writeln!(
+        std::io::stdout(),
+        "renewed {name}, valid until {ends} (Unix seconds)"
+    )?;
     Ok(())
 }
