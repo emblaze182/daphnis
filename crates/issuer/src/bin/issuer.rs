@@ -1,6 +1,6 @@
 //! The certificate issuer.
 //!
-//! Usage: issuer serve --network NAME --dir DIR --factory FILE
+//! Usage: issuer serve [-f FILE] --network NAME --dir DIR --factory FILE
 //!                     [--listen ADDRESS] [--name NAME] [--host HOST ...]
 //!                     [--relay NAME=ADDRESS ... --watch PREFIX ...]
 //!                     [--birth-name TEMPLATE] [--days N]
@@ -163,12 +163,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
     let mut rules = Rules::default();
     let mut relays: Vec<(String, SocketAddr)> = Vec::new();
     let mut watch: Vec<moqt::Namespace> = Vec::new();
-    let mut args = args.iter();
-    while let Some(option) = args.next() {
-        let value = args
-            .next()
-            .ok_or_else(|| format!("{option} needs a value"))?;
-        match option.as_str() {
+    let arguments = moqt_quic::options::arguments(args.iter().cloned())?;
+    moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
+        match option {
             "--dir" => dir = Some(PathBuf::from(value)),
             "--factory" => factory = Some(PathBuf::from(value)),
             "--listen" => listen = value.parse()?,
@@ -191,7 +188,8 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             "--watch" => watch.push(moqt::Namespace::new(value.split('/'))),
             _ => return Err(format!("unknown option {option}").into()),
         }
-    }
+        Ok(())
+    })?;
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
     }

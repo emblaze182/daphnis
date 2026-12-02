@@ -21,6 +21,7 @@ director --network relay-net \
 
 | Option | Default | What it does |
 |---|---|---|
+| `-f FILE` | | Its options from a TOML file, as for the relay ([A configuration file](relay-options.md#a-configuration-file)) |
 | `--network NAME` | required | The network's name, the same for every program |
 | `--listen ADDRESS` | `[::]:17443` | Where askers connect (QUIC, UDP) |
 | `--cert FILE` | required | The director's certificate, DER, named `<name>.director.<network>` |

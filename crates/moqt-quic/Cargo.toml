@@ -15,6 +15,8 @@ device-auth = { path = "../device-auth" }
 getrandom = "0.2"
 moqt = { path = "../moqt" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+# The configuration file given with -f.
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 # Signals: a test asks a program for a panic.
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 

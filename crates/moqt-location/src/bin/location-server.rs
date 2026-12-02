@@ -3,7 +3,7 @@
 //! list of relays: any relay that connects and pushes its track is known
 //! by the name in it, for as long as its session lasts.
 //!
-//! Usage: location-server --network NAME
+//! Usage: location-server [-f FILE] --network NAME
 //!                        [--listen ADDRESS] [--lookup-listen ADDRESS]
 //!                        [--self-signed FILE] [--cert FILE --key FILE]
 //!                        [--max-waiting N] [--stats SECONDS]
@@ -88,10 +88,9 @@ fn main() -> Result<(), Failure> {
     let mut enroll_at: Option<SocketAddr> = None;
     let mut enroll_name = None;
     let mut name = None;
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    for pair in arguments.chunks(2) {
-        let value = pair.get(1).ok_or("missing value")?;
-        match pair[0].as_str() {
+    let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
+    moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
+        match option {
             "--listen" => listen = value.parse()?,
             "--network" => {
                 device_auth::set_network(value)?;
@@ -116,7 +115,8 @@ fn main() -> Result<(), Failure> {
             "--name" => name = Some(value.clone()),
             other => return Err(format!("unknown option {other}").into()),
         }
-    }
+        Ok(())
+    })?;
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
     }

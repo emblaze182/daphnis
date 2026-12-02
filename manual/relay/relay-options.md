@@ -4,6 +4,51 @@
 
 Times are in seconds unless the option says otherwise.
 
+## A configuration file
+
+Every option can also be given in a file, with `-f FILE`:
+
+```sh
+moqt-relay -f /etc/daphnis/c1.toml
+```
+
+The file is TOML. Each key is an option without its `--`. Text goes in
+quotes, numbers stand bare, and an option given more than once is a list:
+
+```toml
+# c1, a core relay
+network = "relay-net"
+name    = "c1"
+listen  = "[::]:17443"
+cores   = 4
+
+cert          = "/etc/daphnis/c1.der"
+key           = "/etc/daphnis/c1.key.der"
+device-issuer = "/etc/daphnis/issuer.der"
+
+# Location servers
+location-server      = "203.0.113.20:4460,203.0.113.21:4460"
+location-trust       = "/etc/daphnis/issuer.der"
+location-server-name = "ls1.location-server.relay-net"
+
+# Limits per session
+device-requests = 64
+device-streams  = 64
+
+# Firmware kept here once fetched
+cache       = ["fw/**"]
+cache-bytes = 67108864
+```
+
+- The file is read once, at start. The rules, the relay scopes and the
+  certificate are read again from their own files, as before.
+- An option on the command line wins over the file's. An option given
+  more than once, in the file and on the command line, adds up.
+- An option the relay does not know, a wrong value or a section
+  (`[name]`) is refused at start, with the file's name and the line.
+- The location server, the director and `issuer serve` take `-f` the
+  same way.
+
 ## Basics
 
 | Option | Default | What it does |

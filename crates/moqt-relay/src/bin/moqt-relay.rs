@@ -1,6 +1,6 @@
 //! The relay as a program, for the proof and the simulator.
 //!
-//! Usage: moqt-relay [--listen ADDRESS] [--self-signed FILE]
+//! Usage: moqt-relay [-f FILE] [--listen ADDRESS] [--self-signed FILE]
 //!                   [--cert FILE --key FILE] [--requests N]
 //!                   [--requests-start N] [--streams N]
 //!                   [--streams-start N]
@@ -28,6 +28,9 @@
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
 //!                   [--cache PATTERN ... [--cache-bytes N]] [--fetch-streams N]
 //!                   [--cores N] [--receive-buffer BYTES]
+//!
+//! `-f FILE` takes options from a TOML file before the command line's
+//! (`moqt_quic::options`): each key an option without its `--`.
 //!
 //! `--cores N` runs one relay per core, N of them, each on a
 //! thread of its own pinned to one CPU, all on the one `--listen` address
@@ -301,10 +304,9 @@ fn main() -> Result<(), Failure> {
     let mut enroll_name: Option<String> = None;
     let mut cores = 1usize;
     let mut receive_buffer = moqt_quic::RECEIVE_BUFFER;
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    for pair in arguments.chunks(2) {
-        let value = pair.get(1).ok_or("missing value")?;
-        match pair[0].as_str() {
+    let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
+    moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
+        match option {
             "--listen" => listen = value.parse()?,
             "--self-signed" => self_signed = Some(value.clone()),
             "--cert" => certificate_file = Some(value.clone()),
@@ -399,7 +401,8 @@ fn main() -> Result<(), Failure> {
             "--receive-buffer" => receive_buffer = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
-    }
+        Ok(())
+    })?;
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
     }

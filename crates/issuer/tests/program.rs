@@ -415,3 +415,52 @@ fn the_issuer_service_goes_on_when_its_output_is_gone() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(alive, "the issuer service ended");
 }
+
+#[test]
+fn the_issuer_service_takes_its_options_from_a_file() {
+    use std::io::{BufRead, BufReader};
+    let dir = std::env::temp_dir().join(format!("issuer-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("issuer")).unwrap();
+    let dir_of = |path: &str| dir.join(path).to_string_lossy().into_owned();
+    let factory = Command::new(env!("CARGO_BIN_EXE_issuer"))
+        .args(["birth", "--factory-dir", &dir_of("factory")])
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .output()
+        .unwrap();
+    assert!(
+        factory.status.success(),
+        "{}",
+        String::from_utf8_lossy(&factory.stderr)
+    );
+    let options = dir_of("issuer.toml");
+    std::fs::write(
+        &options,
+        format!(
+            "network = \"{}\"\n\
+             dir     = \"{}\"\n\
+             factory = \"{}\"\n\
+             listen  = \"127.0.0.1:{}\"\n\
+             host    = [\"localhost\"]\n",
+            device_auth::DEFAULT_NETWORK,
+            dir_of("issuer"),
+            dir_of("factory/factory.der"),
+            free_port()
+        ),
+    )
+    .unwrap();
+    let mut serving = Command::new(env!("CARGO_BIN_EXE_issuer"))
+        .args(["serve", "-f", &options])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let listening = BufReader::new(serving.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("enrollment on udp"));
+    let _ = serving.kill();
+    let _ = serving.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(listening, "the issuer service did not start from its file");
+}

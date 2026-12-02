@@ -13,6 +13,7 @@ again by the relays as they connect.
 
 | Option | Default | What it does |
 |---|---|---|
+| `-f FILE` | | Its options from a TOML file, as for the relay ([A configuration file](relay-options.md#a-configuration-file)) |
 | `--network NAME` | required | The network's name, as for the relays |
 | `--listen ADDRESS` | `[::]:4460` | Where core relays push their devices |
 | `--lookup-listen ADDRESS` | `[::]:4461` | Where the SIP server and core relays ask where a device is. Same certificate |

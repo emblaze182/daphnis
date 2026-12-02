@@ -271,3 +271,38 @@ async fn the_location_server_goes_on_when_its_output_is_gone() {
     let _ = std::fs::remove_file(&file);
     assert!(alive, "the location server ended");
 }
+
+#[tokio::test]
+async fn the_location_server_takes_its_options_from_a_file() {
+    let base = std::env::temp_dir().join(format!("location-file-{}", std::process::id()));
+    let certificate = base.with_extension("der");
+    let file = base.with_extension("toml");
+    std::fs::write(
+        &file,
+        format!(
+            "network       = \"{}\"\n\
+             listen        = \"127.0.0.1:0\"\n\
+             lookup-listen = \"127.0.0.1:0\"\n\
+             self-signed   = \"{}\"\n",
+            device_auth::DEFAULT_NETWORK,
+            certificate.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
+        .arg("-f")
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("lookups on"));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&certificate);
+    let _ = std::fs::remove_file(&file);
+    assert!(started, "the location server did not start from its file");
+}

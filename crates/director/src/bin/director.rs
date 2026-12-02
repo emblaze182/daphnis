@@ -1,6 +1,6 @@
 //! The director as a program.
 //!
-//! Usage: director --network NAME --cert FILE --key FILE
+//! Usage: director [-f FILE] --network NAME --cert FILE --key FILE
 //!                 --issuer FILE --factory FILE --plan FILE
 //!                 [--listen ADDRESS] [--reload SECONDS]
 //!                 [--per-address N] [--per-second N]
@@ -61,13 +61,9 @@ fn main() -> Result<(), Failure> {
     let mut enroll_at: Option<SocketAddr> = None;
     let mut enroll_name = None;
     let mut name = None;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = args.iter();
-    while let Some(option) = args.next() {
-        let value = args
-            .next()
-            .ok_or_else(|| format!("{option} needs a value"))?;
-        match option.as_str() {
+    let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
+    moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
+        match option {
             "--network" => {
                 device_auth::set_network(value)?;
                 network_given = true;
@@ -90,7 +86,8 @@ fn main() -> Result<(), Failure> {
             "--name" => name = Some(value.clone()),
             _ => return Err(format!("unknown option {option}").into()),
         }
-    }
+        Ok(())
+    })?;
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
     }

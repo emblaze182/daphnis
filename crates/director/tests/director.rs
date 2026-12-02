@@ -374,3 +374,59 @@ fn the_director_goes_on_when_its_output_is_gone() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(alive, "the director ended");
 }
+
+#[test]
+fn the_director_takes_its_options_from_a_file() {
+    use std::io::{BufRead, BufReader};
+    let dir = std::env::temp_dir().join(format!("director-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let factory = Authority::new("test factory CA", 30).unwrap();
+    let issuer = Authority::new("test issuer", 20).unwrap();
+    let (certificate, key) = issuer
+        .server_certificate(
+            device_auth::ServerRole::Director,
+            "d1",
+            &["localhost".to_string()],
+            1,
+        )
+        .unwrap();
+    let PrivateKeyDer::Pkcs8(key) = key else {
+        panic!("not PKCS#8")
+    };
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let options = format!(
+        "network = \"{}\"\n\
+         listen  = \"127.0.0.1:0\"\n\
+         cert    = \"{}\"\n\
+         key     = \"{}\"\n\
+         issuer  = \"{}\"\n\
+         factory = \"{}\"\n\
+         plan    = \"{}\"\n",
+        device_auth::DEFAULT_NETWORK,
+        file("director.der", &certificate),
+        file("director.key", key.secret_pkcs8_der()),
+        file("issuer.der", issuer.der()),
+        file("factory.der", factory.der()),
+        file("plan.txt", PLAN.as_bytes()),
+    );
+    let options = file("director.toml", options.as_bytes());
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_director"))
+        .args(["-f", &options])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let listening = BufReader::new(program.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.starts_with("director listening on "));
+    let _ = program.kill();
+    let _ = program.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(listening, "the director did not start from its file");
+}

@@ -608,7 +608,7 @@ fn the_longest_call_is_an_option() {
         .unwrap();
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains("InvalidDigit"), "{said}");
+    assert!(said.contains("--longest-call: invalid digit"), "{said}");
 }
 
 /// Waits for a figures line of core `core` that shows `sessions` sessions.
@@ -1375,4 +1375,66 @@ async fn the_relay_goes_on_when_its_output_is_gone() {
         );
     })
     .await;
+}
+
+/// A file of its own in the temporary directory.
+fn temporary(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "moqt-relay-{}-{}-{name}",
+        std::process::id(),
+        STARTED.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+#[tokio::test]
+async fn the_relay_takes_its_options_from_a_file() {
+    // The file gives everything; the command line wins where both give an
+    // option.
+    run(async {
+        let certificate = temporary("relay.der");
+        let file = temporary("relay.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "# r1, for the test\n\
+                 network = \"{}\"\n\
+                 listen  = \"127.0.0.1:0\"\n\
+                 name    = \"r1\"\n\
+                 self-signed = \"{}\"\n\
+                 receive-buffer = 0\n",
+                device_auth::DEFAULT_NETWORK,
+                certificate.display()
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .arg("-f")
+            .arg(&file)
+            .args(["--receive-buffer", "4194304"])
+            .stderr(Stdio::null());
+        let mut program = launch(command).await;
+        program.certificate = std::fs::read(&certificate).unwrap();
+        let line = line_with(&mut program, "receive buffer: ").await;
+        assert_eq!(kilobytes(&line), 4096, "{line}");
+        let _device = device(&program, "xx/acme/1").await;
+        let _ = std::fs::remove_file(&certificate);
+        let _ = std::fs::remove_file(&file);
+    })
+    .await;
+}
+
+#[test]
+fn the_relay_refuses_a_wrong_option_in_its_file_with_its_line() {
+    let file = temporary("wrong.toml");
+    std::fs::write(&file, "network = \"relay-net\"\ncores = \"many\"\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .arg("-f")
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&file);
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("line 2"), "{said}");
 }

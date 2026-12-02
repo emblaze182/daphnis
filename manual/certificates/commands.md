@@ -11,6 +11,7 @@ Runs the door and the renewals.
 
 | Option | Default | What it does |
 |---|---|---|
+| `-f FILE` | | Its options from a TOML file, as for the relay ([A configuration file](../relay/relay-options.md#a-configuration-file)): `issuer serve -f issuer.toml` |
 | `--dir DIR` | required | The issuer's directory. The working issuer is made there on first start |
 | `--factory FILE` | required | The factory CA's certificate (DER). Its key stays offline |
 | `--listen ADDRESS` | `[::]:17443` | Where the door takes connections (QUIC) |

@@ -25,6 +25,7 @@ mod config;
 mod credentials;
 mod fetch;
 pub mod gate;
+pub mod options;
 pub mod panics;
 mod receive_buffer;
 mod request;
