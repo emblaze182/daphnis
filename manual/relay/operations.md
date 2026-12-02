@@ -18,6 +18,8 @@
 - When a file changes: the new count, or why the change was not taken
   (`rules not changed: …`).
 - At the end: `moqt-relay stopped`.
+- If its output goes away, as when the program reading its log ends,
+  the relay goes on without it.
 
 The location server prints its table's figures every `--stats` seconds
 (10).

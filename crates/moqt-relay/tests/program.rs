@@ -1321,3 +1321,58 @@ async fn a_receive_buffer_of_zero_keeps_the_kernels() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_relay_goes_on_when_its_output_is_gone() {
+    // A log reader that ends closes the relay's stdout, and the relay's
+    // next figures find nobody to read them. That must not end the relay.
+    run(async {
+        let file = std::env::temp_dir().join(format!(
+            "moqt-relay-{}-{}.der",
+            std::process::id(),
+            STARTED.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1", "--stats", "1"])
+            .arg("--self-signed")
+            .arg(&file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut listening = String::new();
+        // The reader ends with this statement, and stdout with it.
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut listening)
+            .unwrap();
+        let (_, lines) = mpsc::channel::<String>();
+        let mut program = Program {
+            address: listening
+                .trim()
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            certificate: std::fs::read(&file).unwrap(),
+            child,
+            lines,
+        };
+        let _ = std::fs::remove_file(&file);
+        // Two periods of figures written to nobody.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            program.child.try_wait().unwrap().is_none(),
+            "the relay ended"
+        );
+        let device = device(&program, "xx/acme/1").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(device.connection().close_reason().is_none());
+        assert!(
+            program.child.try_wait().unwrap().is_none(),
+            "the relay ended"
+        );
+    })
+    .await;
+}

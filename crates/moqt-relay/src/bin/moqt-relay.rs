@@ -231,6 +231,16 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// Writes a line to stdout as `println!` does, and goes on when stdout is
+/// gone, where `println!` panics: a log reader that ended must not end the
+/// relay.
+macro_rules! say {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($line)*);
+    }};
+}
+
 /// Where the panic hook tells which core panicked, set when the other
 /// cores can drain.
 static CORE_PANICS: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<usize>> =
@@ -500,7 +510,7 @@ fn main() -> Result<(), Failure> {
                 &certificate_der,
                 &key_der,
             )?;
-            println!(
+            say!(
                 "enrolled with a code as {}",
                 device_auth::server_name(role, name)
             );
@@ -713,7 +723,7 @@ fn main() -> Result<(), Failure> {
             socket,
             Arc::new(quinn::TokioRuntime),
         )?;
-        println!("moqt-relay listening on {}", endpoint.local_addr()?);
+        say!("moqt-relay listening on {}", endpoint.local_addr()?);
         say_receive_buffer(kept, receive_buffer);
         limits.requests_max = limits.requests_max.max(limits.requests_start);
         limits.streams_max = limits.streams_max.max(limits.streams_start);
@@ -755,7 +765,7 @@ fn main() -> Result<(), Failure> {
             roots.add(issuer.clone())?;
             let limits = transport(8, 8, Duration::from_secs(30), None)?;
             let config = moqt_quic::client_config_from(roots, limits, &credentials)?;
-            println!("renewing the certificate over MoQT through {server_name} at {to}");
+            say!("renewing the certificate over MoQT through {server_name} at {to}");
             tokio::task::spawn_local(moqt_relay::renewal::keep_renewed(
                 moqt_relay::renewal::Renewal {
                     credentials: credentials.clone(),
@@ -779,11 +789,11 @@ fn main() -> Result<(), Failure> {
             ));
         }
         if !cache.is_empty() {
-            println!("cache: {} patterns", cache.len());
+            say!("cache: {} patterns", cache.len());
             relay.set_cache(cache);
         }
         if let (Some(rules), Some(file)) = (rules, rules_file) {
-            println!("rules: {} rules", rules.len());
+            say!("rules: {} rules", rules.len());
             relay.set_rules(rules);
             let applying = relay.clone();
             tokio::task::spawn_local(moqt_location::renewal::watch_file(
@@ -794,17 +804,17 @@ fn main() -> Result<(), Failure> {
                         let count = rules.len();
                         let started = std::time::Instant::now();
                         let devices = applying.set_rules(rules);
-                        println!(
+                        say!(
                             "rules: {count} rules, {devices} devices updated in {:.2} ms",
                             started.elapsed().as_secs_f64() * 1e3
                         );
                     }
-                    Err(error) => println!("rules not changed: {error}"),
+                    Err(error) => say!("rules not changed: {error}"),
                 },
             ));
         }
         if let (Some(scopes), Some(file)) = (scopes, scopes_file) {
-            println!("relay scopes: {} relays narrowed", scopes.len());
+            say!("relay scopes: {} relays narrowed", scopes.len());
             relay.set_relay_scopes(scopes);
             let applying = relay.clone();
             tokio::task::spawn_local(moqt_location::renewal::watch_file(
@@ -814,9 +824,9 @@ fn main() -> Result<(), Failure> {
                     Ok(scopes) => {
                         let count = scopes.len();
                         let closed = applying.set_relay_scopes(scopes);
-                        println!("relay scopes: {count} relays narrowed, {closed} closed");
+                        say!("relay scopes: {count} relays narrowed, {closed} closed");
                     }
-                    Err(error) => println!("relay scopes not changed: {error}"),
+                    Err(error) => say!("relay scopes not changed: {error}"),
                 },
             ));
         }
@@ -875,7 +885,7 @@ fn main() -> Result<(), Failure> {
         }
         if !discovery.networks.is_empty() {
             relay.answer_discovery(&discovery, endpoint.local_addr()?.port())?;
-            println!("answering devices on {:?}", discovery.networks);
+            say!("answering devices on {:?}", discovery.networks);
         }
         if stats > 0 {
             let relay = relay.clone();
@@ -883,9 +893,9 @@ fn main() -> Result<(), Failure> {
                 let mut tick = tokio::time::interval(Duration::from_secs(stats));
                 loop {
                     tick.tick().await;
-                    println!("{:?}", relay.stats());
+                    say!("{:?}", relay.stats());
                     for link in relay.links() {
-                        println!("{link:?}");
+                        say!("{link:?}");
                     }
                 }
             });
@@ -900,7 +910,7 @@ fn main() -> Result<(), Failure> {
         let _ = serving.await;
         // Sessions closed, their last packets out, then the program ends.
         let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
-        println!("moqt-relay stopped");
+        say!("moqt-relay stopped");
         Ok(())
     })
 }
@@ -915,27 +925,27 @@ async fn stop_on_signal(relay: &Relay, drain: Option<Drain>) -> std::io::Result<
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {
-            println!("SIGINT: stopping");
+            say!("SIGINT: stopping");
             return Ok(());
         }
     }
     let Some(plan) = drain else {
-        println!("SIGTERM: stopping");
+        say!("SIGTERM: stopping");
         return Ok(());
     };
-    println!(
+    say!(
         "SIGTERM: draining to {} at {} a second, for at most {} s",
         String::from_utf8_lossy(&plan.elsewhere),
         plan.per_second,
         plan.within.as_secs()
     );
     tokio::select! {
-        drained = relay.drain(plan) => println!(
+        drained = relay.drain(plan) => say!(
             "drained: {} devices sent away, {} left, {} relays below with no other link; stopping",
             drained.devices, drained.left, drained.relays_below
         ),
-        _ = terminate.recv() => println!("SIGTERM again: stopping now"),
-        _ = interrupt.recv() => println!("SIGINT: stopping now"),
+        _ = terminate.recv() => say!("SIGTERM again: stopping now"),
+        _ = interrupt.recv() => say!("SIGINT: stopping now"),
     }
     Ok(())
 }
@@ -989,9 +999,9 @@ enum Report {
 /// Says what receive buffer the kernel gave the relay's sockets, and warns
 /// when it is short of the one asked for.
 fn say_receive_buffer(kept: usize, asked: usize) {
-    println!("receive buffer: {} KB", kept / 1024);
+    say!("receive buffer: {} KB", kept / 1024);
     if kept < asked {
-        println!(
+        say!(
             "warning: asked for a receive buffer of {} KB; a burst of devices may be \
              dropped. Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to \
              {asked} or more",
@@ -1059,7 +1069,7 @@ fn run_cores(
             roots.add(issuer.clone())?;
             let limits = transport(8, 8, Duration::from_secs(30), None)?;
             let server_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, name);
-            println!("renewing the certificate over MoQT through {server_name} at {own}");
+            say!("renewing the certificate over MoQT through {server_name} at {own}");
             Some(moqt_relay::renewal::Renewal {
                 credentials: start.credentials.clone(),
                 to: own,
@@ -1111,10 +1121,10 @@ fn run_cores(
     }
     drop(reporting);
     match cpus.first() {
-        Some(_) => println!("cores pinned to CPUs {cpus:?}"),
-        None => println!("cores not pinned"),
+        Some(_) => say!("cores pinned to CPUs {cpus:?}"),
+        None => say!("cores not pinned"),
     }
-    println!("moqt-relay on {cores} cores listening on {shared}");
+    say!("moqt-relay on {cores} cores listening on {shared}");
     say_receive_buffer(kept, receive_buffer);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1164,7 +1174,7 @@ fn run_cores(
     if panicked != NO_CORE && failed.is_none() {
         failed = Some(format!("core {panicked} panicked").into());
     }
-    println!("moqt-relay stopped");
+    say!("moqt-relay stopped");
     match failed {
         Some(error) => Err(error),
         None => Ok(()),
@@ -1203,7 +1213,7 @@ async fn stop_cores_on_signal(
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {
-            println!("SIGINT: stopping");
+            say!("SIGINT: stopping");
             return Ok(());
         }
         report = reports.recv() => return failure(report),
@@ -1213,14 +1223,14 @@ async fn stop_cores_on_signal(
         }
     }
     let Some(plan) = drain else {
-        println!("SIGTERM: stopping");
+        say!("SIGTERM: stopping");
         return Ok(());
     };
     let cause = match panicked {
         Some(core) => format!("core {core} panicked and is stopped: the other cores are"),
         None => "SIGTERM:".to_string(),
     };
-    println!(
+    say!(
         "{cause} draining to {} at {} a second, for at most {} s",
         String::from_utf8_lossy(&plan.elsewhere),
         plan.per_second,
@@ -1247,21 +1257,21 @@ async fn stop_cores_on_signal(
                 other => return failure(other),
             },
             Some(core) = panics.recv() => {
-                println!("core {core} panicked and is stopped: the other cores drain on");
+                say!("core {core} panicked and is stopped: the other cores drain on");
                 stop(core, &mut draining);
                 panicked = Some(core);
             }
             _ = terminate.recv() => {
-                println!("SIGTERM again: stopping now");
+                say!("SIGTERM again: stopping now");
                 return ended(panicked);
             }
             _ = interrupt.recv() => {
-                println!("SIGINT: stopping now");
+                say!("SIGINT: stopping now");
                 return ended(panicked);
             }
         }
     }
-    println!(
+    say!(
         "drained: {devices} devices sent away, {left} left, {relays_below} relays below with no other link; stopping"
     );
     ended(panicked)
@@ -1284,14 +1294,14 @@ impl Refusing {
     fn start(&self, core: usize) {
         let socket = match self.sockets[core].try_clone() {
             Ok(socket) => socket,
-            Err(error) => return println!("core {core} cannot refuse connections: {error}"),
+            Err(error) => return say!("core {core} cannot refuse connections: {error}"),
         };
         let (config, ended) = (self.config.clone(), self.ended[core].clone());
         tokio::task::spawn_local(async move {
             let until = tokio::time::Instant::now() + PANICKED_STOP;
             while !ended.load(Ordering::SeqCst) {
                 if tokio::time::Instant::now() >= until {
-                    return println!("core {core} did not end: its socket stays silent");
+                    return say!("core {core} did not end: its socket stays silent");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1302,9 +1312,9 @@ impl Refusing {
                 Arc::new(quinn::TokioRuntime),
             ) {
                 Ok(endpoint) => endpoint,
-                Err(error) => return println!("core {core} cannot refuse connections: {error}"),
+                Err(error) => return say!("core {core} cannot refuse connections: {error}"),
             };
-            println!("core {core} refuses new connections");
+            say!("core {core} refuses new connections");
             while let Some(incoming) = endpoint.accept().await {
                 incoming.refuse();
             }
@@ -1404,11 +1414,9 @@ fn run_core(
                     Ok(scopes) => {
                         let count = scopes.len();
                         let closed = applying.set_relay_scopes(scopes);
-                        println!(
-                            "core {core}: relay scopes: {count} relays narrowed, {closed} closed"
-                        );
+                        say!("core {core}: relay scopes: {count} relays narrowed, {closed} closed");
                     }
-                    Err(error) => println!("core {core}: relay scopes not changed: {error}"),
+                    Err(error) => say!("core {core}: relay scopes not changed: {error}"),
                 },
             ));
         }
@@ -1425,9 +1433,9 @@ fn run_core(
                     Ok(rules) => {
                         let count = rules.len();
                         let devices = applying.set_rules(rules);
-                        println!("core {core}: rules: {count} rules, {devices} devices updated");
+                        say!("core {core}: rules: {count} rules, {devices} devices updated");
                     }
-                    Err(error) => println!("core {core}: rules not changed: {error}"),
+                    Err(error) => say!("core {core}: rules not changed: {error}"),
                 },
             ));
         }
@@ -1437,7 +1445,7 @@ fn run_core(
                 let mut tick = tokio::time::interval(Duration::from_secs(start.stats));
                 loop {
                     tick.tick().await;
-                    println!("core {core}: {:?}", relay.stats());
+                    say!("core {core}: {:?}", relay.stats());
                 }
             });
         }
@@ -1509,7 +1517,7 @@ fn pin_to(cpu: usize) {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(cpu, &mut set);
         if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-            println!("CPU {cpu}: not pinned: {}", std::io::Error::last_os_error());
+            say!("CPU {cpu}: not pinned: {}", std::io::Error::last_os_error());
         }
     }
 }
