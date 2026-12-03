@@ -556,22 +556,19 @@ fn start_relays(
                 let runtime = runtime()?;
                 tokio::task::LocalSet::new().block_on(&runtime, async move {
                     let mut endpoint_config = EndpointConfig::default();
-                    let socket = match shared_socket {
-                        Some(socket) => {
-                            set_buffers(&socket, options.buffer)?;
-                            let cores = options.relays;
-                            endpoint_config
-                                .cid_generator(move || Box::new(CoreCids::new(index, cores)));
-                            socket
-                        }
-                        None => socket_at(address, options.buffer)?,
-                    };
-                    let endpoint = Endpoint::new(
-                        endpoint_config,
-                        Some(config),
-                        socket,
-                        Arc::new(TokioRuntime),
-                    )?;
+                    // A shared port's sockets take its runtime, as the relay's do.
+                    let (socket, sockets): (UdpSocket, Arc<dyn quinn::Runtime>) =
+                        match shared_socket {
+                            Some(socket) => {
+                                set_buffers(&socket, options.buffer)?;
+                                let cores = options.relays;
+                                endpoint_config
+                                    .cid_generator(move || Box::new(CoreCids::new(index, cores)));
+                                (socket, Arc::new(shared_port::Runtime))
+                            }
+                            None => (socket_at(address, options.buffer)?, Arc::new(TokioRuntime)),
+                        };
+                    let endpoint = Endpoint::new(endpoint_config, Some(config), socket, sockets)?;
                     let relay = Relay::new();
                     if let Some(above) = above {
                         let mut roots = RootCertStore::empty();

@@ -1457,7 +1457,7 @@ impl Refusing {
                 quinn::EndpointConfig::default(),
                 Some(config),
                 socket,
-                Arc::new(quinn::TokioRuntime),
+                Arc::new(moqt_quic::shared_port::Runtime),
             ) {
                 Ok(endpoint) => endpoint,
                 Err(error) => return say!("core {core} cannot refuse connections: {error}"),
@@ -1511,7 +1511,7 @@ fn run_core(
             endpoint_config,
             Some(start.config),
             socket,
-            std::sync::Arc::new(quinn::TokioRuntime),
+            std::sync::Arc::new(moqt_quic::shared_port::Runtime),
         )?;
         let relay = match (&start.name, start.checking) {
             (Some(name), true) => Relay::with_device_certificates(start.limits, name),

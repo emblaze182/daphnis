@@ -20,6 +20,14 @@
 //! A core's number in the connection ID tells an observer which core a
 //! connection is on, and nothing more: the rest of the ID is random, and
 //! so is the first byte among the values that name the same core.
+//!
+//! The kernel's UDP GRO is off on these sockets ([`Runtime`]). With it on,
+//! a network card's datagrams of one flow, the same addresses and ports,
+//! are joined into one before a socket is chosen, and the kernel program
+//! sees only the first one's connection ID: all of them go to its core. A
+//! peer that links to several cores from one socket, as a relay core does
+//! to the cores of another relay, sends such a flow, and the other cores'
+//! packets would reach a core that does not know them.
 
 use quinn::{ConnectionId, ConnectionIdGenerator};
 use std::net::{SocketAddr, UdpSocket};
@@ -87,6 +95,70 @@ pub fn to_core(config: &mut quinn::ClientConfig, core: usize) {
         bytes[0] = core as u8;
         ConnectionId::new(&bytes)
     }));
+}
+
+/// quinn's tokio runtime, for the sockets of a shared port: every socket
+/// it takes has the kernel's UDP GRO turned off, which quinn turns on.
+/// Give it to each core's endpoint, as `Arc::new(Runtime)`.
+#[derive(Debug)]
+pub struct Runtime;
+
+/// The UDP socket option for GRO, from `linux/udp.h`.
+#[cfg(target_os = "linux")]
+const UDP_GRO: libc::c_int = 104;
+
+/// Turns the kernel's UDP GRO off for `socket`.
+#[cfg(target_os = "linux")]
+fn gro_off(socket: &UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let off: libc::c_int = 0;
+    // SAFETY: the pointer and length describe `off`, which outlives the
+    // call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_UDP,
+            UDP_GRO,
+            (&off as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Other systems join no datagrams here.
+#[cfg(not(target_os = "linux"))]
+fn gro_off(_socket: &UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
+
+impl quinn::Runtime for Runtime {
+    fn new_timer(&self, at: std::time::Instant) -> std::pin::Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::TokioRuntime.new_timer(at)
+    }
+
+    fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+        quinn::TokioRuntime.spawn(future);
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        socket: UdpSocket,
+    ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        // The same socket under a second descriptor, as quinn keeps the
+        // first; it is closed again on return, the socket stays open.
+        let same = socket.try_clone()?;
+        let wrapped = quinn::TokioRuntime.wrap_udp_socket(socket)?;
+        gro_off(&same)?;
+        Ok(wrapped)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        quinn::TokioRuntime.now()
+    }
 }
 
 /// One UDP socket per core, all on `address` (a port of 0 takes a free

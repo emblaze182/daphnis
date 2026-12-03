@@ -91,6 +91,10 @@ only). Each core runs on its own thread, pinned to one CPU. When the
 process may use more CPUs than the cores asked for, the first CPU is
 left for the kernel's network work.
 
+- Each packet reaches its core by its connection ID. The kernel's UDP
+  GRO is off on these sockets, as it would join packets one sender
+  meant for several cores and give them all to one; a relay on one core
+  keeps it.
 - A device reaches the devices on its own core directly. Others are
   reached over a link to their core, as to a peer.
 - Each core pushes its own devices to the location servers.

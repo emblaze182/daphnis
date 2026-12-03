@@ -63,7 +63,7 @@ fn start_cores(ip: IpAddr) -> (SocketAddr, ClientConfig) {
             endpoint_config,
             Some(config),
             socket,
-            Arc::new(TokioRuntime),
+            Arc::new(shared_port::Runtime),
         )
         .unwrap();
         tokio::spawn(async move {
@@ -168,4 +168,53 @@ async fn connections_that_name_no_core_spread_over_the_cores() {
     }
     // 40 random first connection IDs over 4 cores: every core gets some.
     assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
+}
+
+/// Whether the kernel's UDP GRO is on for `socket`.
+#[cfg(target_os = "linux")]
+fn gro(socket: &UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    const UDP_GRO: libc::c_int = 104; // linux/udp.h
+    let mut value: libc::c_int = 0;
+    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the pointers describe `value` and `length`, which outlive
+    // the call.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_UDP,
+            UDP_GRO,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    value != 0
+}
+
+/// The kernel's UDP GRO joins datagrams of one flow, the same addresses
+/// and ports, before a socket is chosen: the kernel program would see the
+/// first one's connection ID only, and give them all to its core. A peer
+/// that links to several cores from one socket sends such a flow. quinn
+/// turns GRO on for every socket it takes; the shared port's runtime keeps
+/// it off.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_shared_sockets_join_no_datagrams() {
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let runtimes: [(Arc<dyn quinn::Runtime>, bool); 2] = [
+        (Arc::new(TokioRuntime), true),
+        (Arc::new(shared_port::Runtime), false),
+    ];
+    for (runtime, joins) in runtimes {
+        for socket in shared_port::bind(SocketAddr::new(ip, 0), CORES).unwrap() {
+            let same = socket.try_clone().unwrap();
+            let endpoint =
+                Endpoint::new(EndpointConfig::default(), None, socket, runtime.clone()).unwrap();
+            assert_eq!(gro(&same), joins, "{runtime:?}");
+            // A socket taken anew, as when an endpoint moves to another.
+            endpoint.rebind(same.try_clone().unwrap()).unwrap();
+            assert_eq!(gro(&same), joins, "{runtime:?} after a rebind");
+        }
+    }
 }

@@ -522,7 +522,8 @@ fn host_endpoints(
         return Ok(vec![host_endpoint(address, Some(server), silent)?]);
     }
     drop(std::net::UdpSocket::bind(address)?);
-    let runtime = quinn::default_runtime().expect("tokio");
+    // The shared port's runtime, as the relay program's cores use.
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(moqt_quic::shared_port::Runtime);
     let mut endpoints = Vec::new();
     for (core, socket) in moqt_quic::shared_port::bind(address, cores)?
         .into_iter()
