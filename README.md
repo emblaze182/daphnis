@@ -191,7 +191,7 @@ When 30,000 devices subscribe at once, all of them are subscribed within 6 s, in
 
 ## Not built yet
 
-- The director chooses by region order alone: relays report their state to it, but round-trip times and load are not used yet, and a relay finds the directors only by fixed addresses, not yet by a DNS name or from the directors themselves.
+- The director chooses by region order alone: relays report their state to it, but round-trip times and load are not used yet, and a relay finds the directors by a DNS name or fixed addresses, not yet from the directors themselves.
 - With more than one core, a relay cannot yet link up to a relay above or answer local discovery.
 - Priorities, delivery timeouts and authorization tokens of MoQT are not handled.
 - A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side of the connection is not built.

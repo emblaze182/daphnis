@@ -161,11 +161,14 @@ const FIRST_WINDOW: Duration = Duration::from_secs(1);
 const LONGEST_WINDOW: Duration = Duration::from_secs(60);
 
 /// Reports a relay core's state to one director for as long as the relay
-/// runs: connects to `address`, checks that the server is the director
-/// named `director` (`<name>.director.<network>`), publishes the state
+/// runs: connects to `address`, checks the server, publishes the state
 /// track and sends `state()` every `every`. After any end it connects again
 /// after a random wait that doubles with each failure, up to a minute.
-/// Must run inside a `tokio::task::LocalSet`.
+/// `director` is the director's name, `<name>.director.<network>`, which its
+/// certificate must name; or a DNS name that found the address, and then
+/// any director of the network is taken (with a `config` from
+/// `moqt_quic::client_config_for_any`). Stopped, the task closes its
+/// session. Must run inside a `tokio::task::LocalSet`.
 pub async fn push_to(
     mut state: impl FnMut() -> State,
     core: Option<u8>,
@@ -179,16 +182,27 @@ pub async fn push_to(
     loop {
         if let Some(session) = connect(&endpoint, &config, address, &director).await {
             window = FIRST_WINDOW;
-            let _ = push(&session, core, every, &mut state).await;
-            session.close(moqt_quic::moqt::session_error::NO_ERROR, "state ends");
+            let closing = Closing(session);
+            let _ = push(&closing.0, core, every, &mut state).await;
         }
         tokio::time::sleep(moqt_location::jitter(window)).await;
         window = (window * 2).min(LONGEST_WINDOW);
     }
 }
 
-/// A session with the director named `director` at `address`, if it
-/// answers and its certificate names it.
+/// Closes a session when dropped, as when the task that holds it stops.
+struct Closing(Session);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0
+            .close(moqt_quic::moqt::session_error::NO_ERROR, "state ends");
+    }
+}
+
+/// A session with the director at `address`, if it answers and its
+/// certificate names the director `director` names, or, for a DNS name,
+/// any director.
 async fn connect(
     endpoint: &quinn::Endpoint,
     config: &quinn::ClientConfig,
@@ -200,16 +214,20 @@ async fn connect(
         .ok()?
         .await
         .ok()?;
-    let expected = device_auth::identity_of_name(director);
+    let is_director = |identity: &Option<device_auth::Identity>| {
+        matches!(
+            identity,
+            Some(device_auth::Identity::Server {
+                role: device_auth::ServerRole::Director,
+                ..
+            })
+        )
+    };
     let shown = device_auth::peer_identity(&connection);
-    let is_director = matches!(
-        &shown,
-        Some(device_auth::Identity::Server {
-            role: device_auth::ServerRole::Director,
-            ..
-        })
-    );
-    if !is_director || shown != expected {
+    let expected = device_auth::identity_of_name(director);
+    // A director's name must be the one shown; a DNS name takes any.
+    let right = is_director(&shown) && (!is_director(&expected) || shown == expected);
+    if !right {
         connection.close(0u32.into(), b"not the director asked for");
         return None;
     }

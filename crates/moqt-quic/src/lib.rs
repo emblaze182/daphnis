@@ -21,6 +21,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod any_of_role;
 mod config;
 mod credentials;
 mod fetch;
@@ -34,8 +35,9 @@ pub mod shared_port;
 mod stream;
 
 pub use config::{
-    client_config, client_config_from, device_client_config, device_server_config,
-    server_client_config, server_config, server_config_from, transport, ConfigError,
+    client_config, client_config_for_any, client_config_from, device_client_config,
+    device_server_config, server_client_config, server_config, server_config_from, transport,
+    ConfigError,
 };
 pub use credentials::{instant_of, time_to_go, Credentials, Going};
 pub use fetch::{Fetch, FetchWriter};

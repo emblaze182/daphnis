@@ -173,6 +173,23 @@ pub fn client_config_from(
     Ok(config)
 }
 
+/// A client configuration that shows `credentials` and takes any server
+/// whose certificate, from `roots`, names `role` in this network, whatever
+/// name it is asked for: for servers found by a DNS name, which only finds
+/// addresses.
+pub fn client_config_for_any(
+    roots: RootCertStore,
+    transport: TransportConfig,
+    credentials: &Credentials,
+    role: device_auth::ServerRole,
+) -> Result<ClientConfig, ConfigError> {
+    let mut tls = credentials.client_tls_for_any(roots, role)?;
+    tls.alpn_protocols = vec![moqt::ALPN.to_vec()];
+    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
 fn client_config_with(
     roots: RootCertStore,
     transport: TransportConfig,

@@ -1577,6 +1577,106 @@ async fn the_relay_reports_its_state_to_the_directors() {
     .await;
 }
 
+#[tokio::test]
+async fn the_relay_finds_the_directors_by_a_dns_name() {
+    // A core relay with --directors NAME:PORT reports to every address the
+    // name has, taking any director of its network there: here `localhost`,
+    // and a director whose certificate names neither.
+    use device_auth::ServerRole;
+    use quinn::rustls::pki_types::PrivateKeyDer;
+    run(async {
+        let dir = temporary("dns");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        // The director, in this process.
+        let director_name = "d1.director.relay-net".to_string();
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::Director, "d1", &[director_name], 1)
+            .unwrap();
+        let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+        let config = director::server_config(
+            &credentials,
+            CertificateDer::from(issuer.der().to_vec()),
+            CertificateDer::from(factory.der().to_vec()),
+        )
+        .unwrap();
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let at = endpoint.local_addr().unwrap();
+        let director = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            factory.der(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits::default(),
+        )
+        .unwrap();
+        spawn_local(director.serve(endpoint));
+        // The relay, as a program.
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(key) = key else {
+            panic!("not PKCS#8")
+        };
+        let issuer_file = file("issuer.der", issuer.der());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+            .arg("--cert")
+            .arg(file("r1.der", &certificate))
+            .arg("--key")
+            .arg(file("r1.key", key.secret_pkcs8_der()))
+            .arg("--device-issuer")
+            .arg(&issuer_file)
+            .args(["--directors", &format!("localhost:{}", at.port())])
+            .arg("--director-trust")
+            .arg(&issuer_file)
+            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+            .args(["--state-every", "1"])
+            .stderr(Stdio::null());
+        let _program = launch(command).await;
+        // An enrolled asker is sent to it.
+        let (asker, asker_key) = issuer
+            .server_certificate(ServerRole::Relay, "l3", &[], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(asker_key) = asker_key else {
+            panic!("not PKCS#8")
+        };
+        let answer = within(async {
+            loop {
+                let asked = ask_director(
+                    at,
+                    issuer.der(),
+                    asker.to_vec(),
+                    asker_key.secret_pkcs8_der().to_vec(),
+                )
+                .await;
+                if let Ok(answer) = asked {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            answer.contains("\"name\":\"r1.core-relay.relay-net\""),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("\"address\":\"203.0.113.9:17443\""),
+            "{answer}"
+        );
+    })
+    .await;
+}
+
 #[test]
 fn a_relay_reports_to_directors_only_with_its_region_and_addresses() {
     // Without them the director could send nobody to it.

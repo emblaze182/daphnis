@@ -70,21 +70,26 @@ directors can send devices to it. Every core reports on its own.
 
 ```sh
 moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
-  --director d1=203.0.113.2:17443 --director d2=192.0.2.2:17443 \
-  --director-trust issuer.der \
+  --directors directors.example.net --director-trust issuer.der \
   --region eu-central --announce 203.0.113.10:17443 --announce [2001:db8::a]:17443
 ```
 
 | Option | Default | What it does |
 |---|---|---|
-| `--director NAME=ADDRESS` | | A director to report to, by its name and address. Repeat for each director |
+| `--directors NAME[:PORT]` | | A DNS name whose A and AAAA records are the directors. The relay reports to every address it has, port 17443 unless given |
+| `--directors-every SECONDS` | `300` | How often the DNS name is looked up again: a new address gets a report, one gone stops |
+| `--director NAME=ADDRESS` | | A director to report to, by its name and address. Repeat for each director. For tests and hosts without DNS |
 | `--director-trust FILE` | | The issuer certificate, DER, the directors' certificates come from |
 | `--region NAME` | | The relay's region, as the directors' plans name it |
 | `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |
 | `--state-every SECONDS` | `5` | How often each core reports |
 
-- The director must show a certificate naming `NAME.director.<network>`;
-  the relay checks it.
+- A director given by `--director` must show a certificate naming
+  `NAME.director.<network>`. At an address the DNS name gave, any
+  director of the network is taken: a certificate from
+  `--director-trust` whose role is `director`. DNS only finds addresses,
+  so a forged answer costs a failed connection and nothing more.
+- A lookup that fails keeps the directors found before.
 - The director takes the relay's name from the relay's certificate, so
   the relay needs `--name`, `--cert`, `--key` and `--device-issuer`.
 - Each report carries the region, the announced addresses, the core's

@@ -28,7 +28,8 @@
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
 //!                   [--cache PATTERN ... [--cache-bytes N]] [--fetch-streams N]
 //!                   [--cores N] [--receive-buffer BYTES]
-//!                   [--director NAME=ADDRESS ... --director-trust FILE
+//!                   [--director NAME=ADDRESS ... | --directors NAME[:PORT]
+//!                    [--directors-every SECONDS]] [--director-trust FILE
 //!                    --region NAME --announce ADDRESS ...
 //!                    [--state-every SECONDS]]
 //!
@@ -65,7 +66,11 @@
 //! warns. Zero keeps the kernel's default. The relay says at start what
 //! it got.
 //!
-//! With `--director NAME=ADDRESS`, repeated for each director, every core
+//! With `--director NAME=ADDRESS`, repeated for each director, or
+//! `--directors NAME[:PORT]`, a DNS name whose A and AAAA records are the
+//! directors (port 17443 if not given), looked up again every
+//! `--directors-every` seconds (300) and any director of the network
+//! taken at each of its addresses, every core
 //! reports its state to every director (`director::state`): `--region`,
 //! the `--announce` addresses askers are to use (IPv4 and IPv6), its
 //! sessions, those in calls, its `--max-sessions`, its CPU and whether it
@@ -321,6 +326,8 @@ fn main() -> Result<(), Failure> {
     let mut region: Option<String> = None;
     let mut announce: Vec<SocketAddr> = Vec::new();
     let mut state_every = 5u64;
+    let mut directors_name: Option<String> = None;
+    let mut directors_every = 300u64;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -426,6 +433,8 @@ fn main() -> Result<(), Failure> {
             "--region" => region = Some(value.clone()),
             "--announce" => announce.push(value.parse()?),
             "--state-every" => state_every = value.parse()?,
+            "--directors" => directors_name = Some(value.clone()),
+            "--directors-every" => directors_every = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -441,7 +450,7 @@ fn main() -> Result<(), Failure> {
             (name, address)
         })
         .collect();
-    let reporting = if directors.is_empty() {
+    let reporting = if directors.is_empty() && directors_name.is_none() {
         None
     } else {
         let region = region
@@ -639,6 +648,34 @@ fn main() -> Result<(), Failure> {
         None => None,
     };
 
+    let lookup = match (&directors_name, &reporting) {
+        (Some(given), Some(_)) => {
+            let (host, port) = match given.rsplit_once(':') {
+                Some((host, port)) => (host.to_string(), port.parse()?),
+                None => (given.clone(), device_auth::PORT),
+            };
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(std::fs::read(
+                director_trust
+                    .as_ref()
+                    .ok_or("--directors needs --director-trust FILE")?,
+            )?))?;
+            let limits = transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?;
+            Some(moqt_relay::Lookup {
+                name: host,
+                port,
+                every: Duration::from_secs(directors_every.max(1)),
+                config: moqt_quic::client_config_for_any(
+                    roots,
+                    limits,
+                    &credentials,
+                    device_auth::ServerRole::Director,
+                )?,
+            })
+        }
+        _ => None,
+    };
+
     if !upstreams.is_empty() && !location_servers.is_empty() {
         return Err(
             "a relay with --upstream reports its devices through its link: no --location-server"
@@ -766,6 +803,7 @@ fn main() -> Result<(), Failure> {
                 (Some(config), Some(reporting)) => Some(Reporting {
                     config: config.clone(),
                     directors: directors.clone(),
+                    lookup: lookup.clone(),
                     about: reporting.clone(),
                 }),
                 _ => None,
@@ -962,11 +1000,8 @@ fn main() -> Result<(), Failure> {
             );
         }
         if let (Some(config), Some(reporting)) = (director_config, &reporting) {
-            let any: SocketAddr = match directors[0].1 {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
-            relay.push_state(quinn::Endpoint::client(any)?, config, &directors, reporting);
+            let endpoint = directors_endpoint(&directors, lookup.as_ref())?;
+            relay.push_state(endpoint, config, &directors, lookup.as_ref(), reporting);
         }
         if !discovery.networks.is_empty() {
             relay.answer_discovery(&discovery, endpoint.local_addr()?.port())?;
@@ -1063,7 +1098,24 @@ struct CoreStart {
 struct Reporting {
     config: quinn::ClientConfig,
     directors: Vec<(String, SocketAddr)>,
+    lookup: Option<moqt_relay::Lookup>,
     about: moqt_relay::Reporting,
+}
+
+/// The socket a relay reports to the directors from: of the named
+/// directors' kind, or, for a DNS name, which may give IPv4 and IPv6, a
+/// dual-stack one where the host has IPv6.
+fn directors_endpoint(
+    directors: &[(String, SocketAddr)],
+    lookup: Option<&moqt_relay::Lookup>,
+) -> std::io::Result<quinn::Endpoint> {
+    let v4: SocketAddr = ([0, 0, 0, 0], 0).into();
+    let v6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+    match (lookup, directors.first()) {
+        (Some(_), _) => quinn::Endpoint::client(v6).or_else(|_| quinn::Endpoint::client(v4)),
+        (None, Some((_, SocketAddr::V6(_)))) => quinn::Endpoint::client(v6),
+        _ => quinn::Endpoint::client(v4),
+    }
 }
 
 /// How a core finds devices elsewhere, and the peers it links to,
@@ -1483,15 +1535,12 @@ fn run_core(
         }
         // Each core reports its own state.
         if let Some(reporting) = start.reporting {
-            let any: SocketAddr = match reporting.directors[0].1 {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
-            let endpoint = quinn::Endpoint::client(any)?;
+            let endpoint = directors_endpoint(&reporting.directors, reporting.lookup.as_ref())?;
             relay.push_state(
                 endpoint,
                 reporting.config,
                 &reporting.directors,
+                reporting.lookup.as_ref(),
                 &reporting.about,
             );
         }

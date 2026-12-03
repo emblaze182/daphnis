@@ -149,6 +149,25 @@ impl Credentials {
         Ok(tls)
     }
 
+    /// [`Credentials::client_tls`] that takes any server whose certificate,
+    /// from `roots`, names `role` in this network, whatever name it is
+    /// asked for (`any_of_role`).
+    pub fn client_tls_for_any(
+        &self,
+        roots: rustls::RootCertStore,
+        role: device_auth::ServerRole,
+    ) -> Result<rustls::ClientConfig, ConfigError> {
+        let provider = provider();
+        let verifier = Arc::new(crate::any_of_role::AnyOfRole::new(roots, role, &provider));
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(self.resolver());
+        tls.resumption = rustls::client::Resumption::store(self.session_store());
+        Ok(tls)
+    }
+
     /// What a server's TLS configuration shows: these credentials at each
     /// handshake, for configurations made elsewhere, such as the location
     /// server's lookup endpoint.
