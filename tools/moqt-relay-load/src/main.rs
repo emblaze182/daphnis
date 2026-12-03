@@ -11,7 +11,8 @@
 //! Usage: moqt-relay-load [--devices N] [--subscribers N] [--seconds S]
 //!                        [--payload BYTES] [--buffer BYTES]
 //!                        [--ack-every N] [--device-threads N]
-//!                        [--relays N] [--shared-port 1] [--below 1]
+//!                        [--relays N] [--shared-port 1] [--pin 1]
+//!                        [--below 1]
 //!
 //! `--relays N` runs N relays, each on a thread and core of its own, on the
 //! same port at 127.0.0.1, 127.0.0.2 and so on, sharing nothing. Devices
@@ -25,6 +26,11 @@
 //! (`moqt_quic::shared_port`). A device or the subscriber reaches relay `i`
 //! by naming core `i` in its first connection ID, so the load is spread as
 //! with addresses.
+//!
+//! `--pin 1` pins each relay's thread to a CPU as `moqt-relay --cores N`
+//! places its cores (`moqt_relay::cores::cpus_for`): one CPU each, the first
+//! left to the kernel when there are more CPUs than relays. Without it the
+//! kernel places the threads.
 //!
 //! `--below 1` runs two relays in tiers: the second linked below
 //! the first with `Relay::connect_upstream`. Devices connect to the lower
@@ -95,6 +101,8 @@ struct Options {
     below: bool,
     /// The relays on one address and port, by connection ID.
     shared_port: bool,
+    /// Each relay pinned to a CPU as the relay program places its cores.
+    pin: bool,
     /// The address the load side's sockets are bound to.
     client_ip: IpAddr,
 }
@@ -389,6 +397,7 @@ fn main() -> Result<(), Failure> {
         relays: 1,
         below: false,
         shared_port: false,
+        pin: false,
         client_ip: [127, 0, 0, 1].into(),
     };
     let mut part = Part::Whole;
@@ -408,6 +417,7 @@ fn main() -> Result<(), Failure> {
             "--relays" => options.relays = value.parse::<usize>()?.clamp(1, 200),
             "--below" => options.below = value.parse::<u8>()? != 0,
             "--shared-port" => options.shared_port = value.parse::<u8>()? != 0,
+            "--pin" => options.pin = value.parse::<u8>()? != 0,
             "--part" => {
                 part = match value.as_str() {
                     "whole" => Part::Whole,
@@ -518,8 +528,14 @@ fn start_relays(
     } else {
         Vec::new()
     };
+    let cpus = if options.pin {
+        moqt_relay::cores::cpus_for(options.relays)
+    } else {
+        Vec::new()
+    };
     for index in 0..options.relays {
         let shared_socket = shared_sockets.get_mut(index).and_then(Option::take);
+        let cpu = cpus.get(index).copied();
         let port = relays.first().map_or(0, SocketAddr::port);
         let address: SocketAddr = (ips[index.min(ips.len() - 1)], port).into();
         let (address_tx, address_rx) = std::sync::mpsc::channel();
@@ -533,6 +549,9 @@ fn start_relays(
         std::thread::Builder::new()
             .name(name)
             .spawn(move || -> Result<(), Failure> {
+                if let Some(cpu) = cpu {
+                    moqt_relay::cores::pin_to(cpu)?;
+                }
                 let config = server_config(vec![relay_certificate], key, limits(options)?)?;
                 let runtime = runtime()?;
                 tokio::task::LocalSet::new().block_on(&runtime, async move {
@@ -927,9 +946,10 @@ impl RemoteRelays {
         let mut reader = BufReader::new(writer.try_clone()?);
         writeln!(
             writer,
-            "start --relays {} --shared-port {} --buffer {} --ack-every {}",
+            "start --relays {} --shared-port {} --pin {} --buffer {} --ack-every {}",
             options.relays,
             u8::from(options.shared_port),
+            u8::from(options.pin),
             options.buffer,
             options.ack_every
         )?;

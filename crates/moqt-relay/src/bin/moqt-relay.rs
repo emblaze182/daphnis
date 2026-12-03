@@ -1232,7 +1232,7 @@ fn run_cores(
         }
         _ => None,
     };
-    let cpus = cpus_for(cores);
+    let cpus = moqt_relay::cores::cpus_for(cores);
     // Each core has its orders: a core that panicked is stopped alone.
     let orders: Vec<_> = (0..cores)
         .map(|_| tokio::sync::watch::channel(Order::Serve).0)
@@ -1639,47 +1639,9 @@ fn run_core(
     })
 }
 
-/// The CPUs the cores are pinned to, in core order: those this process may
-/// use, the first left to the kernel when there are more than `cores`.
-/// Empty where pinning is not built.
-#[cfg(target_os = "linux")]
-fn cpus_for(cores: usize) -> Vec<usize> {
-    // SAFETY: `set` is a plain bit set the kernel fills, of the size given.
-    let allowed: Vec<usize> = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
-            return Vec::new();
-        }
-        (0..libc::CPU_SETSIZE as usize)
-            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
-            .collect()
-    };
-    if allowed.is_empty() {
-        return Vec::new();
-    }
-    let skip = usize::from(allowed.len() > cores);
-    (0..cores)
-        .map(|core| allowed[(core + skip) % allowed.len()])
-        .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cpus_for(_cores: usize) -> Vec<usize> {
-    Vec::new()
-}
-
 /// Pins the calling thread to `cpu`; a failure leaves it unpinned.
-#[cfg(target_os = "linux")]
 fn pin_to(cpu: usize) {
-    // SAFETY: as in `cpus_for`; pid 0 is the calling thread.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(cpu, &mut set);
-        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-            say!("CPU {cpu}: not pinned: {}", std::io::Error::last_os_error());
-        }
+    if let Err(error) = moqt_relay::cores::pin_to(cpu) {
+        say!("CPU {cpu}: not pinned: {error}");
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-fn pin_to(_cpu: usize) {}

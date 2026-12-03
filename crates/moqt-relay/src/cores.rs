@@ -156,3 +156,80 @@ mod tests {
         assert!(parts[0].arrive(&name(), 2, false));
     }
 }
+
+/// The CPUs a server's cores are pinned to, in core order, from the CPUs
+/// the process may use: the first left to the kernel's network work when
+/// there are more than `cores` (relays on every core cost about a quarter
+/// more a datagram on Graviton4, measured on AWS). Wraps when there are
+/// fewer CPUs than cores; empty without CPUs.
+pub fn placement(allowed: &[usize], cores: usize) -> Vec<usize> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let skip = usize::from(allowed.len() > cores);
+    (0..cores)
+        .map(|core| allowed[(core + skip) % allowed.len()])
+        .collect()
+}
+
+/// [`placement`] over the CPUs this process may use. Empty where pinning
+/// is not built.
+#[cfg(target_os = "linux")]
+pub fn cpus_for(cores: usize) -> Vec<usize> {
+    // SAFETY: `set` is a plain bit set the kernel fills, of the size given.
+    let allowed: Vec<usize> = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect()
+    };
+    placement(&allowed, cores)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpus_for(_cores: usize) -> Vec<usize> {
+    Vec::new()
+}
+
+/// Pins the calling thread to `cpu`.
+#[cfg(target_os = "linux")]
+pub fn pin_to(cpu: usize) -> std::io::Result<()> {
+    // SAFETY: as in `cpus_for`; pid 0 is the calling thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_to(_cpu: usize) -> std::io::Result<()> {
+    Err(std::io::Error::other("pinning needs Linux"))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::placement;
+
+    #[test]
+    fn the_first_cpu_is_left_to_the_kernel_when_there_are_more_than_cores() {
+        let sixteen: Vec<usize> = (0..16).collect();
+        assert_eq!(placement(&sixteen, 15), (1..16).collect::<Vec<_>>());
+        assert_eq!(placement(&sixteen, 4), vec![1, 2, 3, 4]);
+        // As many cores as CPUs: every CPU, the first too.
+        assert_eq!(placement(&sixteen, 16), sixteen);
+    }
+
+    #[test]
+    fn the_cpus_the_process_may_use_are_taken_in_order_and_wrap() {
+        assert_eq!(placement(&[2, 3, 5, 7], 3), vec![3, 5, 7]);
+        assert_eq!(placement(&[0, 1, 2, 3], 6), vec![0, 1, 2, 3, 0, 1]);
+        assert_eq!(placement(&[], 4), Vec::<usize>::new());
+    }
+}
