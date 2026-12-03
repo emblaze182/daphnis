@@ -37,6 +37,18 @@
 //! says how many, as does a wait for the subscriptions longer than
 //! `SUBSCRIBED_WITHIN`.
 //! Prints one RESULT line.
+//!
+//! Over a network, as on two servers (see `network`):
+//!
+//!     moqt-idle-load --part relay-host --control ADDRESS --listen ADDRESS
+//!     moqt-idle-load --part load --control ADDRESS --relay-ip IP
+//!                    [--cores N] [--sockets N] [--rate N] [--threads N]
+//!                    [--calls N] [--call-seconds S] and the options above
+//!
+//! The relay program then runs on the relay host with `--cores`, and the
+//! load connects to it over the network.
+
+mod network;
 
 use moqt::session::Role;
 use moqt::{
@@ -48,7 +60,7 @@ use quinn::rustls::RootCertStore;
 use quinn::{Endpoint, EndpointConfig, TokioRuntime};
 use socket2::{Domain, Socket, Type};
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,6 +103,24 @@ struct Options {
     /// Devices sent away a second in a drain; zero for no drain.
     drain: u32,
     drain_window: u64,
+    /// Over a network: the relay's cores, the load's sockets, devices
+    /// connected a second (zero: as fast as `concurrency` allows), the
+    /// load's threads (zero: one per CPU), and the calls and how long
+    /// they run.
+    cores: usize,
+    sockets: usize,
+    rate: u64,
+    threads: usize,
+    calls: usize,
+    call_seconds: u64,
+}
+
+/// What this run of the program is.
+enum Part {
+    /// The relay as a child on loopback, as before.
+    Local,
+    RelayHost,
+    Load,
 }
 
 /// The name a device gives itself.
@@ -109,8 +139,11 @@ fn device_setup(number: usize, certified: bool) -> Vec<moqt::SetupOption> {
 }
 
 fn socket(buffer: usize) -> std::io::Result<UdpSocket> {
+    socket_on(([127, 0, 0, 1], 0).into(), buffer)
+}
+
+fn socket_on(address: SocketAddr, buffer: usize) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    let address: SocketAddr = ([127, 0, 0, 1], 0).into();
     socket.bind(&address.into())?;
     let socket: UdpSocket = socket.into();
     if buffer > 0 {
@@ -256,8 +289,14 @@ async fn device(number: usize, session: Session, epoch: Instant, reached: mpsc::
 }
 
 /// The server's side of the devices' outgoing signals: takes every PUBLISH
-/// and reports each signal.
-async fn server_inbox(session: Session, epoch: Instant, reached: mpsc::Sender<u64>) {
+/// and reports each signal. A device's voice (`audio`) is taken and
+/// counted in `voices`; its datagrams are read elsewhere.
+async fn server_inbox(
+    session: Session,
+    epoch: Instant,
+    reached: mpsc::Sender<u64>,
+    voices: Arc<AtomicU64>,
+) {
     loop {
         let Ok(incoming) = session.accept_request().await else {
             return;
@@ -265,9 +304,18 @@ async fn server_inbox(session: Session, epoch: Instant, reached: mpsc::Sender<u6
         let Ok(Some(request)) = incoming.request().await else {
             continue;
         };
+        let voice =
+            matches!(&request.message, moqt::Message::Publish { name, .. } if name == b"audio");
         let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
             continue;
         };
+        if voice {
+            voices.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _ = subscription.done().await;
+            });
+            continue;
+        }
         let Ok(micros) = read_signal(&session, epoch).await else {
             return;
         };
@@ -304,11 +352,37 @@ fn main() -> Result<(), Failure> {
         auth: false,
         drain: 0,
         drain_window: 20,
+        cores: 1,
+        sockets: 64,
+        rate: 0,
+        threads: 0,
+        calls: 0,
+        call_seconds: 20,
     };
+    let mut part = Part::Local;
+    let mut control: Option<SocketAddr> = None;
+    let mut listen: SocketAddr = ([0, 0, 0, 0], 17443).into();
+    let mut relay_ip: Option<IpAddr> = None;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
         match pair[0].as_str() {
+            "--part" => {
+                part = match value.as_str() {
+                    "relay-host" => Part::RelayHost,
+                    "load" => Part::Load,
+                    other => return Err(format!("unknown part {other}").into()),
+                }
+            }
+            "--control" => control = Some(value.parse()?),
+            "--listen" => listen = value.parse()?,
+            "--relay-ip" => relay_ip = Some(value.parse()?),
+            "--cores" => options.cores = value.parse::<usize>()?.clamp(1, 255),
+            "--sockets" => options.sockets = value.parse::<usize>()?.max(1),
+            "--rate" => options.rate = value.parse()?,
+            "--threads" => options.threads = value.parse()?,
+            "--calls" => options.calls = value.parse()?,
+            "--call-seconds" => options.call_seconds = value.parse()?,
             "--devices" => options.devices = value.parse()?,
             "--subscribe" => options.subscribe = value.parse::<u8>()? != 0,
             "--window" => options.window = value.parse()?,
@@ -332,7 +406,25 @@ fn main() -> Result<(), Failure> {
         }
     }
     options.located |= options.auth;
-    tokio::runtime::Runtime::new()?.block_on(measure(options))
+    match part {
+        Part::Local => tokio::runtime::Runtime::new()?.block_on(measure(options)),
+        Part::RelayHost => {
+            let control = control.ok_or("--part relay-host needs --control")?;
+            network::relay_host(control, listen)
+        }
+        Part::Load => {
+            let control = control.ok_or("--part load needs --control")?;
+            let relay_ip = relay_ip.ok_or("--part load needs --relay-ip")?;
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            if options.threads > 0 {
+                runtime.worker_threads(options.threads);
+            }
+            runtime
+                .enable_all()
+                .build()?
+                .block_on(network::load(options, control, relay_ip))
+        }
+    }
 }
 
 async fn measure(options: Options) -> Result<(), Failure> {
@@ -637,7 +729,8 @@ async fn run(
     let _tracks = server
         .subscribe_tracks(prefix, Parameters::default())
         .await?;
-    tokio::spawn(server_inbox(server.clone(), epoch, server_reached));
+    let voices = Arc::new(AtomicU64::new(0));
+    tokio::spawn(server_inbox(server.clone(), epoch, server_reached, voices));
     let mut up = Vec::with_capacity(total);
     let cpu_before = cpu_seconds(relay_pid);
     for index in 0..if options.up { total } else { 0 } {
