@@ -1312,6 +1312,68 @@ struct Locations {
     name: String,
 }
 
+/// Sessions by the name they gave, and each name's sessions: two sessions
+/// of one name are siblings, as a relay's links are, or a device's while
+/// it moves make before break. A session finds its siblings in one lookup,
+/// not by going through every session: a core holds tens of thousands of
+/// devices, and the siblings are asked for on every PUBLISH.
+struct Names<N> {
+    by_session: HashMap<u64, N>,
+    by_name: HashMap<N, Vec<u64>>,
+}
+
+impl<N> Default for Names<N> {
+    fn default() -> Self {
+        Self {
+            by_session: HashMap::new(),
+            by_name: HashMap::new(),
+        }
+    }
+}
+
+impl<N: Clone + Eq + std::hash::Hash> Names<N> {
+    fn insert(&mut self, session_id: u64, name: N) {
+        self.remove(session_id);
+        self.by_name
+            .entry(name.clone())
+            .or_default()
+            .push(session_id);
+        self.by_session.insert(session_id, name);
+    }
+
+    fn remove(&mut self, session_id: u64) {
+        let Some(name) = self.by_session.remove(&session_id) else {
+            return;
+        };
+        if let Some(sessions) = self.by_name.get_mut(&name) {
+            sessions.retain(|id| *id != session_id);
+            if sessions.is_empty() {
+                self.by_name.remove(&name);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, session_id: u64) -> Option<&N> {
+        self.by_session.get(&session_id)
+    }
+
+    /// The other sessions of the same name; `None` for a session that gave
+    /// none.
+    fn siblings(&self, session_id: u64) -> Option<HashSet<u64>> {
+        let name = self.by_session.get(&session_id)?;
+        Some(
+            self.by_name
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| *id != session_id)
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct Hub {
     limits: Limits,
@@ -1341,7 +1403,7 @@ struct Hub {
     hop_rules: RefCell<Rc<HopRules>>,
     /// The relays below by session, by the name they gave: two sessions of
     /// one relay are its links, and a track may move from one to the other.
-    relay_names: RefCell<HashMap<u64, Vec<u8>>>,
+    relay_names: RefCell<Names<Vec<u8>>>,
     /// Servers' sessions by the one renewal path each may use under
     /// `.relay`.
     renewal_paths: RefCell<HashMap<u64, Namespace>>,
@@ -1432,7 +1494,7 @@ struct Hub {
     random: Cell<u64>,
     /// Verified devices' sessions, by session: a device that moves make
     /// before break has two for a moment, siblings as a relay's links are.
-    device_names: RefCell<HashMap<u64, Rc<Namespace>>>,
+    device_names: RefCell<Names<Rc<Namespace>>>,
     /// Older sessions left behind by devices that moved.
     devices_moved: Cell<u64>,
 }
@@ -3160,24 +3222,14 @@ impl Hub {
     /// The other sessions of the relay below that holds `session_id`, if
     /// it gave its name: its other links.
     fn siblings(&self, session_id: u64) -> HashSet<u64> {
-        let names = self.relay_names.borrow();
-        if let Some(relay) = names.get(&session_id) {
-            return names
-                .iter()
-                .filter(|(id, name)| **id != session_id && *name == relay)
-                .map(|(id, _)| *id)
-                .collect();
+        if let Some(links) = self.relay_names.borrow().siblings(session_id) {
+            return links;
         }
         // The sessions of a verified device that moves.
-        let devices = self.device_names.borrow();
-        let Some(device) = devices.get(&session_id) else {
-            return HashSet::new();
-        };
-        devices
-            .iter()
-            .filter(|(id, name)| **id != session_id && *name == device)
-            .map(|(id, _)| *id)
-            .collect()
+        self.device_names
+            .borrow()
+            .siblings(session_id)
+            .unwrap_or_default()
     }
 
     /// A relay below announced a namespace over another of its links: the
@@ -4166,7 +4218,7 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
     winding.abort();
     hub.reach_below.borrow_mut().remove(&session_id);
     hub.devices.borrow_mut().remove(&session_id);
-    hub.device_names.borrow_mut().remove(&session_id);
+    hub.device_names.borrow_mut().remove(session_id);
     hub.relays_below.borrow_mut().remove(&session_id);
     // Each request's task removes what it registered once it sees the
     // session end.
@@ -4185,7 +4237,7 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
         }
     }
     hub.scoped.borrow_mut().remove(&session_id);
-    hub.relay_names.borrow_mut().remove(&session_id);
+    hub.relay_names.borrow_mut().remove(session_id);
     hub.renewal_paths.borrow_mut().remove(&session_id);
     if peer {
         hub.peer_sessions.borrow_mut().remove(&session_id);
@@ -5851,6 +5903,36 @@ async fn take_over_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sessions that gave one name are siblings; each finds the others in
+    /// one lookup, whatever the number of other names.
+    #[test]
+    fn sessions_by_name_find_their_siblings() {
+        let mut names = Names::default();
+        for session in 0..10_000u64 {
+            names.insert(session, format!("dev{session}").into_bytes());
+        }
+        assert_eq!(names.siblings(7), Some(HashSet::new()));
+        // A device that moves make before break: a second session.
+        names.insert(20_000, b"dev7".to_vec());
+        assert_eq!(names.siblings(7), Some(HashSet::from([20_000])));
+        assert_eq!(names.siblings(20_000), Some(HashSet::from([7])));
+        // The old one ends.
+        names.remove(7);
+        assert_eq!(names.siblings(20_000), Some(HashSet::new()));
+        assert_eq!(names.siblings(7), None);
+        // A session that gave no name has none.
+        assert_eq!(names.siblings(30_000), None);
+        // A session named anew leaves its old name's siblings.
+        names.insert(20_001, b"dev8".to_vec());
+        names.insert(20_001, b"dev9".to_vec());
+        assert_eq!(names.siblings(8), Some(HashSet::new()));
+        assert_eq!(names.siblings(9), Some(HashSet::from([20_001])));
+        assert_eq!(names.get(20_001), Some(&b"dev9".to_vec()));
+        names.remove(20_001);
+        names.remove(9);
+        assert!(!names.by_name.contains_key(b"dev9".as_slice()));
+    }
 
     /// A moving track switches to its new uplink without waiting
     /// for its first object there (`QUIET_SWITCH`), and objects then keep
