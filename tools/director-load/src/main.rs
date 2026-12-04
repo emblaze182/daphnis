@@ -7,7 +7,8 @@
 //! every `--every` milliseconds, each with its own certificate, from one
 //! client socket, through `director::report::Reports` as a relay does;
 //! with `--networks N`, each also reports round-trip times for N networks
-//! (the same networks at every relay, a fifth of them moving each time),
+//! (the same networks at every relay, the askers' 127.0/16 among them, a
+//! fifth of them moving each time),
 //! the changes every `--times-every` milliseconds and the whole list ten
 //! times as seldom, as a relay does by default. Over
 //! `--seconds`, the director's CPU a report and this tool's (the relays'
@@ -87,13 +88,17 @@ fn main() -> Result<(), Failure> {
 }
 
 /// The networks relay `relay` reports at its `tick`th report: `count` IPv4
-/// networks of 16 bits, the same at every relay; a fifth of them move by
-/// 2 ms from one report to the next.
+/// networks of 16 bits, the same at every relay, the first of them the
+/// askers' own, 127.0/16; a fifth of them move by 2 ms from one report to
+/// the next.
 fn networks_of(relay: u32, count: u32, tick: u32) -> Vec<director::times::NetworkTime> {
     (0..count)
         .filter_map(|j| {
             let [_, _, a, b] = j.to_be_bytes();
-            let address = IpAddr::V4(Ipv4Addr::new(a.wrapping_add(1), b, 0, 0));
+            let address = match j {
+                0 => IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+                _ => IpAddr::V4(Ipv4Addr::new(a.wrapping_add(1), b, 0, 0)),
+            };
             let network = director::times::Network::of(address, 16)?;
             let min_us = 5_000 + 100 * (relay % 100) + j % 1000;
             let moving = if j % 10 == tick % 10 { 2_000 } else { 0 };

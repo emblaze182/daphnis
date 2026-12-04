@@ -639,6 +639,8 @@ fn the_program_answers_from_its_plan_file() {
         .args(["--factory", &file("factory.der", factory.der())])
         .args(["--plan", &file("plan.txt", PLAN.as_bytes())])
         .args(["--announce", "203.0.113.2:17443"])
+        .args(["--out-above", "85", "--penalty-from", "60"])
+        .args(["--penalty-max", "300", "--near", "10"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -1191,5 +1193,88 @@ fn a_relay_cores_round_trip_times_are_kept_by_network() {
         assert!(d1.director.times_kept() > 0);
         drop(c2);
         until("all forgotten", || d1.director.times_kept() == 0).await;
+    });
+}
+
+/// Has `relay` report a round-trip time of `ms` from loopback's network
+/// (127.0/16, where the askers of these tests are).
+fn from_loopback(relay: &Following, ms: u64) {
+    use director::times::{group, Grouping};
+    relay.reports.report_times(director::report::TimesSource {
+        every: FAST,
+        full_every: FAST * 10,
+        take: Box::new(move || {
+            group(
+                [("127.0.0.9".parse().unwrap(), Duration::from_millis(ms))],
+                Grouping::default(),
+            )
+        }),
+    });
+}
+
+#[test]
+fn an_asker_is_sent_where_its_network_is_nearest() {
+    // c7, in the second region, is 10 ms from the asker's network, c1 at
+    // home 60 ms: c7 comes first. k4 has no figure and is third.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let c1 = following(
+            &fixture,
+            "c1",
+            state("eu-central", &["203.0.113.10:17443"], 1, 5),
+            Duration::from_secs(60),
+        );
+        from_loopback(&c1, 60);
+        let c7 = following(
+            &fixture,
+            "c7",
+            state("eu-west", &["192.0.2.20:17443"], 1, 5),
+            Duration::from_secs(60),
+        );
+        from_loopback(&c7, 10);
+        let _k4 = report(
+            &fixture,
+            ServerRole::Relay,
+            "k4",
+            None,
+            state("eu-central", &["[2001:db8::4]:17443"], 1, 5),
+            FAST,
+        );
+        let answer = answer_with(&fixture, |answer| answer["third"].is_object()).await;
+        assert_eq!(
+            three(&answer),
+            [
+                "c7.core-relay.relay-net",
+                "c1.core-relay.relay-net",
+                "k4.relay.relay-net"
+            ]
+        );
+    });
+}
+
+#[test]
+fn askers_sent_count_as_sessions_until_the_next_state() {
+    // c1 holds 89 of its 100 sessions and reports once a minute. The third
+    // asker would take it above 90 %: it is not given then.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let mut almost = state("eu-central", &["203.0.113.10:17443"], 1, 89);
+        almost.max_sessions = Some(100);
+        let _c1 = report(
+            &fixture,
+            ServerRole::CoreRelay,
+            "c1",
+            None,
+            almost,
+            Duration::from_secs(60),
+        );
+        answer_with(&fixture, |answer| answer["first"].is_object()).await;
+        // That was the first; one more fits, at 90 %.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let second = ask_from(&fixture, Some(enrolled(&fixture)), [127, 0, 0, 3].into()).await;
+        assert!(second.is_ok(), "{second:?}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let third = ask_from(&fixture, Some(enrolled(&fixture)), [127, 0, 0, 3].into()).await;
+        assert!(third.is_err(), "{third:?}");
     });
 }

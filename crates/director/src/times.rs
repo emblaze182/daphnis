@@ -381,6 +381,25 @@ impl Store {
         found
     }
 
+    /// Calls `each` with the session and figure of every core that has a
+    /// figure for `address`, of the smallest network that has any.
+    pub fn each_at(&self, address: IpAddr, mut each: impl FnMut(u64, Figure)) {
+        let address = address.to_canonical();
+        for &(v6, bits) in self.sizes.iter().rev() {
+            if v6 != address.is_ipv6() {
+                continue;
+            }
+            let Some(figures) = Network::of(address, bits).and_then(|n| self.by_network.get(&n))
+            else {
+                continue;
+            };
+            for (session, figure) in figures {
+                each(*session, *figure);
+            }
+            return;
+        }
+    }
+
     /// How many figures are kept, for all networks and cores.
     pub fn len(&self) -> usize {
         self.by_network.values().map(HashMap::len).sum()

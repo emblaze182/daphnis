@@ -9,9 +9,9 @@ answer carries all of it, on the same port as the relays, UDP 17443.
 Core relays and concentrators report themselves to every director (see
 [Reporting to the directors](relay-options.md#reporting-to-the-directors)).
 The director gives a relay by the name in its certificate, at the
-addresses it announced, and chooses by region order. The relays also report their connections'
-round-trip times by network, which the director keeps; choosing by them
-and by load is planned, not built. Directors find one another through the
+addresses it announced. It chooses by how far each relay is from the
+asker's network, as the relays report it, and by load (see [What it
+answers](#what-it-answers)). Directors find one another through the
 relays: a new one joins an active one, and no list of directors is kept
 anywhere.
 
@@ -40,6 +40,10 @@ director --network relay-net \
 | `--per-address N` | `60` | New connections a minute from one address; more are refused before the handshake |
 | `--per-second N` | `1000` | New connections a second in all; more are refused before the handshake |
 | `--silent-after SECONDS` | `15` | A relay core that has reported nothing for this long is given to no asker |
+| `--out-above PERCENT` | `90` | A relay whose least-loaded core is above this load is given to no asker |
+| `--penalty-from PERCENT` | `70` | Load above this adds to a relay's score |
+| `--penalty-max MS` | `200` | What a full core adds to a relay's score, rising evenly from `--penalty-from` |
+| `--near MS` | `5` | Relays this close to the best score are given in turn |
 | `--renew SECONDS` | off | Renews its certificate over MoQT once a third of its life has passed, retrying within SECONDS |
 | `--renew-at ADDRESS` | | The core relay it renews through |
 | `--renew-name NAME` | | The name in that core relay's certificate |
@@ -139,10 +143,30 @@ enroll e1.enroll.relay-net 198.51.100.50:17443
 
 ## What it answers
 
-- `first`, `second`, `third`: relays of the first region, a different
-  one first for each asker in turn. If that region has fewer than
-  three, relays of the next regions fill in.
-- `failover`: the first relay of each further region, up to two.
+- `first`, `second`: the relays with the best score, in any region of
+  the plan. The score is the median round-trip time the relay reported
+  for the asker's network, plus a penalty for load. Relays within
+  `--near` of the best are given in turn, a different one first for each
+  asker, so that one relay is not given to everybody.
+- `third`: a relay with no time for the asker's network yet, of the same
+  region as `first` if there is one. The asker's race to the three
+  measures it, and the relay reports the time from then on.
+- `failover`: the best relay of each of the next two regions of the
+  plan other than `first`'s.
+- For a network no relay has a time for, as a new provider's, the score
+  is the region's place in the plan and the load: the first region's
+  relays in turn, then the next regions'.
+
+The load of a relay is that of its least-loaded core, which the answer
+names: the higher of the share of a CPU it used and its sessions against
+its `--max-sessions`. Askers given a relay count as sessions there until
+its next report. Up to `--penalty-from` the load adds nothing; above, it
+adds up to `--penalty-max` at a full core, so a nearer relay that is
+busy gives way to a farther one that is not. A relay above `--out-above`
+is not given.
+
+The rest of the answer:
+
 - `enroll`: only for an asker with a birth certificate.
 - `directors`: every director known, this one first.
 - `time`: the director's clock in milliseconds, when it is

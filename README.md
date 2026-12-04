@@ -217,13 +217,12 @@ On Graviton4 every case delivered 99.98 % or more with a p99 under 1.2 ms. On In
 
 ## How it is checked
 
-- **447 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
+- **454 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
 - **A chaos test for a whole relay network** over real QUIC: paths are cut and slowed, relays shut down, die without a word and renew their certificates, and devices move and drop off, all while a call runs and firmware is fetched. Afterwards every device must be where the location service says, the call must carry voice again without a datagram carried twice, and no relay may hold anything left over.
 - **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
 
 ## Not built yet
 
-- The director chooses by region order alone: relays report their state to it, but round-trip times and load are not used yet.
 - With more than one core, a relay cannot yet link up to a relay above or answer local discovery.
 - Priorities, delivery timeouts and authorization tokens of MoQT are not handled.
 - A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side of the connection is not built.

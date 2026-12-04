@@ -56,7 +56,7 @@ use moqt_quic::moqt::{Message, Parameters};
 use quinn::rustls;
 use quinn::rustls::pki_types::CertificateDer;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -88,11 +88,18 @@ pub struct Place {
     pub core: Option<u64>,
 }
 
-/// A relay the director may send askers to: where it is, and its region.
+/// A relay the director may send askers to: where it is, its region, and
+/// the load of the core it would name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownRelay {
     pub place: Place,
     pub region: String,
+    /// The core's load in thousandths: the higher of its CPU and its
+    /// sessions, with the askers sent there since its last state, against
+    /// its `--max-sessions`.
+    pub load: u32,
+    /// The core as its state track names it, to count the askers sent.
+    pub state_core: Option<u8>,
 }
 
 /// What the director is told by its plan file. The relays and the other
@@ -203,87 +210,248 @@ pub enum Asker {
     Enrolled,
 }
 
-/// The answer for an asker: the JSON object, as text, or `None` when no
-/// relay is known. `turn` spreads askers over the home region's relays;
-/// `time` is left out when `None`. Relays of a region the plan does not
-/// name are not given. `directors` is every director known.
-pub fn answer(
-    plan: &Plan,
-    relays: &[KnownRelay],
-    directors: &[Place],
-    asker: Asker,
-    turn: usize,
-    time: Option<u64>,
-) -> Option<String> {
-    let relays: Vec<&KnownRelay> = relays
-        .iter()
-        .filter(|relay| plan.regions.contains(&relay.region))
-        .collect();
-    if relays.is_empty() {
+/// What an answer is made from.
+pub struct Asking<'a> {
+    pub plan: &'a Plan,
+    /// The relays to give, in name order ([`Director::known_relays`]).
+    pub relays: &'a [KnownRelay],
+    /// Every director known.
+    pub directors: &'a [Place],
+    /// The round-trip time from the asker's network at each relay, in
+    /// the relays' order, or empty when no relay has one
+    /// ([`times::Store::each_at`]).
+    pub times: &'a [Option<times::Figure>],
+    pub limits: &'a Limits,
+}
+
+/// An answer: the JSON object, as text, and which of the relays is first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub text: String,
+    pub first: usize,
+}
+
+/// How far apart two regions are in a score, so that region order comes
+/// before any load, for a network no relay has a time for.
+const REGION_APART_MS: f32 = 10_000.0;
+
+/// The answer for an asker, or `None` when no relay of the plan's regions
+/// is known below the load limit. `turn` takes relays near the best in
+/// turn; `time` is left out when `None`.
+///
+/// A relay's score is the median round-trip time from the asker's network
+/// there, plus a penalty for load: none up to `penalty_from`, rising to
+/// `penalty_max` at a full core. A relay above `out_above` is not given.
+/// `first` and `second` are the best by score, in turn among those within
+/// `near` of the best; `third` a relay with no time from the asker's
+/// network yet, of `first`'s region first, so that the asker's race
+/// measures it. The failovers are the best relay of each of the next two
+/// regions other than `first`'s. For a network no relay has a time for,
+/// the score is the region's place in the plan and the load.
+pub fn answer(asking: &Asking, asker: Asker, turn: usize, time: Option<u64>) -> Option<Answer> {
+    let plan = asking.plan;
+    let limits = asking.limits;
+    let relays = asking.relays;
+    let out = limits.out_above.saturating_mul(10);
+    let from = limits.penalty_from.saturating_mul(10).min(999);
+    let penalty_max = limits.penalty_max.as_secs_f32() * 1000.0;
+    // The relays that may be given, in the relays' order, which is by
+    // name: each with its region's place in the plan, its penalty for load
+    // and its time from the asker's network, in milliseconds.
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        at: usize,
+        rank: usize,
+        penalty: f32,
+        time: Option<f32>,
+    }
+    let mut pool: Vec<Candidate> = Vec::with_capacity(relays.len());
+    let mut timed = false;
+    for (at, relay) in relays.iter().enumerate() {
+        if relay.load > out {
+            continue;
+        }
+        let Some(rank) = plan
+            .regions
+            .iter()
+            .position(|region| *region == relay.region)
+        else {
+            continue;
+        };
+        let penalty = if relay.load <= from {
+            0.0
+        } else {
+            penalty_max * ((relay.load - from) as f32 / (1000 - from) as f32).min(1.0)
+        };
+        let time = asking
+            .times
+            .get(at)
+            .copied()
+            .flatten()
+            .map(|figure| figure.median_us as f32 / 1000.0);
+        timed |= time.is_some();
+        pool.push(Candidate {
+            at,
+            rank,
+            penalty,
+            time,
+        });
+    }
+    if pool.is_empty() {
         return None;
     }
-    let home = plan.regions.first();
-    let in_home: Vec<&KnownRelay> = relays
+    // By time where a relay has one, the others not at all; by region and
+    // load where none has.
+    let score = |candidate: &Candidate| -> f32 {
+        match candidate.time {
+            Some(time) => time + candidate.penalty,
+            None if timed => f32::INFINITY,
+            None => candidate.rank as f32 * REGION_APART_MS + candidate.penalty,
+        }
+    };
+    let near = limits.near.as_secs_f32() * 1000.0;
+    // Positions in `pool` taken so far.
+    let mut taken: Vec<usize> = Vec::with_capacity(3);
+    // Those within `near` of the best not taken: positions in `pool`, how
+    // many of them have the best score, and the best score.
+    struct Near {
+        list: Vec<usize>,
+        at_best: usize,
+        best: f32,
+    }
+    let near_ones = |taken: &[usize]| -> Near {
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !taken.contains(position))
+            .map(|(_, candidate)| score(candidate))
+            .fold(f32::INFINITY, f32::min);
+        if best == f32::INFINITY {
+            return Near {
+                list: Vec::new(),
+                at_best: 0,
+                best,
+            };
+        }
+        let mut at_best = 0;
+        let list = pool
+            .iter()
+            .enumerate()
+            .filter(|(position, candidate)| {
+                let score = score(candidate);
+                at_best += usize::from(score == best && !taken.contains(position));
+                score <= best + near && !taken.contains(position)
+            })
+            .map(|(position, _)| position)
+            .collect();
+        Near {
+            list,
+            at_best,
+            best,
+        }
+    };
+    // In turn among those near the best; the list is kept while the best
+    // stays, as when several share it.
+    let mut held = near_ones(&taken);
+    let mut take_near = |taken: &mut Vec<usize>| -> bool {
+        if held.list.is_empty() {
+            return false;
+        }
+        let position = held.list.remove(turn % held.list.len());
+        taken.push(position);
+        // The last of the best taken: the best is now another, farther.
+        if score(&pool[position]) == held.best {
+            held.at_best -= 1;
+            if held.at_best == 0 {
+                held = near_ones(taken);
+            }
+        }
+        true
+    };
+    take_near(&mut taken);
+    take_near(&mut taken);
+    // Third: a relay with no time yet, of the first's region first.
+    if timed && taken.len() == 2 {
+        let first_rank = pool[taken[0]].rank;
+        let untimed = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.time.is_none())
+            .min_by(|(_, a), (_, b)| {
+                (a.rank != first_rank, a.rank)
+                    .cmp(&(b.rank != first_rank, b.rank))
+                    .then(a.penalty.total_cmp(&b.penalty))
+            });
+        if let Some((position, _)) = untimed {
+            taken.push(position);
+        }
+    }
+    while taken.len() < 3 && take_near(&mut taken) {}
+    // Fewer than three with a score: the others, by region and load.
+    while taken.len() < 3 {
+        let next = pool
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !taken.contains(position))
+            .min_by(|(_, a), (_, b)| a.rank.cmp(&b.rank).then(a.penalty.total_cmp(&b.penalty)));
+        let Some((position, _)) = next else { break };
+        taken.push(position);
+    }
+    // The failovers: the best of each region other than the first's, in
+    // the plan's order; by time where it has one. One pass, the first of
+    // equals kept.
+    let first_rank = pool[taken[0]].rank;
+    let key = |candidate: &Candidate| match candidate.time {
+        Some(time) => (0, time + candidate.penalty),
+        None => (1, candidate.penalty),
+    };
+    let mut best: Vec<Option<(usize, (u8, f32))>> = vec![None; plan.regions.len()];
+    for (position, candidate) in pool.iter().enumerate() {
+        if candidate.rank == first_rank || taken.contains(&position) {
+            continue;
+        }
+        let new = key(candidate);
+        let held = &mut best[candidate.rank];
+        if held.is_none_or(|(_, old)| new.0.cmp(&old.0).then(new.1.total_cmp(&old.1)).is_lt()) {
+            *held = Some((position, new));
+        }
+    }
+    let chosen: Vec<usize> = taken.iter().map(|&position| pool[position].at).collect();
+    let failover: Vec<usize> = best
         .iter()
-        .copied()
-        .filter(|relay| Some(&relay.region) == home)
+        .flatten()
+        .map(|(position, _)| pool[*position].at)
+        .take(2)
         .collect();
-    let mut chosen: Vec<&Place> = Vec::new();
-    if !in_home.is_empty() {
-        for at in 0..in_home.len().min(3) {
-            chosen.push(&in_home[(turn + at) % in_home.len()].place);
-        }
-    }
-    // Fewer than three at home: the next regions' relays, in order.
-    let elsewhere = plan.regions.iter().skip(1).flat_map(|region| {
-        relays
-            .iter()
-            .copied()
-            .filter(move |relay| &relay.region == region)
-    });
-    for relay in elsewhere.clone() {
-        if chosen.len() == 3 {
-            break;
-        }
-        chosen.push(&relay.place);
-    }
-    // The failovers: the first relay of each further region not chosen.
-    let mut failover: Vec<&Place> = Vec::new();
-    for region in plan.regions.iter().skip(1) {
-        if failover.len() == 2 {
-            break;
-        }
-        if let Some(relay) = relays
-            .iter()
-            .find(|relay| &relay.region == region && !chosen.contains(&&relay.place))
-        {
-            failover.push(&relay.place);
-        }
-    }
 
+    let places =
+        |list: &[usize]| -> Vec<&Place> { list.iter().map(|&at| &relays[at].place).collect() };
     let mut out = String::with_capacity(1024);
     out.push_str("{\"version\":1,\"valid_for\":");
     out.push_str(&plan.valid_for.to_string());
-    for (key, place) in ["first", "second", "third"].iter().zip(&chosen) {
+    for (key, place) in ["first", "second", "third"].iter().zip(places(&chosen)) {
         out.push_str(&format!(",\"{key}\":"));
         put_place(&mut out, place);
     }
     out.push_str(",\"failover\":[");
-    put_places(&mut out, &failover);
+    put_places(&mut out, &places(&failover));
     out.push(']');
     if let (Asker::Born, Some(enroll)) = (asker, &plan.enroll) {
         out.push_str(",\"enroll\":");
         put_place(&mut out, enroll);
     }
     out.push_str(",\"directors\":[");
-    put_places(&mut out, &directors.iter().collect::<Vec<_>>());
+    put_places(&mut out, &asking.directors.iter().collect::<Vec<_>>());
     out.push(']');
     if let Some(time) = time {
         out.push_str(",\"time\":");
         out.push_str(&time.to_string());
     }
     out.push('}');
-    Some(out)
+    Some(Answer {
+        text: out,
+        first: chosen[0],
+    })
 }
 
 fn put_places(out: &mut String, places: &[&Place]) {
@@ -350,6 +518,15 @@ pub struct Limits {
     pub per_second: u32,
     /// A relay core that has reported nothing for this long is not given.
     pub silent_after: Duration,
+    /// A relay core whose load is above this, in percent, is not given.
+    pub out_above: u32,
+    /// Up to this load, in percent, a relay's score has no penalty.
+    pub penalty_from: u32,
+    /// The penalty of a full relay core, rising evenly from
+    /// `penalty_from`.
+    pub penalty_max: Duration,
+    /// Relays whose scores are this close to the best are taken in turn.
+    pub near: Duration,
 }
 
 impl Default for Limits {
@@ -358,6 +535,10 @@ impl Default for Limits {
             per_address: 60,
             per_second: 1000,
             silent_after: Duration::from_secs(15),
+            out_above: 90,
+            penalty_from: 70,
+            penalty_max: Duration::from_millis(200),
+            near: Duration::from_millis(5),
         }
     }
 }
@@ -366,6 +547,12 @@ impl Default for Limits {
 /// before it builds the list again: building it copies every relay, which
 /// at a few thousand relays cost more than the rest of an answer.
 const KNOWN_FOR: Duration = Duration::from_millis(100);
+
+/// The relays to give, and the relay of each session.
+struct Known {
+    relays: Vec<KnownRelay>,
+    by_session: HashMap<u64, usize>,
+}
 
 /// How often the director builds its list of directors again, and sends
 /// it where it has changed.
@@ -390,6 +577,26 @@ struct Reported {
     state: state::State,
     at: Instant,
     session: u64,
+    /// Askers sent to it as `first` since this state.
+    sent: Cell<u64>,
+}
+
+impl Reported {
+    /// The core's load in thousandths ([`KnownRelay::load`]).
+    fn load(&self) -> u32 {
+        let state = &self.state;
+        let cpu = (state.cpu.max(0.0) * 1000.0)
+            .round()
+            .min(f64::from(u32::MAX)) as u32;
+        let sessions = match state.max_sessions {
+            Some(max) if max > 0 => {
+                let held = state.sessions.saturating_add(self.sent.get());
+                u32::try_from(held.saturating_mul(1000) / max).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        };
+        cpu.max(sessions)
+    }
 }
 
 /// The director: its plan, the relays' states and its clock.
@@ -400,7 +607,7 @@ pub struct Director {
     /// Numbers the relays' sessions, to forget a core with its session.
     sessions: Cell<u64>,
     /// The relays to give, as built last, and when ([`KNOWN_FOR`]).
-    known: RefCell<Option<(Instant, Rc<Vec<KnownRelay>>)>>,
+    known: RefCell<Option<(Instant, Rc<Known>)>>,
     clock: moqt_quic::Clock,
     /// Spreads askers over the home region's relays.
     turn: Cell<usize>,
@@ -622,10 +829,11 @@ impl Director {
 
     /// The relays to give now, in name order: each relay that has a core
     /// that reported within `silent_after` and does not drain; for one with
-    /// several cores, the core with the fewest sessions.
+    /// several cores, the core with the least load, then the fewest
+    /// sessions.
     pub fn known_relays(&self) -> Vec<KnownRelay> {
         let mut relays: Vec<KnownRelay> = Vec::new();
-        let mut fewest: Vec<u64> = Vec::new();
+        let mut fewest: Vec<(u32, u64)> = Vec::new();
         let silent_after = self.limits.silent_after;
         for ((name, core), reported) in self.relays.borrow().iter() {
             let state = &reported.state;
@@ -643,29 +851,48 @@ impl Director {
                             core: None,
                         },
                         region: state.region.clone(),
+                        load: u32::MAX,
+                        state_core: *core,
                     });
-                    fewest.push(u64::MAX);
+                    fewest.push((u32::MAX, u64::MAX));
                     relays.len() - 1
                 }
             };
-            if state.cores > 1 && state.sessions < fewest[at] {
-                fewest[at] = state.sessions;
-                relays[at].place.core = core.map(u64::from);
+            let load = reported.load();
+            if (load, state.sessions) < fewest[at] {
+                fewest[at] = (load, state.sessions);
+                let relay = &mut relays[at];
+                relay.load = load;
+                relay.state_core = *core;
+                relay.place.core = if state.cores > 1 {
+                    core.map(u64::from)
+                } else {
+                    None
+                };
             }
         }
         relays
     }
 
-    /// [`Director::known_relays`], built again at most every [`KNOWN_FOR`]
-    /// and at once after a relay's session ended.
-    fn relays_to_give(&self) -> Rc<Vec<KnownRelay>> {
+    /// [`Director::known_relays`], with each relay's sessions, built
+    /// again at most every [`KNOWN_FOR`] and at once after a relay's
+    /// session ended.
+    fn relays_to_give(&self) -> Rc<Known> {
         let mut known = self.known.borrow_mut();
         match &*known {
             Some((built, relays)) if built.elapsed() < KNOWN_FOR => relays.clone(),
             _ => {
-                let relays = Rc::new(self.known_relays());
-                *known = Some((Instant::now(), relays.clone()));
-                relays
+                let relays = self.known_relays();
+                let mut by_session = HashMap::with_capacity(relays.len());
+                let reports = self.relays.borrow();
+                for ((name, _), reported) in reports.iter() {
+                    if let Ok(at) = relays.binary_search_by(|relay| relay.place.name.cmp(name)) {
+                        by_session.insert(reported.session, at);
+                    }
+                }
+                let fresh = Rc::new(Known { relays, by_session });
+                *known = Some((Instant::now(), fresh.clone()));
+                fresh
             }
         }
     }
@@ -907,6 +1134,7 @@ impl Director {
                         state,
                         at: Instant::now(),
                         session: id,
+                        sent: Cell::new(0),
                     },
                 );
             }
@@ -987,7 +1215,8 @@ impl Director {
             connection.close(UNAUTHORIZED.into(), b"a certificate is needed");
             return;
         };
-        let relays = self.relays_to_give();
+        let known = self.relays_to_give();
+        let relays = &known.relays;
         if relays.is_empty() {
             connection.close(NO_RELAY.into(), b"no relay known yet");
             return;
@@ -1006,10 +1235,52 @@ impl Director {
         self.turn.set(turn.wrapping_add(1));
         let time = self.clock.synchronised().then(now_ms);
         let directors = self.places.borrow().clone();
-        let Some(text) = answer(&self.plan.borrow(), &relays, &directors, asker, turn, time) else {
-            connection.close(NO_RELAY.into(), b"no relay of the plan's regions");
+        // The time from the asker's network at each relay: at a relay of
+        // several cores, the core with the most connections there.
+        let mut from: Vec<Option<times::Figure>> = Vec::new();
+        self.times
+            .borrow()
+            .each_at(connection.remote_address().ip(), |session, figure| {
+                let Some(&at) = known.by_session.get(&session) else {
+                    return;
+                };
+                if from.is_empty() {
+                    from.resize(relays.len(), None);
+                }
+                if from[at].is_none_or(|held| figure.connections > held.connections) {
+                    from[at] = Some(figure);
+                }
+            });
+        // The plan is borrowed for the answer alone, not while it is sent,
+        // so that a new plan can be taken meanwhile.
+        let answered = {
+            let plan = self.plan.borrow();
+            let asking = Asking {
+                plan: &plan,
+                relays,
+                directors: &directors,
+                times: &from,
+                limits: &self.limits,
+            };
+            answer(&asking, asker, turn, time)
+        };
+        let Some(answered) = answered else {
+            connection.close(
+                NO_RELAY.into(),
+                b"no relay of the plan's regions below its limit",
+            );
             return;
         };
+        // Counted as a session there until the core's next state.
+        let first = &relays[answered.first];
+        if let Some(reported) = self
+            .relays
+            .borrow()
+            .get(&(first.place.name.clone(), first.state_core))
+        {
+            reported.sent.set(reported.sent.get() + 1);
+        }
+        let text = answered.text;
         if send.write_all(text.as_bytes()).await.is_ok() && send.finish().is_ok() {
             // The asker closes once it has read the answer.
             let _ = tokio::time::timeout(REQUEST_WAIT, connection.closed()).await;
@@ -1090,7 +1361,78 @@ mod tests {
                 core: None,
             },
             region: region.to_string(),
+            load: 0,
+            state_core: None,
         }
+    }
+
+    /// `relay` at `load` thousandths of a core.
+    fn loaded(name: &str, region: &str, address: &str, load: u32) -> KnownRelay {
+        KnownRelay {
+            load,
+            ..relay(name, region, address)
+        }
+    }
+
+    /// Round-trip times from the asker's network, in milliseconds, by
+    /// the relays' short names, in the order of [`relays`].
+    fn times(of: &[(&str, u32)]) -> Vec<Option<times::Figure>> {
+        relays()
+            .iter()
+            .map(|relay| {
+                let short = relay.place.name.split('.').next().unwrap();
+                let (_, ms) = of.iter().find(|(name, _)| *name == short)?;
+                Some(times::Figure {
+                    connections: 10,
+                    min_us: ms * 1000 / 2,
+                    median_us: ms * 1000,
+                })
+            })
+            .collect()
+    }
+
+    /// The answer, parsed, and the index of its first relay.
+    fn chosen(
+        relays: &[KnownRelay],
+        times: &[Option<times::Figure>],
+        limits: &Limits,
+        turn: usize,
+    ) -> Option<(serde_json::Value, usize)> {
+        let plan = Plan::read(PLAN).unwrap();
+        let asking = Asking {
+            plan: &plan,
+            relays,
+            directors: &[],
+            times,
+            limits,
+        };
+        let answer = answer(&asking, Asker::Enrolled, turn, None)?;
+        Some((serde_json::from_str(&answer.text).unwrap(), answer.first))
+    }
+
+    /// The short names of `first`, `second` and `third`, and of the
+    /// failovers.
+    fn short_names(answer: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+        let short = |place: &serde_json::Value| {
+            place["name"]
+                .as_str()
+                .unwrap_or_default()
+                .split('.')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let three = ["first", "second", "third"]
+            .iter()
+            .map(|key| short(&answer[key]))
+            .collect();
+        let failover = answer["failover"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(short)
+            .collect();
+        (three, failover)
     }
 
     fn relays() -> Vec<KnownRelay> {
@@ -1153,8 +1495,16 @@ mod tests {
     fn askers_are_spread_over_the_home_region_and_failovers_come_from_others() {
         let plan = Plan::read(PLAN).unwrap();
         let relays = relays();
+        let limits = Limits::default();
+        let asking = Asking {
+            plan: &plan,
+            relays: &relays,
+            directors: &[],
+            times: &[],
+            limits: &limits,
+        };
         let names = |turn| {
-            let text = answer(&plan, &relays, &[], Asker::Enrolled, turn, None).unwrap();
+            let text = answer(&asking, Asker::Enrolled, turn, None).unwrap().text;
             ["c1.", "c2.", "k4."]
                 .iter()
                 .map(|name| text.find(name).unwrap())
@@ -1165,7 +1515,7 @@ mod tests {
         let second = names(1);
         assert!(first[0] < first[1] && first[1] < first[2], "{first:?}");
         assert!(second[1] < second[2] && second[2] < second[0], "{second:?}");
-        let text = answer(&plan, &relays, &[], Asker::Enrolled, 0, None).unwrap();
+        let text = answer(&asking, Asker::Enrolled, 0, None).unwrap().text;
         let failover = &text[text.find("\"failover\"").unwrap()..];
         assert!(failover.find("c7.").unwrap() < failover.find("c9.").unwrap());
         // A relay of a region the plan does not name is not given.
@@ -1174,14 +1524,150 @@ mod tests {
 
     #[test]
     fn without_a_relay_of_the_plans_regions_there_is_no_answer() {
-        let plan = Plan::read(PLAN).unwrap();
-        assert_eq!(answer(&plan, &[], &[], Asker::Born, 0, None), None);
+        let limits = Limits::default();
+        assert_eq!(chosen(&[], &[], &limits, 0), None);
         let elsewhere = [relay(
             "x1.core-relay.relay-net",
             "elsewhere",
             "192.0.2.99:1",
         )];
-        assert_eq!(answer(&plan, &elsewhere, &[], Asker::Born, 0, None), None);
+        let times = times(&[("x1", 5)]);
+        assert_eq!(chosen(&elsewhere, &times, &limits, 0), None);
+    }
+
+    #[test]
+    fn the_shortest_time_from_the_askers_network_comes_first_in_any_region() {
+        // c7 in the second region is nearest; k4 has no figure yet and is
+        // third, so the asker's race measures it; the failovers are the
+        // best of the regions other than the first's.
+        let limits = Limits::default();
+        let times = times(&[("c7", 10), ("c1", 40), ("c2", 60), ("c9", 120)]);
+        let (answer, first) = chosen(&relays(), &times, &limits, 0).unwrap();
+        let (three, failover) = short_names(&answer);
+        assert_eq!(three, ["c7", "c1", "k4"]);
+        assert_eq!(failover, ["c2", "c9"]);
+        assert_eq!(relays()[first].place.name, "c7.core-relay.relay-net");
+    }
+
+    #[test]
+    fn relays_near_the_best_are_taken_in_turn() {
+        // c1 and c2 are within 5 ms of each other; c7 is not.
+        let limits = Limits::default();
+        let times = times(&[("c1", 40), ("c2", 43), ("c7", 49)]);
+        let firsts: Vec<String> = (0..4)
+            .map(|turn| {
+                short_names(&chosen(&relays(), &times, &limits, turn).unwrap().0).0[0].clone()
+            })
+            .collect();
+        assert_eq!(firsts, ["c1", "c2", "c1", "c2"]);
+        let (three, _) = short_names(&chosen(&relays(), &times, &limits, 0).unwrap().0);
+        assert_eq!(three, ["c1", "c2", "k4"]);
+        // Wider, c7 is in the turn too.
+        let wide = Limits {
+            near: Duration::from_millis(10),
+            ..limits
+        };
+        let firsts: Vec<String> = (0..3)
+            .map(|turn| {
+                short_names(&chosen(&relays(), &times, &wide, turn).unwrap().0).0[0].clone()
+            })
+            .collect();
+        assert_eq!(firsts, ["c1", "c2", "c7"]);
+    }
+
+    #[test]
+    fn load_adds_to_the_time_and_a_relay_above_the_limit_is_left_out() {
+        let limits = Limits::default();
+        let times = times(&[("c7", 10), ("c1", 40), ("c2", 60)]);
+        let mut relays = relays();
+        // c7 at 85 %: half the way from 70 % to 100 %, 100 ms more.
+        relays[3].load = 850;
+        let (answer, _) = chosen(&relays, &times, &limits, 0).unwrap();
+        assert_eq!(short_names(&answer).0, ["c1", "c2", "k4"]);
+        // At 95 % it is given to no asker, not even as a failover.
+        relays[3].load = 950;
+        let (answer, _) = chosen(&relays, &times, &limits, 0).unwrap();
+        let text = answer.to_string();
+        assert!(!text.contains("c7."), "{text}");
+        // Up to 70 % the load adds nothing.
+        relays[3].load = 700;
+        let (answer, _) = chosen(&relays, &times, &limits, 0).unwrap();
+        assert_eq!(short_names(&answer).0[0], "c7");
+        // With nothing but relays above the limit there is no answer.
+        let full: Vec<KnownRelay> = relays
+            .iter()
+            .map(|relay| KnownRelay {
+                load: 950,
+                ..relay.clone()
+            })
+            .collect();
+        assert_eq!(chosen(&full, &times, &limits, 0), None);
+    }
+
+    #[test]
+    fn a_network_no_relay_has_seen_goes_by_region_and_load() {
+        let limits = Limits::default();
+        let mut relays = relays();
+        // c1 at 80 %: after the home region's others, before the next
+        // region.
+        relays[0] = loaded(
+            "c1.core-relay.relay-net",
+            "eu-central",
+            "203.0.113.10:17443",
+            800,
+        );
+        let (answer, _) = chosen(&relays, &[], &limits, 0).unwrap();
+        let (three, failover) = short_names(&answer);
+        assert_eq!(three, ["c2", "k4", "c1"]);
+        assert_eq!(failover, ["c7", "c9"]);
+        let (answer, _) = chosen(&relays, &[], &limits, 1).unwrap();
+        assert_eq!(short_names(&answer).0, ["k4", "c2", "c1"]);
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release -p director --lib measure_answer -- --ignored --nocapture"]
+    fn measure_answer() {
+        // 3,000 relays in one region, as in director-load; without times,
+        // and with a time at every relay.
+        let plan = Plan::read("regions here\n").unwrap();
+        let relays: Vec<KnownRelay> = (0..3000u32)
+            .map(|i| {
+                let [_, a, b, c] = i.to_be_bytes();
+                relay(
+                    &format!("r{i:05}.core-relay.relay-net"),
+                    "here",
+                    &format!("10.{a}.{b}.{c}:17443"),
+                )
+            })
+            .collect();
+        let timed: Vec<Option<times::Figure>> = (0..3000u32)
+            .map(|i| {
+                Some(times::Figure {
+                    connections: 10,
+                    min_us: 5_000,
+                    median_us: 8_000 + i % 20_000,
+                })
+            })
+            .collect();
+        let limits = Limits::default();
+        for (what, times) in [("no times", &[][..]), ("all timed", &timed[..])] {
+            let asking = Asking {
+                plan: &plan,
+                relays: &relays,
+                directors: &[],
+                times,
+                limits: &limits,
+            };
+            let mut best = Duration::MAX;
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                for turn in 0..2000 {
+                    std::hint::black_box(answer(&asking, Asker::Enrolled, turn, None));
+                }
+                best = best.min(started.elapsed() / 2000);
+            }
+            println!("MEASURE answer, 3000 relays, {what}: {best:?} (best of 5 x 2000)");
+        }
     }
 
     #[test]

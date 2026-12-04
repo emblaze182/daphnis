@@ -5,6 +5,8 @@
 //!                 --announce ADDRESS ... [--join ADDRESS ...]
 //!                 [--listen ADDRESS] [--reload SECONDS]
 //!                 [--per-address N] [--per-second N] [--silent-after SECONDS]
+//!                 [--out-above PERCENT] [--penalty-from PERCENT]
+//!                 [--penalty-max MS] [--near MS]
 //!                 [--renew SECONDS --renew-at ADDRESS --renew-name NAME]
 //!                 [--enroll-code FILE --enroll-at ADDRESS
 //!                  --enroll-name NAME --name NAME]
@@ -33,7 +35,16 @@
 //! Its certificate is renewed as every server's is: a `--cert`
 //! file written anew is taken while it runs, looked at every `--reload`
 //! seconds (the key written first); an asker's connection lasts one
-//! answer, so none outlives the old one. `--renew SECONDS` renews it over
+//! answer, so none outlives the old one.
+//!
+//! It chooses by the round-trip times the relays report from the asker's
+//! network, plus a penalty for load: none up to `--penalty-from` percent
+//! (70), rising to `--penalty-max` milliseconds (200) at a full core; a
+//! relay core above `--out-above` percent (90) is given to no asker; relays
+//! within `--near` milliseconds (5) of the best are taken in turn
+//! (`director::answer`).
+//!
+//! `--renew SECONDS` renews its certificate over
 //! MoQT once a third of its life has passed, retrying within SECONDS,
 //! through the core relay at `--renew-at` whose certificate names
 //! `--renew-name`, on `.relay/director/<name>`; the new certificate is
@@ -54,6 +65,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// A share in percent, 0 to 100.
+fn percent(value: &str) -> Result<u32, Failure> {
+    match value.parse()? {
+        share @ 0..=100 => Ok(share),
+        _ => Err(format!("{value} is no percentage from 0 to 100").into()),
+    }
+}
 
 /// How long a director that leaves goes on after saying so, for the word
 /// to reach its relays.
@@ -94,6 +113,10 @@ fn main() -> Result<(), Failure> {
             "--per-address" => limits.per_address = value.parse()?,
             "--per-second" => limits.per_second = value.parse()?,
             "--silent-after" => limits.silent_after = Duration::from_secs(value.parse()?),
+            "--out-above" => limits.out_above = percent(value)?,
+            "--penalty-from" => limits.penalty_from = percent(value)?,
+            "--penalty-max" => limits.penalty_max = Duration::from_millis(value.parse()?),
+            "--near" => limits.near = Duration::from_millis(value.parse()?),
             "--renew" => renew = Some(Duration::from_secs(value.parse()?)),
             "--renew-at" => renew_at = Some(value.parse()?),
             "--renew-name" => renew_name = Some(value.clone()),
