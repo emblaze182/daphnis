@@ -183,6 +183,38 @@ When 30,000 devices subscribe at once, all of them are subscribed within 6 s, in
 - With 100,000 devices changing relay every second, a location server uses 15 to 21 % of a core and is at most 1.4 ms behind at p99.
 - Finding a device takes 54 to 60 ns in memory. Over the network one server answers about 430,000 lookups a second at 71 % of a core, each within 0.26 ms at p99.
 
+### On AWS, over a real network
+
+The relay program with `--cores` on one server, the devices and the load on a second server of the same kind, both in one cluster placement group. The scripts that build and run it all are in `scripts/`.
+
+**A million devices and a thousand calls on one server** (`scripts/aws-idle-bench.sh`, one run): an `r8g.4xlarge` (AWS Graviton4, 16 vCPUs, 128 GiB), the relay on 15 of its cores. Each device has its own certificate, which the relay checks, holds a waiting subscription and sends a keep-alive every 10 s. A call server connected to every core reaches devices and is reached by them.
+
+| | Measured |
+|---|---|
+| Devices connected and subscribed | 1,000,000 in 107 s (9,400 a second), all still connected after a quiet minute |
+| Relay CPU for a new connection, certificate checked | 487 µs |
+| Memory a device | 65 KB, 62 GiB for the million |
+| Relay CPU with all of them idle | 0.99 of the 15 cores: 1 µs a device a second |
+| The call server reaches a waiting device (1,000 of them) | 0.27 ms at the median, 0.65 ms at p99 |
+| A device reaches the call server (1,000 of them) | 0.41 ms at the median, 0.88 ms at p99 |
+| 1,000 calls set up (2,000 voice legs) | in 0.5 s |
+| Voice for 30 s, a datagram every 20 ms each way | 176,600 datagrams a second, 100.00 % delivered, 0.55 ms at the median, 62 ms at p99 |
+| Relay CPU for the voice | 2.9 cores: 10.8 µs a datagram |
+
+So a million idle devices and a thousand calls keep about four of the server's 15 relay cores busy and fill half its memory; memory is what runs out first. The voice's p99 is not the relay's alone: the load server went past AWS's packet allowance for its instance (74,000 packets held back, `pps_allowance_exceeded`) and sent 176,600 of the 200,000 datagrams a second it meant to.
+
+**Cost per datagram as cores are added** (`scripts/aws-cores-bench.sh`, median of 5 runs): 750 voice streams a relay core, a datagram every 20 ms each. Each figure is the relay's CPU for a datagram in.
+
+| Relay cores | Voice streams | Graviton4 `c8g.4xlarge` | Intel `c7i.4xlarge` |
+|---|---|---|---|
+| 1 | 750 | 9.3 µs | 10.1 µs |
+| 4 | 3,000 | 9.8 µs | 13.2 µs |
+| 8 | 6,000 | 11.2 µs | 16.7 µs |
+| 15 | 11,250 | 12.8 µs | 20.2 µs |
+| 16 | 12,000 | 12.6 µs | 20.3 µs |
+
+On Graviton4 every case delivered 99.98 % or more with a p99 under 1.2 ms. On Intel the cost rises once the relays share physical cores (8 of them, 16 hyperthreads): with all 16 taken, 99.91 % was delivered and p99 was 40 ms. On such a server, give the relay at most one core per physical core.
+
 ## How it is checked
 
 - **431 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
