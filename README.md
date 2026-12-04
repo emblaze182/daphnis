@@ -217,8 +217,9 @@ On Graviton4 every case delivered 99.98 % or more with a p99 under 1.2 ms. On In
 
 ## How it is checked
 
-- **490 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
+- **493 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
 - **A chaos test for a whole relay network** over real QUIC: paths are cut and slowed, relays shut down, die without a word and renew their certificates, and devices move and drop off, all while a call runs and firmware is fetched. Afterwards every device must be where the location service says, the call must carry voice again without a datagram carried twice, and no relay may hold anything left over.
+- **Coverage-guided fuzzing** (libFuzzer) of what a relay reads from others: device certificates, MoQT messages, datagrams and streams, and the director's tracks and answers. What a reader takes must be written back by its writer and read again the same. It runs in an image of its own with a nightly compiler, apart from the build.
 - **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
 
 ## Not built yet
@@ -236,6 +237,7 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 ./run lint               formatting, clippy and the dependency checks
 ./run moqt-relay-test    load test of one relay core with voice
 ./run moqt-location-test the location service at device scale
+./run fuzz wire 600       fuzz the MoQT readers for ten minutes
 ```
 
 `./run` alone lists every command. The manuals are in [manual/relay](manual/relay/README.md) and [manual/certificates](manual/certificates/README.md). Every program takes its options on the command line or from a TOML file given with `-f` ([A configuration file](manual/relay/relay-options.md#a-configuration-file)).

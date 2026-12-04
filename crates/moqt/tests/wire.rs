@@ -401,6 +401,22 @@ fn a_voice_datagram_is_small() {
 }
 
 #[test]
+fn an_empty_object_that_ends_its_group_keeps_its_end_of_group() {
+    // A status datagram cannot end a group (11.3.1), so an empty object
+    // that does is written with END_OF_GROUP and no payload, a form the
+    // draft's types allow: a relay passes on what a publisher sent.
+    let last = ObjectDatagram {
+        object: 5,
+        end_of_group: true,
+        ..datagram(ObjectContent::Payload(&[]))
+    };
+    let mut bytes = Vec::new();
+    last.encode(&mut bytes).unwrap();
+    assert_eq!(bytes[0], 0x0A);
+    assert_eq!(ObjectDatagram::decode(&bytes).unwrap(), last);
+}
+
+#[test]
 fn an_empty_normal_object_is_sent_as_a_status() {
     let mut bytes = Vec::new();
     datagram(ObjectContent::Payload(&[]))

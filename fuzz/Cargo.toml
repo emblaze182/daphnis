@@ -1,0 +1,57 @@
+# Coverage-guided fuzz targets, built only in the fuzzing image with
+# a nightly compiler: `./run fuzz <target> [seconds]`. Not part of the
+# workspace, with its own lock file, so libfuzzer-sys never reaches the
+# relay's dependencies or its cargo-deny check.
+[package]
+name = "daphnis-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+device-auth = { path = "../crates/device-auth" }
+director = { path = "../crates/director" }
+moqt = { path = "../crates/moqt" }
+
+# The relay's own patched quinn-proto, as in the workspace.
+[patch.crates-io]
+quinn-proto = { path = "../vendor/quinn-proto" }
+
+[[bin]]
+name = "certificate"
+path = "fuzz_targets/certificate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "director"
+path = "fuzz_targets/director.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the starting inputs of each target from the crates' own writers:
+# `./run fuzz` runs it first.
+[[bin]]
+name = "seeds"
+path = "src/seeds.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

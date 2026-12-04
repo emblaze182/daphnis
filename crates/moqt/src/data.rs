@@ -116,8 +116,13 @@ impl<'a> ObjectDatagram<'a> {
         use datagram_bit::*;
         let mut kind = 0;
         let content = match self.content {
-            // An empty normal object is sent as a status (11.2.1.1).
-            ObjectContent::Payload([]) => ObjectContent::Status(STATUS_NORMAL),
+            // An empty normal object is sent as a status (11.2.1.1); one
+            // that ends its group cannot be, as a status datagram cannot
+            // end a group (11.3.1): it goes with END_OF_GROUP and no
+            // payload.
+            ObjectContent::Payload([]) if !self.end_of_group => {
+                ObjectContent::Status(STATUS_NORMAL)
+            }
             other => other,
         };
         if let Some(properties) = self.properties {
@@ -626,7 +631,9 @@ impl FetchStream {
             if object < prior {
                 return Err(Error::Protocol("objects out of order in a group"));
             }
-            if object != prior + 1 {
+            // Without the delta the next ID is the prior one plus one,
+            // which the highest ID does not have.
+            if prior.checked_add(1) != Some(object) {
                 flags |= OBJECT_DELTA;
                 varint::put(&mut fields, object - prior);
             }

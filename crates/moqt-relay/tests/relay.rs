@@ -606,6 +606,41 @@ async fn a_broken_object_closes_its_publisher_and_nobody_else() {
 }
 
 #[tokio::test]
+async fn an_empty_object_that_ends_its_group_is_passed_on() {
+    // Draft 18 lets a datagram end its group with no payload (11.3.1),
+    // where a status datagram cannot end one. The relay passes it on, and
+    // the publisher's session stays.
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _subscription = subscription.unwrap();
+
+        // END_OF_GROUP with the default priority (0x0A), alias 1, group 7,
+        // object 3, and nothing after.
+        publisher
+            .send_datagram(vec![0x0A, 0x01, 0x07, 0x03].into())
+            .unwrap();
+        let datagram = within(subscriber.read_datagram()).await.unwrap();
+        let object = ObjectDatagram::decode(&datagram).unwrap();
+        assert_eq!(
+            (object.group, object.object, object.end_of_group),
+            (7, 3, true)
+        );
+        assert_eq!(object.content, ObjectContent::Payload(b""));
+        assert!(publisher.connection().close_reason().is_none());
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_subscriber_that_cannot_keep_up_loses_its_stream_and_delays_nobody() {
     run(async {
         let fixture = Fixture::start();

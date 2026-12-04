@@ -47,7 +47,37 @@ services:
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/target
 
+  # Coverage-guided fuzzing only: its own image with a nightly compiler and
+  # cargo-fuzz, its own crates and build folder. `fuzz` runs with no
+  # network and the project read-only; findings and the corpus go to their
+  # own volume. `fuzz-net` only downloads the fuzz crate's dependencies.
+  fuzz:
+    build:
+      context: ./docker
+      dockerfile: fuzz.Dockerfile
+    image: daphnis-fuzz:1
+    working_dir: /work
+    network_mode: none
+    environment:
+      CARGO_NET_OFFLINE: "true"
+    volumes:
+      - .:/work:ro
+      - fuzz-registry:/usr/local/cargo/registry
+      - fuzz-target:/target
+      # cargo-fuzz writes here whatever it is told; the folder is in the
+      # project, ignored by git, and this volume makes it writable.
+      - fuzz-out:/work/fuzz/artifacts
+  fuzz-net:
+    image: daphnis-fuzz:1
+    working_dir: /work
+    volumes:
+      - .:/work:ro
+      - fuzz-registry:/usr/local/cargo/registry
+
 volumes:
   cargo-registry:
   cargo-advisories:
   cargo-target:
+  fuzz-registry:
+  fuzz-target:
+  fuzz-out:

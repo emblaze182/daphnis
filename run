@@ -6,11 +6,14 @@ cd "$(dirname "$0")"
 
 # Builds and tests run with no network and a read-only project folder.
 # Crates and the advisory database are downloaded first, by `fetch`,
-# whenever Cargo.lock has changed; downloading runs no crate code.
+# whenever Cargo.lock or the fuzz crate's lock has changed; downloading
+# runs no crate code.
 in_net() { docker compose run --rm net "$@"; }
 fetch() {
   in_net sh -c 'cargo fetch --locked && cargo deny fetch'
-  shasum Cargo.lock > .fetched-lock
+  docker compose build -q fuzz
+  docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
+  shasum Cargo.lock fuzz/Cargo.lock > .fetched-lock
 }
 in_docker() {
   shasum -s -c .fetched-lock 2>/dev/null || fetch
@@ -19,8 +22,14 @@ in_docker() {
 
 case "${1:-help}" in
   test)    in_docker cargo test --workspace --all-features ;;
-  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
-  fmt)     docker compose run --rm edit cargo fmt --all ;;
+  lint)
+    in_docker sh -c 'cargo fmt --all --check && rustfmt --check --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check'
+    # The fuzz targets are outside the workspace: they are built here too,
+    # in their own image, so that a change to the crates cannot break them
+    # unseen.
+    docker compose build -q fuzz
+    docker compose run --rm fuzz cargo check --locked --manifest-path fuzz/Cargo.toml --target-dir /target/fuzz --bins ;;
+  fmt)     docker compose run --rm edit sh -c 'cargo fmt --all && rustfmt --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs' ;;
   fetch)   fetch ;;
   bench)   in_docker cargo bench --workspace --all-features ;;
   moqt-relay-test) in_docker scripts/moqt-relay-sweep.sh ;;
@@ -40,6 +49,19 @@ case "${1:-help}" in
     docker compose run --rm --cap-add PERFMON dev scripts/device-cert-profile.sh ;;
   buffer-test) shift; in_docker scripts/buffer-sweep.sh "$@" ;;
   idle-cost) shift; in_docker cargo run --release -p quic-idle -- "$@" ;;
+  fuzz)
+    # Coverage-guided: ./run fuzz certificate|wire|director [seconds]. The
+    # corpus and findings stay in the fuzz-out volume, at fuzz/artifacts/
+    # in the container: findings in fuzz/artifacts/<target>/. Each starts
+    # from well-formed inputs the crates' own writers make (fuzz/src/seeds.rs).
+    target="${2:?certificate, wire or director}"; seconds="${3:-60}"
+    shasum -s -c .fetched-lock 2>/dev/null || fetch
+    docker compose build -q fuzz
+    docker compose run --rm fuzz sh -c "mkdir -p fuzz/artifacts/corpus/$target fuzz/artifacts/$target && \
+      cargo run --locked -q --manifest-path fuzz/Cargo.toml --target-dir /target/fuzz-seeds --bin seeds fuzz/artifacts/seeds && \
+      cargo fuzz run --fuzz-dir fuzz --target-dir /target/fuzz $target \
+        fuzz/artifacts/corpus/$target fuzz/artifacts/seeds/$target -- \
+        -max_total_time=$seconds -artifact_prefix=fuzz/artifacts/$target/" ;;
   check)   "$0" lint && "$0" test ;;
   shell)   in_docker bash ;;
   *)
@@ -48,10 +70,12 @@ Usage: ./run <command>
 
   test     Run all saved tests
   lint     Check formatting, common mistakes, and dependencies against the
-           RustSec advisories, allowed sources and licences (cargo-deny)
+           RustSec advisories, allowed sources and licences (cargo-deny);
+           and that the fuzz targets build
   fmt      Format the code (the only command that may change the project)
-  fetch    Download crates and the advisory database. Runs by itself when
-           Cargo.lock has changed; run it by hand for fresh advisories
+  fetch    Download crates, the fuzz crate's too, and the advisory
+           database. Runs by itself when a lock file has changed; run it by
+           hand for fresh advisories
   bench    Run all benchmarks
   idle-cost [--count N] [--window S] [--keepalive S] [--concurrency N]
            Measure what idle QUIC connections cost
@@ -86,6 +110,10 @@ Usage: ./run <command>
   moqt-profile
            Where one MoQT relay core spends its time under voice load
            (perf, relay thread only)
+  fuzz certificate|wire|director [seconds]
+           Coverage-guided fuzzing (libFuzzer) of what the relays read
+           from others: device certificates, MoQT messages and objects,
+           the director's tracks and answers; 60 s unless given
   check    Run lint and test
   shell    Open a shell inside the build container
 HELP

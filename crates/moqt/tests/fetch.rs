@@ -261,6 +261,19 @@ fn writing_out_of_order_is_refused() {
 }
 
 #[test]
+fn the_highest_object_id_is_written_back_as_read() {
+    // In one group the Object ID is the prior one plus the delta
+    // (11.4.4.1), so a delta of 0 gives the same ID again, also the
+    // highest a vi64 holds; it is written back without overflowing.
+    let items = [
+        object(0, Some(0), u64::MAX, b"a"),
+        object(0, Some(0), u64::MAX, b"b"),
+    ];
+    let bytes = write_all(&items, false);
+    assert_eq!(read_all(&bytes, false), items);
+}
+
+#[test]
 fn damaged_fetch_input_never_panics() {
     let good = write_all(
         &[
