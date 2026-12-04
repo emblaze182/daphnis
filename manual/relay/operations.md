@@ -49,7 +49,8 @@ A relay takes a renewed certificate while it runs:
 
 With `--renew SECONDS`, the relay renews its own certificate over the
 relays once a third of its life has passed, and writes the new one to
-`--cert` and `--key`. A relay below renews through the relay above; a
+`--cert` and `--key`. A relay below renews through the relay above its
+active link goes to at the time, given or named by a director; a
 core relay through itself, where the issuer watches. A try that fails is
 retried within `SECONDS`. The issuer must be set to watch the core
 relays (see the [certificate services manual](../certificates/renewal.md)).

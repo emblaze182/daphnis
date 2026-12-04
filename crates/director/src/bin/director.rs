@@ -201,8 +201,7 @@ fn main() -> Result<(), Failure> {
             let limits = moqt_quic::transport(8, 8, Duration::from_secs(30), None)?;
             Some(moqt_location::renewal::Renewal {
                 credentials: credentials.clone(),
-                to,
-                server_name,
+                ask_at: moqt_location::renewal::AskAt::Fixed(to, server_name),
                 config: moqt_quic::client_config_from(trusted()?, limits, &credentials)?,
                 files: Some((certificate_file.clone(), key_file.clone())),
                 retry,
@@ -264,11 +263,9 @@ fn main() -> Result<(), Failure> {
             reload,
         ));
         if let Some(renewal) = renewing {
-            moqt_quic::say!(
-                "renewing the certificate over MoQT through {} at {}",
-                renewal.server_name,
-                renewal.to
-            );
+            if let moqt_location::renewal::AskAt::Fixed(to, server_name) = &renewal.ask_at {
+                moqt_quic::say!("renewing the certificate over MoQT through {server_name} at {to}");
+            }
             tokio::task::spawn_local(moqt_location::renewal::keep_renewed(renewal));
         }
         let mut last = plan_text;

@@ -18,6 +18,7 @@ use moqt_quic::{implementation_option, Credentials, Session};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::task::spawn_local;
 
@@ -162,16 +163,25 @@ pub async fn renew_over(
         .map_err(|_| "no answer in time".to_string())?
 }
 
+/// The relay a server asks for its new certificate: a relay's relay above
+/// or itself, any other server's core relay.
+#[derive(Clone)]
+pub enum AskAt {
+    /// Always this relay: its address and the name its certificate gives.
+    Fixed(SocketAddr, String),
+    /// The relay this gives at each try, for a relay below whose relay
+    /// above changes: the one its active link goes to. None, and the try
+    /// fails, to be tried again.
+    Each(Rc<dyn Fn() -> Option<(SocketAddr, String)>>),
+}
+
 /// Where and how a server renews its certificate.
 #[derive(Clone)]
 pub struct Renewal {
     /// What the server shows, swapped when renewed.
     pub credentials: Credentials,
-    /// The relay asked: a relay's relay above or itself, any other
-    /// server's core relay.
-    pub to: SocketAddr,
-    /// Its name, as its certificate gives it.
-    pub server_name: String,
+    /// The relay asked.
+    pub ask_at: AskAt,
     /// How to connect there, showing `credentials`
     /// (`moqt_quic::client_config_from`).
     pub config: quinn::ClientConfig,
@@ -295,14 +305,18 @@ pub async fn renew_once(renewal: &Renewal) -> Result<i64, String> {
             .sign_as(&current, message)
             .map_err(|error| format!("signing: {error}"))
     })?;
-    let any: SocketAddr = match renewal.to {
+    let (to, server_name) = match &renewal.ask_at {
+        AskAt::Fixed(to, server_name) => (*to, server_name.clone()),
+        AskAt::Each(linked) => linked().ok_or("no relay above linked now")?,
+    };
+    let any: SocketAddr = match to {
         SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let endpoint = quinn::Endpoint::client(any).map_err(|error| error.to_string())?;
     let asking = async {
         let connection = endpoint
-            .connect_with(renewal.config.clone(), renewal.to, &renewal.server_name)
+            .connect_with(renewal.config.clone(), to, &server_name)
             .map_err(|error| error.to_string())?
             .await
             .map_err(|error| format!("connecting: {error}"))?;
@@ -456,8 +470,7 @@ mod tests {
         write_files(&files.0, &files.1, &leaf.certificate, &leaf.key).unwrap();
         let renewal = Renewal {
             credentials: credentials.clone(),
-            to: ([127, 0, 0, 1], 1).into(),
-            server_name: host.clone(),
+            ask_at: AskAt::Fixed(([127, 0, 0, 1], 1).into(), host.clone()),
             config,
             files: Some(files.clone()),
             retry: Duration::from_secs(1),

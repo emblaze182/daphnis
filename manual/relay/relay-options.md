@@ -249,8 +249,8 @@ answers only a relay with a certificate, and `--upstream-trust`, the
 relays' issuer. Fixed `--upstream ADDRESS` links given with it are a
 fallback: held only while no director has answered and no link is up,
 and let go once a relay a director named carries everything. With
-`--renew`, the certificate is renewed through the first fixed
-`--upstream`, which must then be given.
+`--renew`, the certificate is renewed through the relay the active link
+goes to at each try, whichever a director named.
 
 ## Local relays
 

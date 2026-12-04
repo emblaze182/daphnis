@@ -150,7 +150,8 @@
 //! not used.
 //! `--renew SECONDS` makes the relay renew its own certificate over MoQT
 //! once a third of its life has passed, retrying within SECONDS
-//! when a try fails: on `.relay/<role>/<name>`, through the relay above, or
+//! when a try fails: on `.relay/<role>/<name>`, through the relay above its
+//! active link goes to at the time, or
 //! through itself if it is a core relay, where the issuer service watches
 //! `.relay`; the new certificate is written to the `--cert` and `--key`
 //! files and taken at once. It needs `--device-issuer`.
@@ -232,8 +233,8 @@
 //! addresses. The fixed `--upstream ADDRESS` links given beside it are held
 //! only while no director has answered and no link is up, and let go once
 //! a relay a director named carries everything. With `--renew`, the
-//! certificate is renewed through the first fixed `--upstream`, which must
-//! then be given.
+//! certificate is renewed through the relay the active link goes to at
+//! each try, whichever a director named.
 //!
 //! A relay with links up tells the relays and devices below it when it is
 //! cut off from the core, to those that asked in their SETUP: when
@@ -790,12 +791,6 @@ fn main() -> Result<(), Failure> {
     if renew.is_some() && (identity.is_none() || files.is_none()) {
         return Err("--renew needs --device-issuer, --cert FILE and --key FILE".into());
     }
-    if renew.is_some() && directed.is_some() && upstreams.is_empty() {
-        return Err(
-            "--renew renews through a fixed --upstream: give one beside --upstream directors"
-                .into(),
-        );
-    }
     // How a relay below asks the directors: showing its certificate, as a
     // director answers only a relay with one.
     let asking = match directed {
@@ -1007,43 +1002,52 @@ fn main() -> Result<(), Failure> {
         };
         relay.set_credentials(credentials.clone());
         if let (Some(retry), Some(name)) = (renew, &name) {
-            let (to, server_name, roots_file) = match upstreams.first() {
-                Some((address, _)) => (
-                    *address,
-                    upstream_name.clone(),
+            let (ask_at, roots_file) = if below {
+                // A relay below asks the relay above its active link goes
+                // to, whichever it is at each try: given or named by a
+                // director.
+                let linked = relay.clone();
+                (
+                    moqt_relay::renewal::AskAt::Each(std::rc::Rc::new(move || {
+                        linked.linked_above()
+                    })),
                     upstream_roots_file
                         .clone()
                         .ok_or("give --upstream-trust FILE")?,
-                ),
+                )
+            } else {
                 // A core relay asks itself: the issuer service watches
                 // `.relay` at every core relay.
-                None => {
-                    let mut own = endpoint.local_addr()?;
-                    if own.ip().is_unspecified() {
-                        own.set_ip(match own {
-                            SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
-                            SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-                        });
-                    }
-                    let issuer = device_issuer
-                        .clone()
-                        .ok_or("--renew needs --device-issuer")?;
-                    let own_name =
-                        device_auth::server_name(device_auth::ServerRole::CoreRelay, name);
-                    (own, own_name, issuer)
+                let mut own = endpoint.local_addr()?;
+                if own.ip().is_unspecified() {
+                    own.set_ip(match own {
+                        SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                        SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                    });
                 }
+                let issuer = device_issuer
+                    .clone()
+                    .ok_or("--renew needs --device-issuer")?;
+                let own_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, name);
+                (moqt_relay::renewal::AskAt::Fixed(own, own_name), issuer)
             };
             let issuer = CertificateDer::from(std::fs::read(roots_file)?);
             let mut roots = quinn::rustls::RootCertStore::empty();
             roots.add(issuer.clone())?;
             let limits = transport(8, 8, Duration::from_secs(30), None)?;
             let config = moqt_quic::client_config_from(roots, limits, &credentials)?;
-            say!("renewing the certificate over MoQT through {server_name} at {to}");
+            match &ask_at {
+                moqt_relay::renewal::AskAt::Fixed(to, server_name) => {
+                    say!("renewing the certificate over MoQT through {server_name} at {to}")
+                }
+                moqt_relay::renewal::AskAt::Each(_) => say!(
+                    "renewing the certificate over MoQT through the relay above it is linked to"
+                ),
+            }
             tokio::task::spawn_local(moqt_relay::renewal::keep_renewed(
                 moqt_relay::renewal::Renewal {
                     credentials: credentials.clone(),
-                    to,
-                    server_name,
+                    ask_at,
                     config,
                     files: files
                         .clone()
@@ -1441,8 +1445,7 @@ fn run_cores(
             say!("renewing the certificate over MoQT through {server_name} at {own}");
             Some(moqt_relay::renewal::Renewal {
                 credentials: start.credentials.clone(),
-                to: own,
-                server_name,
+                ask_at: moqt_relay::renewal::AskAt::Fixed(own, server_name),
                 config: moqt_quic::client_config_from(roots, limits, &start.credentials)?,
                 files: files
                     .clone()

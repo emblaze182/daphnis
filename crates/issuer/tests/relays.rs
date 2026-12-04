@@ -8,7 +8,7 @@
 use issuer::{serve_renewals, Authority, Enrollment, Rules};
 use moqt::session::Role;
 use moqt::{request_error, KeyValue, Namespace, Parameters};
-use moqt_location::renewal::{keep_renewed, renew_once, Renewal};
+use moqt_location::renewal::{keep_renewed, renew_once, AskAt, Renewal};
 use moqt_quic::{
     client_config_from, implementation_option, server_client_config, server_config_from, transport,
     Credentials, Session,
@@ -138,8 +138,7 @@ impl Net {
     fn renewal(&self, name: &str, shows: &Credentials) -> Renewal {
         Renewal {
             credentials: shows.clone(),
-            to: self.address,
-            server_name: "localhost".to_string(),
+            ask_at: AskAt::Fixed(self.address, "localhost".to_string()),
             config: client_config_from(self.roots.clone(), limits(), shows).unwrap(),
             files: Some((
                 self.dir.join(format!("{name}.der")),
@@ -449,8 +448,7 @@ async fn a_relay_renews_through_a_concentrator_that_carries_it() {
         );
         let old = l1.certificate();
         let renewal = Renewal {
-            to: k1_address,
-            server_name: k1_name.clone(),
+            ask_at: AskAt::Fixed(k1_address, k1_name.clone()),
             ..net.renewal("l1", &l1)
         };
         within(renew_once(&renewal)).await.unwrap();
@@ -459,6 +457,123 @@ async fn a_relay_renews_through_a_concentrator_that_carries_it() {
             device_auth::identity(&l1.certificate()),
             device_auth::identity(&old)
         );
+    })
+    .await;
+}
+
+/// A relay below renews through the relay above that its active link goes
+/// to, whichever it is at each try: through concentrator k1 while it
+/// carries, then, k1 gone and the link moved, through c1.
+#[tokio::test]
+async fn a_relay_below_renews_through_the_relay_it_is_linked_to_now() {
+    run(async {
+        let net = start("linked").await;
+        let issuer_der = CertificateDer::from(net.enrollment.issuer().der().to_vec());
+        let c1_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, "c1");
+        let k1_name = device_auth::server_name(device_auth::ServerRole::Relay, "k1");
+        let k1 = credentials(
+            net.enrollment
+                .issue_server(
+                    device_auth::ServerRole::Relay,
+                    "k1",
+                    std::slice::from_ref(&k1_name),
+                    &["*/acme/**".to_string()],
+                    &["l1".to_string()],
+                )
+                .unwrap(),
+        );
+        let config = server_config_from(&k1, limits(), Some(issuer_der.clone())).unwrap();
+        let endpoint = Endpoint::server(config, loopback()).unwrap();
+        let k1_address = endpoint.local_addr().unwrap();
+        let concentrator = Relay::with_device_certificates(Limits::default(), "k1");
+        concentrator.set_credentials(k1.clone());
+        {
+            let serving = concentrator.clone();
+            spawn_local(async move { serving.serve(endpoint).await });
+        }
+        concentrator.hold_links(
+            vec![moqt_relay::links::Link {
+                name: "to-c1".to_string(),
+                endpoint: Endpoint::client(loopback()).unwrap(),
+                config: client_config_from(net.roots.clone(), limits(), &k1).unwrap(),
+                address: net.address,
+                server_name: c1_name.clone(),
+            }],
+            moqt_relay::links::HopRules::default(),
+        );
+        // l1, linked to k1 and to c1, carried through k1.
+        let shows = credentials(
+            net.enrollment
+                .issue_server(
+                    device_auth::ServerRole::Relay,
+                    "l1",
+                    &["localhost".to_string()],
+                    &["*/acme/**".to_string()],
+                    &[],
+                )
+                .unwrap(),
+        );
+        let l1 = Relay::with_device_certificates(Limits::default(), "l1");
+        l1.set_credentials(shows.clone());
+        let link = |name: &str, address: SocketAddr, server_name: &str| moqt_relay::links::Link {
+            name: name.to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: client_config_from(net.roots.clone(), limits(), &shows).unwrap(),
+            address,
+            server_name: server_name.to_string(),
+        };
+        l1.hold_links(
+            vec![
+                link("to-k1", k1_address, &k1_name),
+                link("to-c1", net.address, &c1_name),
+            ],
+            moqt_relay::links::HopRules::default(),
+        );
+        let active = |relay: &Relay| {
+            relay
+                .links()
+                .into_iter()
+                .find(|link| link.active)
+                .map(|link| link.name)
+        };
+        within(async {
+            loop {
+                let up = l1.links().iter().filter(|link| link.up).count();
+                if up == 2 && active(&concentrator).is_some() {
+                    if active(&l1).as_deref() == Some("to-k1") {
+                        break;
+                    }
+                    l1.hop_to("to-k1");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(l1.linked_above(), Some((k1_address, k1_name.clone())));
+        let linked = l1.clone();
+        let renewal = Renewal {
+            ask_at: AskAt::Each(std::rc::Rc::new(move || linked.linked_above())),
+            ..net.renewal("l1", &shows)
+        };
+        let old = shows.certificate();
+        within(renew_once(&renewal)).await.unwrap();
+        let once = shows.certificate();
+        assert_ne!(once, old);
+        // k1 stops: l1 moves to c1, and renews there.
+        concentrator.shutdown();
+        within(async {
+            while active(&l1).as_deref() != Some("to-c1") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(l1.linked_above(), Some((net.address, c1_name.clone())));
+        // The issuer turns away a second renewal within the minute; that
+        // it answers at all shows the request reached it, through c1: k1
+        // is gone, and asked there the try could not connect.
+        let again = within(renew_once(&renewal)).await;
+        assert_eq!(again, Err("renewed a moment ago".to_string()));
+        assert_eq!(shows.certificate(), once);
     })
     .await;
 }

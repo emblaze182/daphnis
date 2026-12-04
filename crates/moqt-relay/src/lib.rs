@@ -1508,6 +1508,8 @@ struct LinkSlot {
     /// directors come and go.
     id: u64,
     name: String,
+    /// The relay above: its address and the name its certificate gives.
+    above: (SocketAddr, String),
     session: Option<(u64, Session)>,
     health: Health,
     /// When the relay last hopped away from it.
@@ -2101,6 +2103,20 @@ impl Relay {
                 degrading: slot.health.degrading,
             })
             .collect()
+    }
+
+    /// The relay above that the active link goes to: its address and the
+    /// name its certificate gives, as the link was given or a director
+    /// named it. `None` while no link carries. A relay below renews its
+    /// certificate there, whichever it is at the time.
+    pub fn linked_above(&self) -> Option<(SocketAddr, String)> {
+        let active = self.hub.upstream.borrow().as_ref().map(|(id, _)| *id)?;
+        self.hub
+            .links
+            .borrow()
+            .iter()
+            .find(|slot| slot.session.as_ref().map(|(id, _)| *id) == Some(active))
+            .map(|slot| slot.above.clone())
     }
 
     /// Hops to the link named, make before break, whatever its health, as
@@ -3226,6 +3242,7 @@ impl Hub {
         self.links.borrow_mut().push(LinkSlot {
             id,
             name: link.name.clone(),
+            above: (link.address, link.server_name.clone()),
             session: first.clone(),
             health: Health::default(),
             left: None,

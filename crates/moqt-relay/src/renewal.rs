@@ -11,4 +11,4 @@
 //! [`enroll`]. The code is shared with every other server, in
 //! `moqt_location::renewal`.
 
-pub use moqt_location::renewal::{enroll, keep_renewed, renew_once, write_files, Renewal};
+pub use moqt_location::renewal::{enroll, keep_renewed, renew_once, write_files, AskAt, Renewal};

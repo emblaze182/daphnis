@@ -1954,7 +1954,8 @@ async fn the_relay_reports_its_round_trip_times_by_network() {
 #[tokio::test]
 async fn a_relay_below_takes_its_link_from_a_director() {
     // The relay program with `--upstream directors`: it asks d1, which
-    // names c1, and links there. d1 and c1 run in this process.
+    // names c1, and links there; it renews its certificate through the
+    // relay it is linked to. d1 and c1 run in this process.
     use device_auth::ServerRole;
     use quinn::rustls::pki_types::PrivateKeyDer;
     run(async {
@@ -2062,9 +2063,14 @@ async fn a_relay_below_takes_its_link_from_a_director() {
             .args(["--director", &format!("d1={d1_at}")])
             .arg("--director-trust")
             .arg(&issuer_file)
-            .args(["--stats", "1"])
+            .args(["--stats", "1", "--renew", "3600"])
             .stderr(Stdio::null());
         let mut program = launch(command).await;
+        line_with(
+            &mut program,
+            "renewing the certificate over MoQT through the relay above it is linked to",
+        )
+        .await;
         line_with(
             &mut program,
             "name: \"c1.core-relay.relay-net\", up: true, active: true",
