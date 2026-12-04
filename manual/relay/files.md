@@ -41,7 +41,9 @@ xx/acme/site7/*       subscribe   xx/acme/site9/**
 Every device may always publish and subscribe in its own name
 (`{self}/**`). The file adds to that, and whatever no rule allows is
 refused. When the file changes, requests it no longer allows are ended.
-Without the file, a device has only its own name.
+Without the file, a device has only its own name. Besides, every device
+may subscribe to `.relay/directors`, which a relay that reports to
+directors serves itself (see [Reporting to the directors](relay-options.md#reporting-to-the-directors)).
 
 ## What a relay below may serve
 

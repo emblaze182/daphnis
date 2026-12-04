@@ -679,6 +679,15 @@ async fn a_core_groups_its_connections_by_network_for_the_directors() {
         let _one = relay.device("xx/acme/1", 1).await;
         let _two = relay.device("xx/acme/2", 1).await;
         let grouping = director::times::Grouping::default();
+        // The relay takes a session a moment after the device has it.
+        until(|| {
+            relay
+                .relay
+                .network_times(grouping)
+                .first()
+                .is_some_and(|network| network.figure.connections == 2)
+        })
+        .await;
         let networks = relay.relay.network_times(grouping);
         assert_eq!(networks.len(), 1, "{networks:?}");
         let network = networks[0];
@@ -696,6 +705,115 @@ async fn a_core_groups_its_connections_by_network_for_the_directors() {
             ..grouping
         };
         assert_eq!(relay.relay.network_times(narrow)[0].network.bits, 32);
+    })
+    .await;
+}
+
+/// The payload of the next object a subscription brings on `session`.
+async fn next_object(session: &Session) -> Vec<u8> {
+    within(async {
+        loop {
+            let mut stream = session.accept_subgroup().await.unwrap();
+            if let Ok(Some(received)) = stream.next().await {
+                if let moqt::ObjectContent::Payload(payload) = received.object.content {
+                    return payload.to_vec();
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_device_gets_the_directors_its_core_relay_holds() {
+    // The relay serves `.relay/directors` itself, to any verified device,
+    // without a rule: every director it holds, as a director's answer
+    // gives them, and again when one leaves.
+    run(async {
+        let relay = checking_relay();
+        let device = relay.device("xx/acme/1", 1).await;
+        let list = || (Namespace::new([".relay"]), b"directors".to_vec());
+        // A relay that reports to no director has no list.
+        let (namespace, name) = list();
+        let none = within(device.subscribe(namespace, name, Parameters::default())).await;
+        assert_eq!(refused(none), request_error::DOES_NOT_EXIST);
+
+        // The director d1, which the relay then reports to.
+        let factory = Issuer::new("factory").unwrap();
+        let d1_name = "d1.director.relay-net";
+        let leaf = relay
+            .issuer
+            .server_role(ServerRole::Director, "d1", d1_name)
+            .unwrap();
+        let credentials =
+            moqt_quic::Credentials::new(leaf.certificate.clone(), leaf.private_key()).unwrap();
+        let config = director::server_config(
+            &credentials,
+            relay.issuer.certificate(),
+            factory.certificate(),
+        )
+        .unwrap();
+        let endpoint = Endpoint::server(config, loopback()).unwrap();
+        let d1_at = endpoint.local_addr().unwrap();
+        let d1 = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            &factory.certificate(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits::default(),
+        )
+        .unwrap();
+        d1.set_own(d1_name.to_string(), vec![d1_at]);
+        spawn_local(d1.clone().serve(endpoint));
+        let r1 = relay
+            .issuer
+            .server_role(ServerRole::CoreRelay, "r1", "localhost")
+            .unwrap();
+        let r1 = moqt_quic::Credentials::new(r1.certificate.clone(), r1.private_key()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(relay.issuer.certificate()).unwrap();
+        let to_directors = moqt_quic::client_config_from(
+            roots,
+            transport(4, 4, Duration::from_secs(10), None).unwrap(),
+            &r1,
+        )
+        .unwrap();
+        relay.relay.push_state(
+            Endpoint::client(loopback()).unwrap(),
+            to_directors,
+            &[(d1_name.to_string(), d1_at)],
+            None,
+            &moqt_relay::Reporting {
+                region: "here".into(),
+                addresses: vec!["203.0.113.9:17443".parse().unwrap()],
+                every: Duration::from_millis(100),
+                forget_after: Duration::from_secs(60),
+                times: moqt_relay::TimesReporting::default(),
+            },
+        );
+        // Once the relay holds d1, a device gets it, where d1 said it is.
+        let subscribed = within(async {
+            loop {
+                let (namespace, name) = list();
+                if let Ok(subscription) = device
+                    .subscribe(namespace, name, Parameters::default())
+                    .await
+                {
+                    return subscription;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let first = String::from_utf8(next_object(&device).await).unwrap();
+        assert_eq!(
+            first,
+            format!("{{\"directors\":[{{\"address\":\"{d1_at}\",\"name\":\"{d1_name}\"}}]}}")
+        );
+        // d1 leaves: the list goes empty, and the subscription stays.
+        d1.leave();
+        let emptied = String::from_utf8(next_object(&device).await).unwrap();
+        assert_eq!(emptied, "{\"directors\":[]}");
+        drop(subscribed);
     })
     .await;
 }

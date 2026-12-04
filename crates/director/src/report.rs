@@ -50,6 +50,8 @@ struct Shared {
     /// The round-trip times to report, if any, and the last taken.
     times: RefCell<Option<Rc<TimesSource>>>,
     last_times: RefCell<Option<(Instant, Rc<Vec<NetworkTime>>)>>,
+    /// The directors held, for whoever follows them.
+    held_now: tokio::sync::watch::Sender<Rc<Vec<DirectorPlace>>>,
 }
 
 /// Where a core's round-trip times come from, and how often they are sent
@@ -130,6 +132,7 @@ impl Reports {
             book: RefCell::new(Book::default()),
             times: RefCell::new(None),
             last_times: RefCell::new(None),
+            held_now: tokio::sync::watch::Sender::new(Rc::new(Vec::new())),
         });
         let (events, received) = mpsc::unbounded_channel();
         let follow = follow(shared.clone(), events.clone(), received);
@@ -182,6 +185,11 @@ impl Reports {
         self.shared.held()
     }
 
+    /// [`Reports::held`], now and each time it changes.
+    pub fn held_changes(&self) -> tokio::sync::watch::Receiver<Rc<Vec<DirectorPlace>>> {
+        self.shared.held_now.subscribe()
+    }
+
     /// The directors heard of and still followed, by name.
     pub fn heard_of(&self) -> Vec<String> {
         let mut names: Vec<String> = self.shared.book.borrow().heard.keys().cloned().collect();
@@ -202,6 +210,18 @@ impl Shared {
         let networks = Rc::new((source.take)());
         *self.last_times.borrow_mut() = Some((Instant::now(), networks.clone()));
         networks
+    }
+
+    /// Tells those who follow the directors held what they are now.
+    fn held_changed(&self) {
+        let now = self.held();
+        self.held_now.send_if_modified(|held| {
+            let changed = **held != now;
+            if changed {
+                *held = Rc::new(now);
+            }
+            changed
+        });
     }
 
     fn held(&self) -> Vec<DirectorPlace> {
@@ -264,14 +284,17 @@ struct Up<'a> {
 
 impl<'a> Up<'a> {
     fn new(shared: &'a Shared, name: &str, address: SocketAddr) -> Up<'a> {
-        let mut book = shared.book.borrow_mut();
-        book.held
-            .entry(name.to_string())
-            .or_insert_with(|| (0, vec![address]))
-            .0 += 1;
-        if let Some((since, _)) = book.heard.get_mut(name) {
-            *since = Instant::now();
+        {
+            let mut book = shared.book.borrow_mut();
+            book.held
+                .entry(name.to_string())
+                .or_insert_with(|| (0, vec![address]))
+                .0 += 1;
+            if let Some((since, _)) = book.heard.get_mut(name) {
+                *since = Instant::now();
+            }
         }
+        shared.held_changed();
         Up {
             shared,
             name: name.to_string(),
@@ -281,16 +304,19 @@ impl<'a> Up<'a> {
 
 impl Drop for Up<'_> {
     fn drop(&mut self) {
-        let mut book = self.shared.book.borrow_mut();
-        if let Some((sessions, _)) = book.held.get_mut(&self.name) {
-            *sessions -= 1;
-            if *sessions == 0 {
-                book.held.remove(&self.name);
+        {
+            let mut book = self.shared.book.borrow_mut();
+            if let Some((sessions, _)) = book.held.get_mut(&self.name) {
+                *sessions -= 1;
+                if *sessions == 0 {
+                    book.held.remove(&self.name);
+                }
+            }
+            if let Some((since, _)) = book.heard.get_mut(&self.name) {
+                *since = Instant::now();
             }
         }
-        if let Some((since, _)) = book.heard.get_mut(&self.name) {
-            *since = Instant::now();
-        }
+        self.shared.held_changed();
     }
 }
 
@@ -568,12 +594,15 @@ async fn report_on(
                         return Ended::Leaving;
                     }
                     if let Some(own) = directors.list.iter().find(|place| place.name == director) {
-                        let mut book = shared.book.borrow_mut();
-                        if let (Some(held), false) =
-                            (book.held.get_mut(director), own.addresses.is_empty())
                         {
-                            held.1 = own.addresses.clone();
+                            let mut book = shared.book.borrow_mut();
+                            if let (Some(held), false) =
+                                (book.held.get_mut(director), own.addresses.is_empty())
+                            {
+                                held.1 = own.addresses.clone();
+                            }
                         }
+                        shared.held_changed();
                     }
                     let _ = events.send(Event::Heard(directors.list));
                 }

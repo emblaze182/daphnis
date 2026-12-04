@@ -454,6 +454,27 @@ pub fn answer(asking: &Asking, asker: Asker, turn: usize, time: Option<u64>) -> 
     })
 }
 
+/// A list of directors as a director's answer gives it, in an object of its
+/// own: `{"directors":[{"address":...,"address6":...,"name":...}]}`, each
+/// address only where the director has one. A core relay gives a device this
+/// when it asks (`.relay/directors`).
+pub fn directors_json(directors: &[state::DirectorPlace]) -> String {
+    let places: Vec<Place> = directors
+        .iter()
+        .map(|director| Place {
+            address: director.addresses.iter().copied().find(SocketAddr::is_ipv4),
+            address6: director.addresses.iter().copied().find(SocketAddr::is_ipv6),
+            name: director.name.clone(),
+            core: None,
+        })
+        .collect();
+    let mut out = String::with_capacity(32 + places.len() * 96);
+    out.push_str("{\"directors\":[");
+    put_places(&mut out, &places.iter().collect::<Vec<_>>());
+    out.push_str("]}");
+    out
+}
+
 fn put_places(out: &mut String, places: &[&Place]) {
     for (at, place) in places.iter().enumerate() {
         if at > 0 {
@@ -1668,6 +1689,28 @@ mod tests {
             }
             println!("MEASURE answer, 3000 relays, {what}: {best:?} (best of 5 x 2000)");
         }
+    }
+
+    #[test]
+    fn a_list_of_directors_is_written_as_an_answer_gives_it() {
+        let place = |name: &str, addresses: &[&str]| state::DirectorPlace {
+            name: name.to_string(),
+            addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+        };
+        let list = [
+            place(
+                "d1.director.relay-net",
+                &["203.0.113.2:17443", "[2001:db8::2]:17443"],
+            ),
+            place("d2.director.relay-net", &["[2001:db8::3]:17443"]),
+        ];
+        assert_eq!(
+            directors_json(&list),
+            "{\"directors\":[\
+             {\"address\":\"203.0.113.2:17443\",\"address6\":\"[2001:db8::2]:17443\",\"name\":\"d1.director.relay-net\"},\
+             {\"address6\":\"[2001:db8::3]:17443\",\"name\":\"d2.director.relay-net\"}]}"
+        );
+        assert_eq!(directors_json(&[]), "{\"directors\":[]}");
     }
 
     #[test]

@@ -1495,6 +1495,9 @@ struct Hub {
     fetch_cache_bytes: Cell<u64>,
     fetches_too_slow: Cell<u64>,
     fetch_turns_given_back: Cell<u64>,
+    /// The directors this core holds a session with, for the devices that
+    /// ask (`.relay/directors`), once it reports to directors.
+    directors: RefCell<Option<watch::Receiver<Rc<Vec<director::state::DirectorPlace>>>>>,
     /// Sessions below that asked to hear whether we reach the core, and
     /// what we told them.
     reach_below: RefCell<HashMap<u64, Session>>,
@@ -1716,6 +1719,7 @@ impl Relay {
                 None => Vec::new(),
             }),
         });
+        *self.hub.directors.borrow_mut() = Some(reports.held_changes());
         self.hub.keep(spawn_local(follow));
         for (name, address) in directors {
             self.hub.keep(spawn_local(reports.to(
@@ -4660,6 +4664,18 @@ async fn request(
     let Ok(Some(request)) = incoming.request().await else {
         return;
     };
+    // A device asks for the directors this relay holds: served here,
+    // without a rule, and never passed on.
+    if let Message::Subscribe {
+        namespace, name, ..
+    } = &request.message
+    {
+        if namespace.fields() == [moqt_location::renewal::RELAY_NAMESPACE.as_bytes()]
+            && name == DIRECTORS_TRACK
+        {
+            return serve_directors(hub, session_id, &session, request).await;
+        }
+    }
     let want = Want::of(&request.message);
     if !hub.may_renew_there(session_id, want.as_ref()) {
         add(&hub.requests_outside, 1);
@@ -4716,6 +4732,68 @@ async fn request(
             watch_tracks(hub, session_id, session, request, guard).await
         }
         RequestKind::Fetch => fetch::fetch(hub, session_id, request, guard).await,
+    }
+}
+
+/// The track of `.relay` a device subscribes to for the directors.
+const DIRECTORS_TRACK: &[u8] = b"directors";
+
+/// Serves the directors this core holds to a device that subscribed to
+/// `.relay/directors`, until it ends the subscription: the whole list at
+/// once and again on every change, one object a group, in the form of a
+/// director's answer (`director::directors_json`); an empty list when every
+/// director has gone. A relay that holds none when asked refuses.
+async fn serve_directors(hub: Rc<Hub>, session_id: u64, session: &Session, request: Request) {
+    if !hub.devices.borrow().contains_key(&session_id) {
+        let refused = refusal(request_error::UNAUTHORIZED, "for devices");
+        let _ = request.reject(refused).await;
+        return;
+    }
+    let held = hub.directors.borrow().clone();
+    let Some(mut held) = held.filter(|held| !held.borrow().is_empty()) else {
+        let refused = refusal(request_error::DOES_NOT_EXIST, "no directors known");
+        let _ = request.reject(refused).await;
+        return;
+    };
+    let track_alias = hub.state.borrow_mut().next_id();
+    let accepted = Message::SubscribeOk {
+        track_alias,
+        parameters: Parameters::default(),
+        properties: Vec::new(),
+    };
+    let Ok(mut responder) = request.accept(accepted).await else {
+        return;
+    };
+    let mut group = 0;
+    loop {
+        let list = held.borrow_and_update().clone();
+        let payload = director::directors_json(&list);
+        let header = SubgroupHeader {
+            track_alias,
+            group,
+            subgroup: moqt::SubgroupId::Zero,
+            priority: None,
+            has_properties: false,
+            end_of_group: true,
+            first_object: true,
+        };
+        let Ok(mut writer) = session.open_subgroup(header).await else {
+            return;
+        };
+        let object = moqt::SubgroupObject {
+            object: 0,
+            properties: None,
+            content: moqt::ObjectContent::Payload(payload.as_bytes()),
+        };
+        if writer.write(&object).await.is_err() {
+            return;
+        }
+        writer.finish();
+        group += 1;
+        tokio::select! {
+            changed = held.changed() => if changed.is_err() { return },
+            _ = responder.ended() => return,
+        }
     }
 }
 

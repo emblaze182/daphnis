@@ -118,6 +118,15 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
   least or median time moved by a millisecond or more, or that came or
   went. A network missing from a whole list is forgotten. At the default
   sizes no single device's address is sent.
+- A device on the relay can ask for the directors it holds: it
+  subscribes to the track `directors` in the namespace `.relay`, which
+  the relay serves itself, for any verified device and without a rule.
+  It gets every director the core is connected to, as a director's
+  answer lists them (`{"directors":[{"address":...,"address6":...,
+  "name":...}]}`), at once and again whenever one comes or goes; an empty
+  list when none is left. A relay that holds none when asked answers
+  that it does not exist. A device that reached the relay without a
+  director keeps the list for its next search.
 - A director that says it leaves is dropped at once. One the relay heard
   of that cannot be reached is tried again, after a wait that doubles up
   to a minute, and forgotten after `--forget-director-after`.
