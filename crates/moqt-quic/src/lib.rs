@@ -42,7 +42,9 @@ pub use config::{
 pub use credentials::{instant_of, time_to_go, Credentials, Going};
 pub use fetch::{Fetch, FetchWriter};
 pub use moqt;
-pub use receive_buffer::{size_receive_buffer, RECEIVE_BUFFER};
+pub use receive_buffer::{
+    receive_buffer_advice, size_receive_buffer, ReceiveBuffer, RECEIVE_BUFFER,
+};
 pub use request::{
     refusal, Announcement, Done, Incoming, NamespaceEvent, NamespaceWatch, Publication, Request,
     RequestEnd, Responder, Subscription, TrackWatch,

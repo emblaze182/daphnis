@@ -211,7 +211,7 @@ fn client_endpoint(options: Options) -> std::io::Result<Endpoint> {
 /// Sets a socket's buffers; zero keeps the default.
 fn set_buffers(socket: &UdpSocket, buffer: usize) -> std::io::Result<()> {
     if buffer > 0 {
-        for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        for option in BUFFERS {
             let value = buffer as libc::c_int;
             // SAFETY: the pointer and length describe `value`, which
             // outlives the call.
@@ -1023,3 +1023,11 @@ fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
         .map(|at| Ok(u8::from_str_radix(&text[at..at + 2], 16)?))
         .collect()
 }
+
+/// The options that set the receive and send buffers: on Linux above the
+/// system's limit (the test container has `CAP_NET_ADMIN`), elsewhere
+/// within it.
+#[cfg(target_os = "linux")]
+const BUFFERS: [libc::c_int; 2] = [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE];
+#[cfg(not(target_os = "linux"))]
+const BUFFERS: [libc::c_int; 2] = [libc::SO_RCVBUF, libc::SO_SNDBUF];

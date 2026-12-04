@@ -162,11 +162,20 @@ fn bound_socket(buffer: usize, port: u16, share_port: bool) -> std::io::Result<U
     socket.bind(&address.into())?;
     let socket: UdpSocket = socket.into();
     if buffer > 0 {
-        set_buffer(&socket, libc::SO_RCVBUFFORCE, buffer)?;
-        set_buffer(&socket, libc::SO_SNDBUFFORCE, buffer)?;
+        let (receive, send) = BUFFERS;
+        set_buffer(&socket, receive, buffer)?;
+        set_buffer(&socket, send, buffer)?;
     }
     Ok(socket)
 }
+
+/// The options that set the receive and send buffers: on Linux above the
+/// system's limit (the test container has `CAP_NET_ADMIN`), elsewhere
+/// within it. The drop counters are Linux's alone.
+#[cfg(target_os = "linux")]
+const BUFFERS: (libc::c_int, libc::c_int) = (libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE);
+#[cfg(not(target_os = "linux"))]
+const BUFFERS: (libc::c_int, libc::c_int) = (libc::SO_RCVBUF, libc::SO_SNDBUF);
 
 /// UDP drop counters for this network namespace: receive buffer errors and send
 /// buffer errors.

@@ -64,8 +64,10 @@
 //! `--receive-buffer BYTES` is the UDP receive buffer asked for on the
 //! relay's socket, on each core's with `--cores`: 8 MiB by default, so
 //! that a burst of devices connecting or subscribing at once waits there
-//! instead of being dropped. Above `net.core.rmem_max` it needs
-//! `CAP_NET_ADMIN`; without it the kernel gives its limit and the relay
+//! instead of being dropped. On Linux, above `net.core.rmem_max` it needs
+//! `CAP_NET_ADMIN`; without it the kernel gives its limit, as macOS gives
+//! `kern.ipc.maxsockbuf`. Where a system refuses the size, the relay takes
+//! the largest it gives (`moqt_quic::size_receive_buffer`). The relay
 //! warns. Zero keeps the kernel's default. The relay says at start what
 //! it got.
 //!
@@ -871,7 +873,7 @@ fn main() -> Result<(), Failure> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let socket = std::net::UdpSocket::bind(listen)?;
-        let kept = moqt_quic::size_receive_buffer(&socket, receive_buffer)?;
+        let kept = moqt_quic::size_receive_buffer(&socket, receive_buffer)?.kept;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(config),
@@ -1190,9 +1192,9 @@ fn say_receive_buffer(kept: usize, asked: usize) {
     if kept < asked {
         say!(
             "warning: asked for a receive buffer of {} KB; a burst of devices may be \
-             dropped. Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to \
-             {asked} or more",
-            asked / 1024
+             dropped. {}",
+            asked / 1024,
+            moqt_quic::receive_buffer_advice(asked)
         );
     }
 }
@@ -1215,9 +1217,12 @@ fn run_cores(
     renewing: Option<(Duration, String)>,
 ) -> Result<(), Failure> {
     let sockets = moqt_quic::shared_port::bind(listen, cores)?;
-    let mut kept = usize::MAX;
+    // The first socket finds what the system takes; the others ask for it.
+    let (mut kept, mut asking) = (usize::MAX, receive_buffer);
     for socket in &sockets {
-        kept = kept.min(moqt_quic::size_receive_buffer(socket, receive_buffer)?);
+        let sized = moqt_quic::size_receive_buffer(socket, asking)?;
+        asking = sized.taken;
+        kept = kept.min(sized.kept);
     }
     let shared = sockets[0].local_addr()?;
     // Every socket stays open until the program ends, whatever becomes of

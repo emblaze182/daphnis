@@ -93,7 +93,7 @@ second. At 1,000 a second the relays that take the devices keep up; at
 | What you see | Likely cause |
 |---|---|
 | `--network NAME is needed` | Every program needs `--network` |
-| `warning: asked for a receive buffer of 8192 KB` | The process may not go above `net.core.rmem_max`. Give it `CAP_NET_ADMIN` (in Kubernetes, the container's `securityContext.capabilities.add`), or raise `net.core.rmem_max` to 8388608 or more. Otherwise many devices connecting or subscribing at once lose datagrams, and some are closed at the idle timeout and connect again |
+| `warning: asked for a receive buffer of 8192 KB` | The system gave less. On Linux the process may not go above `net.core.rmem_max`: give it `CAP_NET_ADMIN` (in Kubernetes, the container's `securityContext.capabilities.add`), or raise `net.core.rmem_max` to 8388608 or more. On macOS raise `kern.ipc.maxsockbuf` (`sysctl -w kern.ipc.maxsockbuf=…`); the warning names the figure. Otherwise many devices connecting or subscribing at once lose datagrams, and some are closed at the idle timeout and connect again |
 | A device or relay is closed right after connecting | With `--device-issuer`, it showed no certificate, one from another issuer, or one naming another role or name |
 | `with --device-issuer, --cert must name this relay as …` | The relay's own certificate does not name it in its role. A relay with `--upstream` is `NAME.relay.NETWORK`; without, `NAME.core-relay.NETWORK` |
 | `with --device-issuer, --upstream-name must be a server's name` | Where certificates are checked, servers are reached by their full name, never `localhost` |

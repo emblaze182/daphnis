@@ -17,12 +17,13 @@ moqt = { path = "../moqt" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 # The configuration file given with -f.
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+# The receive buffer, on every system.
+socket2 = { version = "0.5", features = ["all"] }
 # Signals: a test asks a program for a panic.
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-socket2 = { version = "0.5", features = ["all"] }
 
 [dev-dependencies]
 rcgen = "0.13"

@@ -147,7 +147,7 @@ fn socket_on(address: SocketAddr, buffer: usize) -> std::io::Result<UdpSocket> {
     socket.bind(&address.into())?;
     let socket: UdpSocket = socket.into();
     if buffer > 0 {
-        for option in [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE] {
+        for option in BUFFERS {
             let value = buffer as libc::c_int;
             // SAFETY: the pointer and length describe `value`, which
             // outlives the call.
@@ -823,3 +823,11 @@ async fn drain(
     );
     Ok(())
 }
+
+/// The options that set the receive and send buffers: on Linux above the
+/// system's limit (the test container has `CAP_NET_ADMIN`), elsewhere
+/// within it.
+#[cfg(target_os = "linux")]
+const BUFFERS: [libc::c_int; 2] = [libc::SO_RCVBUFFORCE, libc::SO_SNDBUFFORCE];
+#[cfg(not(target_os = "linux"))]
+const BUFFERS: [libc::c_int; 2] = [libc::SO_RCVBUF, libc::SO_SNDBUF];
