@@ -107,13 +107,18 @@
 //! their turn.
 //!
 //! On SIGTERM, as Kubernetes sends before it stops a pod, the relay stops.
-//! With `--drain-to`, it first drains: new devices and idle ones
-//! are sent to that session URI by GOAWAY, `--drain-pace` a second (1,000
+//! A relay that reports to directors, or one with `--drain-to`, first
+//! drains. One that reports asks a director where to: the relays its
+//! answer names, of the same level or higher, as a relay lives long and a
+//! `--drain-to` given at its start may no longer be there; `--drain-to`
+//! only when no director answers, and with neither it stops at once. New
+//! devices and idle ones are sent there by GOAWAY, to each relay named in
+//! turn, `--drain-pace` a second (1,000
 //! by default), relays below hop to another link if they have one, and
 //! devices in a call go once it is over; after `--drain-within` seconds
 //! (25 by default, under Kubernetes' default grace period of 30) it stops
 //! whatever is left. Set the pod's grace period above it, as long as the
-//! longest call worth waiting for. Without `--drain-to`, SIGTERM stops the
+//! longest call worth waiting for. Without either, SIGTERM stops the
 //! relay at once: every session is closed and devices reconnect by their
 //! own rule. A second SIGTERM, or SIGINT, stops it at once too. The
 //! program exits once its sessions are closed.
@@ -728,7 +733,7 @@ fn main() -> Result<(), Failure> {
         })
     };
 
-    let director_config = match &reporting {
+    let (director_config, drain_asking) = match &reporting {
         Some(_) => {
             let mut roots = quinn::rustls::RootCertStore::empty();
             roots.add(CertificateDer::from(std::fs::read(
@@ -736,12 +741,16 @@ fn main() -> Result<(), Failure> {
                     .as_ref()
                     .ok_or("--director needs --director-trust FILE")?,
             )?))?;
-            Some(connecting(
-                roots,
-                transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?,
-            )?)
+            (
+                Some(connecting(
+                    roots.clone(),
+                    transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?,
+                )?),
+                // A core that drains asks the directors it reports to.
+                Some(director::ask::client_config(roots, &credentials, false)?),
+            )
         }
-        None => None,
+        None => (None, None),
     };
 
     let lookup = match (&directors_name, &reporting) {
@@ -919,8 +928,11 @@ fn main() -> Result<(), Failure> {
     };
     let config = server_config_from(&credentials, starting, issuer_certificate)?;
 
-    let drain = drain_to.map(|elsewhere| Drain {
-        elsewhere,
+    // A relay that reports asks a director where to drain to; `--drain-to`
+    // is for when none answers.
+    let drain_asks = drain_asking.is_some();
+    let drain = (drain_to.is_some() || drain_asks).then(|| Drain {
+        elsewhere: drain_to.unwrap_or_default(),
         per_second: drain_pace,
         within: drain_within,
     });
@@ -935,9 +947,10 @@ fn main() -> Result<(), Failure> {
             checking: device_issuer.is_some(),
             locations: location_config
                 .map(|config| (config, location_servers, location_server_name)),
-            reporting: match (&director_config, &reporting) {
-                (Some(config), Some(reporting)) => Some(Reporting {
+            reporting: match (&director_config, &reporting, &drain_asking) {
+                (Some(config), Some(reporting), Some(drain_asking)) => Some(Reporting {
                     config: config.clone(),
+                    drain_asking: drain_asking.clone(),
                     directors: directors.clone(),
                     lookup: lookup.clone(),
                     about: reporting.clone(),
@@ -958,7 +971,15 @@ fn main() -> Result<(), Failure> {
             stats,
         };
         let renewing = renew.zip(device_issuer.clone());
-        return run_cores(cores, listen, receive_buffer, start, files, drain, renewing);
+        return run_cores(
+            cores,
+            listen,
+            receive_buffer,
+            start,
+            files,
+            (drain, drain_asks),
+            renewing,
+        );
     }
 
     // One core: the relay's state lives on this thread, with no locks.
@@ -1158,6 +1179,9 @@ fn main() -> Result<(), Failure> {
             let endpoint = directors_endpoint(&directors, lookup.as_ref())?;
             relay.push_state(endpoint, config, &directors, lookup.as_ref(), reporting);
         }
+        if let Some(config) = drain_asking {
+            relay.ask_directors_when_draining(config);
+        }
         if !discovery.networks.is_empty() {
             relay.answer_discovery(&discovery, endpoint.local_addr()?.port())?;
             say!("answering devices on {:?}", discovery.networks);
@@ -1180,7 +1204,7 @@ fn main() -> Result<(), Failure> {
             let (relay, endpoint) = (relay.clone(), endpoint.clone());
             tokio::task::spawn_local(async move { relay.serve(endpoint).await })
         };
-        stop_on_signal(&relay, drain).await?;
+        stop_on_signal(&relay, drain, drain_asks).await?;
         relay.shutdown();
         let _ = serving.await;
         // Sessions closed, their last packets out, then the program ends.
@@ -1190,10 +1214,44 @@ fn main() -> Result<(), Failure> {
     })
 }
 
+/// Where a drain sends devices, as said when it starts: with `drain_asks`,
+/// the relays a director names first.
+fn drain_target(plan: &Drain, drain_asks: bool) -> String {
+    let given = String::from_utf8_lossy(&plan.elsewhere);
+    match (drain_asks, given.is_empty()) {
+        (true, false) => format!("the relays a director names, else to {given}"),
+        (true, true) => "the relays a director names, else nowhere".to_string(),
+        (false, _) => given.to_string(),
+    }
+}
+
+/// Where a drain sent devices, as said when it ends.
+fn say_drained_to(to: &[Vec<u8>], named: bool) {
+    if to.is_empty() {
+        say!("no director answered and no --drain-to: no device sent away");
+        return;
+    }
+    let list: Vec<String> = to
+        .iter()
+        .map(|uri| String::from_utf8_lossy(uri).into_owned())
+        .collect();
+    let whose = if named {
+        "named by a director"
+    } else {
+        "as --drain-to gives"
+    };
+    say!("sent to {}, {whose}", list.join(", "));
+}
+
 /// Waits for SIGTERM, then drains if a plan is given, until done, its time
 /// is up, or a second SIGTERM or a SIGINT comes. SIGINT first stops at
-/// once. The relay is shut down after.
-async fn stop_on_signal(relay: &Relay, drain: Option<Drain>) -> std::io::Result<()> {
+/// once. The relay is shut down after. With `drain_asks`, the drain asks
+/// a director first where to send devices.
+async fn stop_on_signal(
+    relay: &Relay,
+    drain: Option<Drain>,
+    drain_asks: bool,
+) -> std::io::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -1210,15 +1268,18 @@ async fn stop_on_signal(relay: &Relay, drain: Option<Drain>) -> std::io::Result<
     };
     say!(
         "SIGTERM: draining to {} at {} a second, for at most {} s",
-        String::from_utf8_lossy(&plan.elsewhere),
+        drain_target(&plan, drain_asks),
         plan.per_second,
         plan.within.as_secs()
     );
     tokio::select! {
-        drained = relay.drain(plan) => say!(
-            "drained: {} devices sent away, {} left, {} relays below with no other link; stopping",
-            drained.devices, drained.left, drained.relays_below
-        ),
+        drained = relay.drain(plan) => {
+            say_drained_to(&drained.to, drained.named);
+            say!(
+                "drained: {} devices sent away, {} left, {} relays below with no other link; stopping",
+                drained.devices, drained.left, drained.relays_below
+            );
+        }
         _ = terminate.recv() => say!("SIGTERM again: stopping now"),
         _ = interrupt.recv() => say!("SIGINT: stopping now"),
     }
@@ -1252,6 +1313,8 @@ struct CoreStart {
 #[derive(Clone)]
 struct Reporting {
     config: quinn::ClientConfig,
+    /// How a core that drains asks the directors where to.
+    drain_asking: quinn::ClientConfig,
     directors: Vec<(String, SocketAddr)>,
     lookup: Option<moqt_relay::Lookup>,
     about: moqt_relay::Reporting,
@@ -1327,7 +1390,7 @@ fn run_cores(
     receive_buffer: usize,
     mut start: CoreStart,
     files: Option<(String, String)>,
-    drain: Option<Drain>,
+    (drain, drain_asks): (Option<Drain>, bool),
     renewing: Option<(Duration, String)>,
 ) -> Result<(), Failure> {
     let sockets = moqt_quic::shared_port::bind(listen, cores)?;
@@ -1449,8 +1512,14 @@ fn run_cores(
             ));
         }
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
-        let ended =
-            stop_cores_on_signal(&orders, &mut reports, &mut panics, drain, &refusing).await;
+        let ended = stop_cores_on_signal(
+            &orders,
+            &mut reports,
+            &mut panics,
+            (drain, drain_asks),
+            &refusing,
+        )
+        .await;
         for orders in &orders {
             orders.send_replace(Order::Stop);
         }
@@ -1496,7 +1565,7 @@ async fn stop_cores_on_signal(
     orders: &[tokio::sync::watch::Sender<Order>],
     reports: &mut tokio::sync::mpsc::UnboundedReceiver<Report>,
     panics: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
-    drain: Option<Drain>,
+    (drain, drain_asks): (Option<Drain>, bool),
     refusing: &Refusing,
 ) -> Result<(), Failure> {
     use tokio::signal::unix::{signal, SignalKind};
@@ -1538,7 +1607,7 @@ async fn stop_cores_on_signal(
     };
     say!(
         "{cause} draining to {} at {} a second, for at most {} s",
-        String::from_utf8_lossy(&plan.elsewhere),
+        drain_target(&plan, drain_asks),
         plan.per_second,
         plan.within.as_secs()
     );
@@ -1551,6 +1620,8 @@ async fn stop_cores_on_signal(
         orders.send_replace(Order::Drain(share.clone()));
     }
     let (mut devices, mut left, mut relays_below) = (0, 0, 0);
+    // Where the cores sent devices, each place once.
+    let (mut to, mut named): (Vec<Vec<u8>>, bool) = (Vec::new(), false);
     while draining.contains(&true) {
         tokio::select! {
             report = reports.recv() => match report {
@@ -1558,6 +1629,12 @@ async fn stop_cores_on_signal(
                     devices += drained.devices;
                     left += drained.left;
                     relays_below += drained.relays_below;
+                    named |= drained.named;
+                    for uri in drained.to {
+                        if !to.contains(&uri) {
+                            to.push(uri);
+                        }
+                    }
                     draining[core] = false;
                 }
                 other => return failure(other),
@@ -1577,6 +1654,7 @@ async fn stop_cores_on_signal(
             }
         }
     }
+    say_drained_to(&to, named);
     say!(
         "drained: {devices} devices sent away, {left} left, {relays_below} relays below with no other link; stopping"
     );
@@ -1701,6 +1779,7 @@ fn run_core(
                 reporting.lookup.as_ref(),
                 &reporting.about,
             );
+            relay.ask_directors_when_draining(reporting.drain_asking);
         }
         if let Some(locating) = start.locating {
             let any: SocketAddr = match locating.lookup_servers[0] {

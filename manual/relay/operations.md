@@ -59,25 +59,51 @@ The location server works the same way with its own `--renew`,
 
 ## Stopping and draining
 
-- **SIGTERM without `--drain-to`** stops the relay at once: every session
-  is closed, and devices reconnect by their own rule.
-- **SIGTERM with `--drain-to URI`** drains first:
-  - new devices and idle ones are sent to `URI` by GOAWAY, `--drain-pace`
-    a second (1,000);
+- **SIGTERM on a relay that reports to directors, or one with
+  `--drain-to URI`,** drains first:
+  - a relay that reports asks a director where to send its devices. The
+    director names up to three relays of the same level or higher: core
+    relays for a core relay, concentrators and core relays for a
+    concentrator. They come from the relay's own region, or from the
+    plan's next region when its own has none to give. A relay lives long,
+    so a `--drain-to` given at its start may no longer be there;
+    `--drain-to` is used only when no director answers or names a relay.
+    With neither, the relay stops at once;
+  - new devices and idle ones are sent there by GOAWAY, to each relay
+    named in turn, `--drain-pace` a second (1,000);
   - relays below move to another link if they have one;
   - devices in a call go once the call is over;
-  - after `--drain-within` (25 s) the relay stops whatever is left.
+  - after `--drain-within` (25 s, the director's answer included) the
+    relay stops whatever is left.
+- **SIGTERM on a relay that does neither** stops it at once: every
+  session is closed, and devices reconnect by their own rule.
 - **A second SIGTERM, or SIGINT,** stops it at once.
-- The program exits once its sessions are closed.
+- The program exits once its sessions are closed. It says where it sent
+  devices: `sent to URI, ..., named by a director`, or `as --drain-to
+  gives`.
+
+A GOAWAY names one relay at one address, as MoQT's URIs are:
+`moqt://<address:port>?n=<certificate name>[&c=<core>]`, for example
+`moqt://[2001:db8::2]:17443?n=c2.core-relay.relay-net&c=3`. The device
+connects to that address and port, checks the relay's certificate against
+`n`, and names core `c` where given. IPv6 first: a session that came from
+a global IPv6 address is sent to a relay's IPv6 address where it has one,
+any other session to its IPv4 address; the relays named in turn, within
+each. Never longer than 255 bytes. `--drain-to` is sent as given, so
+write it in this form too: a device takes a URI it cannot read as the
+same relay, and stays. A renewed certificate's GOAWAY stays
+empty: the device connects to the same relay again and gets the new
+certificate.
 
 **After a fault inside the program** (a panic), on a relay with several
-cores and `--drain-to`, the core it happened on stops at once and its
+cores that reports to directors or has `--drain-to`, the core it
+happened on stops at once and its
 devices reconnect elsewhere. Its share of the port stays open and
 refuses new connections at once, so a device sent to it tries again
 without waiting for a timeout. The other cores drain as on SIGTERM, then
 the program ends with an error, for the orchestrator to start it again.
 A second fault during the drain stops it at once. With one core, or
-without `--drain-to`, it stops at once. The location server and the
+with nowhere to drain to, it stops at once. The location server and the
 issuer always stop at once on such a fault.
 
 Under Kubernetes, set the pod's grace period above `--drain-within`,

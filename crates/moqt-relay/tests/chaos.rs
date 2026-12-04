@@ -1379,6 +1379,8 @@ async fn fault(net: &Network, devices: &[Device], draw: &mut Draw) -> String {
                     devices: 0,
                     left: 0,
                     relays_below: 0,
+                    to: Vec::new(),
+                    named: false,
                 };
                 let drains: Vec<_> = relays
                     .into_iter()

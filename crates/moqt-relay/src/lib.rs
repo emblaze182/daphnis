@@ -184,7 +184,7 @@ use moqt_quic::{
 use rules::{Grants, Limited, RelayScopes, Rules, Serving, Want};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -297,7 +297,9 @@ impl Default for Limits {
 /// How to drain a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drain {
-    /// The session URI devices are sent to, as GOAWAY carries it.
+    /// The session URI devices are sent to, as GOAWAY carries it, where no
+    /// director names relays ([`Relay::ask_directors_when_draining`]); none
+    /// when empty.
     pub elsewhere: Vec<u8>,
     /// The most devices sent away in a second: below what the relays they
     /// go to can take, as each arrives with a handshake.
@@ -421,6 +423,58 @@ fn reporter(
 /// Reports to every address `lookup.name` has, looking it up again every
 /// `lookup.every`: a new address gets its own report, one gone stops. A
 /// lookup that fails keeps the directors found before.
+/// Where a draining core is to send its devices: the relays a director
+/// names, `first` to `third`, as GOAWAYs' session URIs. It asks the
+/// directors it holds a session with, from one at random, each at its
+/// IPv6 address first, until one answers. Empty when it may not ask
+/// ([`Relay::ask_directors_when_draining`]), or none answers or names one.
+async fn ask_where_to_drain(hub: &Hub) -> DrainTo {
+    let Some(config) = hub.drain_asking.borrow().clone() else {
+        return DrainTo::default();
+    };
+    let held: Vec<director::state::DirectorPlace> = match hub.directors.borrow().as_ref() {
+        Some(held) => held.borrow().as_ref().clone(),
+        None => return DrainTo::default(),
+    };
+    let start = hub.random_below(held.len());
+    for director in held.iter().cycle().skip(start).take(held.len()) {
+        let mut addresses = director.addresses.clone();
+        addresses.sort_by_key(SocketAddr::is_ipv4);
+        for address in addresses {
+            let any: SocketAddr = match address {
+                SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            let Ok(endpoint) = quinn::Endpoint::client(any) else {
+                continue;
+            };
+            let Ok(answer) = director::ask::ask(
+                &endpoint,
+                config.clone(),
+                address,
+                &director.name,
+                director::DRAIN_REQUEST,
+                DRAIN_ASK_WAIT,
+            )
+            .await
+            else {
+                continue;
+            };
+            let named: Vec<&director::Place> = [&answer.first, &answer.second, &answer.third]
+                .into_iter()
+                .flatten()
+                .collect();
+            let to = DrainTo::from_places(&named);
+            if !to.is_empty() {
+                return to;
+            }
+            // This director has nowhere to send them: another may.
+            break;
+        }
+    }
+    DrainTo::default()
+}
+
 async fn look_up_directors(reports: director::report::Reports, lookup: Lookup) {
     let mut tasks = tokio::task::JoinSet::new();
     let mut by_address: HashMap<SocketAddr, tokio::task::AbortHandle> = HashMap::new();
@@ -507,8 +561,99 @@ fn thread_cpu() -> Duration {
 /// leaves room for the devices it serves already.
 pub const DRAIN_PER_SECOND: u32 = 1_000;
 
+/// The longest session URI a GOAWAY carries, as devices read it.
+pub const SESSION_URI_MAX: usize = 255;
+
+/// The session URI a GOAWAY gives to send a session to `place` at
+/// `address`, one of its addresses, as MoQT's URIs are (draft 18, 3.1.1
+/// and 3.1.4: the client connects to the authority's host and port):
+/// `moqt://<address:port>?n=<name>[&c=<core>]`, an IPv6 address in
+/// brackets, `n` the name its certificate must give, `c` the core to name.
+/// `None` when it would be longer than [`SESSION_URI_MAX`].
+pub fn session_uri(place: &director::Place, address: SocketAddr) -> Option<Vec<u8>> {
+    let mut uri = format!("moqt://{address}?n={}", place.name);
+    if let Some(core) = place.core {
+        uri.push_str("&c=");
+        uri.push_str(&core.to_string());
+    }
+    (uri.len() <= SESSION_URI_MAX).then(|| uri.into_bytes())
+}
+
+/// Whether a session from `address` has IPv6 to go by: a global unicast
+/// IPv6 address (2000::/3); not IPv4, nor IPv4 through a dual-stack
+/// socket, link-local or unique local.
+fn global_ipv6(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)
+}
+
+/// Where a draining relay sends sessions, each list in turn: IPv6 first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DrainTo {
+    /// For a session from a global IPv6 address.
+    v6: Vec<Vec<u8>>,
+    /// For any other.
+    v4: Vec<Vec<u8>>,
+}
+
+impl DrainTo {
+    /// From the relays a director named: each relay's IPv6 address for
+    /// sessions with IPv6, its IPv4 address for the others; a family no
+    /// relay has gives the other's list.
+    fn from_places(places: &[&director::Place]) -> DrainTo {
+        let uris = |pick: fn(&director::Place) -> Option<SocketAddr>| -> Vec<Vec<u8>> {
+            places
+                .iter()
+                .filter_map(|place| session_uri(place, pick(place)?))
+                .collect()
+        };
+        let (mut v6, mut v4) = (uris(|place| place.address6), uris(|place| place.address));
+        if v6.is_empty() {
+            v6.clone_from(&v4);
+        }
+        if v4.is_empty() {
+            v4.clone_from(&v6);
+        }
+        DrainTo { v6, v4 }
+    }
+
+    /// One URI for every session: `--drain-to`'s.
+    fn given(uri: Vec<u8>) -> DrainTo {
+        DrainTo {
+            v6: vec![uri.clone()],
+            v4: vec![uri],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v6.is_empty() && self.v4.is_empty()
+    }
+
+    /// The list for a session from `from`.
+    fn for_peer(&self, from: IpAddr) -> &[Vec<u8>] {
+        if global_ipv6(from) {
+            &self.v6
+        } else {
+            &self.v4
+        }
+    }
+
+    /// Every URI, each once: the IPv6 ones first.
+    fn all(&self) -> Vec<Vec<u8>> {
+        let mut all = self.v6.clone();
+        for uri in &self.v4 {
+            if !all.contains(uri) {
+                all.push(uri.clone());
+            }
+        }
+        all
+    }
+}
+
+/// How long a draining core waits for each director it asks.
+const DRAIN_ASK_WAIT: Duration = Duration::from_secs(2);
+
 /// What draining did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drained {
     /// Devices sent away that were connected when it started or came
     /// back while it ran.
@@ -519,6 +664,11 @@ pub struct Drained {
     /// Devices still here when the time was up: in calls that had not
     /// ended, or told to go and not gone yet.
     pub left: u64,
+    /// The session URIs devices were sent to, in turn; none when there was
+    /// nowhere to send them, and none were sent.
+    pub to: Vec<Vec<u8>>,
+    /// Whether a director named them; else they are the plan's.
+    pub named: bool,
 }
 
 /// What the relay has done so far.
@@ -1520,9 +1670,14 @@ struct Hub {
     /// sends them elsewhere.
     devices: RefCell<HashMap<u64, Session>>,
     relays_below: RefCell<HashMap<u64, Session>>,
-    /// While the relay drains: where devices are sent.
-    draining: RefCell<Option<Vec<u8>>>,
+    /// While the relay drains: where devices are sent, in turn; none
+    /// while it asks the directors where.
+    draining: RefCell<Option<Rc<DrainTo>>>,
+    /// The next place's turn in each list, IPv4 and IPv6.
+    drain_turns: Cell<[usize; 2]>,
     drained: Cell<u64>,
+    /// How to ask the directors where to drain to, if this core does.
+    drain_asking: RefCell<Option<quinn::ClientConfig>>,
     /// Tasks that run in the background, aborted when the relay shuts
     /// down: pushes to location servers, links, discovery, lookups.
     background: RefCell<Vec<tokio::task::AbortHandle>>,
@@ -2106,26 +2261,62 @@ impl Relay {
         self.hub.stopped()
     }
 
-    /// Drains the relay, as before maintenance: from now on new
-    /// devices are sent to `plan.elsewhere` by GOAWAY; relays below are
+    /// Lets this core ask the directors it reports to
+    /// ([`Relay::push_state`]) where to send its devices when it drains,
+    /// with `config` (`director::ask::client_config`, the directors'
+    /// names checked).
+    pub fn ask_directors_when_draining(&self, config: quinn::ClientConfig) {
+        *self.hub.drain_asking.borrow_mut() = Some(config);
+    }
+
+    /// Drains the relay, as before maintenance or after a core's fault.
+    /// First it asks a director where to send its devices, if it may
+    /// ([`Relay::ask_directors_when_draining`]): the relays the answer
+    /// names, as a relay lives long and what it was given at its start may
+    /// no longer be there; with no answer, `plan.elsewhere`; with neither,
+    /// it sends no one and returns at once. Then new devices are sent
+    /// there by GOAWAY, to each relay in turn; relays below are
     /// told GOAWAY too, and one with another link hops there, make before
     /// break; idle devices are sent away, at most `plan.per_second` a
     /// second, so they do not arrive elsewhere as a storm; a device in a
     /// call is left alone until the call is over, then sent away.
     /// A device still here past the GOAWAY timeout is closed. Returns once
     /// no device is left, and relays below that hop have had the time to,
-    /// or once `plan.within` is up; the relay can then be shut down.
-    /// Relays below that had no other link to go to still route through
-    /// it, and devices still here, are counted.
+    /// or once `plan.within` is up, the asking included; the relay can
+    /// then be shut down. Relays below that had no other link to go to
+    /// still route through it, and devices still here, are counted.
     pub async fn drain(&self, plan: Drain) -> Drained {
         let hub = &self.hub;
         let deadline = tokio::time::Instant::now() + plan.within;
-        *hub.draining.borrow_mut() = Some(plan.elsewhere.clone());
+        // Said draining at once, so no director sends devices here
+        // meanwhile; devices that come while it asks are taken.
+        *hub.draining.borrow_mut() = Some(Rc::default());
+        let mut to = tokio::time::timeout_at(deadline, ask_where_to_drain(hub))
+            .await
+            .unwrap_or_default();
+        let named = !to.is_empty();
+        if to.is_empty() && !plan.elsewhere.is_empty() {
+            to = DrainTo::given(plan.elsewhere.clone());
+        }
+        let routing = || {
+            let below: Vec<u64> = hub.relays_below.borrow().keys().copied().collect();
+            below.into_iter().filter(|id| hub.carries(*id)).count()
+        };
+        if to.is_empty() {
+            return Drained {
+                devices: 0,
+                relays_below: routing(),
+                left: hub.devices.borrow().len() as u64,
+                to: Vec::new(),
+                named,
+            };
+        }
+        *hub.draining.borrow_mut() = Some(Rc::new(to.clone()));
         let timeout = hub.limits.goaway_timeout;
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let below: Vec<Session> = hub.relays_below.borrow().values().cloned().collect();
         for session in below {
-            let elsewhere = plan.elsewhere.clone();
+            let elsewhere = hub.next_elsewhere(&session).unwrap_or_default();
             hub.keep(spawn_local(async move {
                 let _ = session.send_goaway(&elsewhere, timeout_ms).await;
             }));
@@ -2171,7 +2362,7 @@ impl Relay {
                 credit -= 1.0;
                 sent += 1;
                 add(&hub.drained, 1);
-                let elsewhere = plan.elsewhere.clone();
+                let elsewhere = hub.next_elsewhere(&session).unwrap_or_default();
                 hub.keep(spawn_local(async move {
                     if session.send_goaway(&elsewhere, timeout_ms).await.is_err() {
                         return;
@@ -2188,10 +2379,6 @@ impl Relay {
         // still carrying tracks through here after it had nowhere to go.
         let rules = hub.hop_rules.borrow().clone();
         let deadline = deadline.min(tokio::time::Instant::now() + rules.settle + rules.drain * 2);
-        let routing = || {
-            let below: Vec<u64> = hub.relays_below.borrow().keys().copied().collect();
-            below.into_iter().filter(|id| hub.carries(*id)).count()
-        };
         while routing() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(TICK).await;
         }
@@ -2199,6 +2386,8 @@ impl Relay {
             devices: sent,
             relays_below: routing(),
             left: hub.devices.borrow().len() as u64,
+            to: to.all(),
+            named,
         }
     }
 
@@ -3241,6 +3430,26 @@ impl Hub {
         x
     }
 
+    /// While the relay drains, where to send `session`: the next place in
+    /// turn of the list for its address ([`DrainTo::for_peer`]). `None`
+    /// while it asks where.
+    fn next_elsewhere(&self, session: &Session) -> Option<Vec<u8>> {
+        let draining = self.draining.borrow();
+        let list = draining
+            .as_ref()?
+            .for_peer(session.connection().remote_address().ip());
+        if list.is_empty() {
+            return None;
+        }
+        let v6 = global_ipv6(session.connection().remote_address().ip());
+        let mut turns = self.drain_turns.get();
+        let turn = &mut turns[usize::from(v6)];
+        let uri = list[*turn % list.len()].clone();
+        *turn = turn.wrapping_add(1);
+        self.drain_turns.set(turns);
+        Some(uri)
+    }
+
     /// A number below `count`, picked at random; 0 for none.
     fn random_below(&self, count: usize) -> usize {
         match u64::try_from(count) {
@@ -4206,8 +4415,11 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
         return;
     }
     // A draining relay takes no new devices.
-    let draining = hub.draining.borrow().clone();
-    if let (Some(elsewhere), Who::Device(_)) = (draining, &who) {
+    let elsewhere = match &who {
+        Who::Device(_) => hub.next_elsewhere(&session),
+        _ => None,
+    };
+    if let Some(elsewhere) = elsewhere {
         add(&hub.drained, 1);
         send_elsewhere(&hub, &session, &elsewhere).await;
         return;
@@ -6515,6 +6727,119 @@ async fn take_over_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place(name: &str, v4: Option<&str>, v6: Option<&str>, core: Option<u64>) -> director::Place {
+        director::Place {
+            address: v4.map(|address| address.parse().unwrap()),
+            address6: v6.map(|address| address.parse().unwrap()),
+            name: name.to_string(),
+            core,
+        }
+    }
+
+    /// A GOAWAY names a relay as MoQT draft 18 has a URI: its address and
+    /// port in the authority, brackets only around an IPv6 host, the
+    /// certificate's name and the core in the query; never longer than
+    /// devices take.
+    #[test]
+    fn a_goaway_names_a_relay_as_the_draft_has_it() {
+        let both = place(
+            "c2.core-relay.relay-net",
+            Some("203.0.113.2:17443"),
+            Some("[2001:db8::2]:17443"),
+            Some(3),
+        );
+        assert_eq!(
+            session_uri(&both, both.address6.unwrap()).unwrap(),
+            b"moqt://[2001:db8::2]:17443?n=c2.core-relay.relay-net&c=3"
+        );
+        assert_eq!(
+            session_uri(&both, both.address.unwrap()).unwrap(),
+            b"moqt://203.0.113.2:17443?n=c2.core-relay.relay-net&c=3"
+        );
+        let one = place("k4.relay.relay-net", Some("203.0.113.4:17443"), None, None);
+        assert_eq!(
+            session_uri(&one, one.address.unwrap()).unwrap(),
+            b"moqt://203.0.113.4:17443?n=k4.relay.relay-net"
+        );
+        // The longest name a certificate label takes, with the longest
+        // address and a core, fits; a network name long enough does not.
+        let v6: SocketAddr = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+            .parse()
+            .unwrap();
+        let longest = place(
+            &format!("{}.core-relay.relay-net", "n".repeat(63)),
+            None,
+            Some(&v6.to_string()),
+            Some(255),
+        );
+        assert!(session_uri(&longest, v6).unwrap().len() <= SESSION_URI_MAX);
+        let too_long = place(
+            &format!("c1.core-relay.{}", "n".repeat(200)),
+            None,
+            Some(&v6.to_string()),
+            Some(255),
+        );
+        assert_eq!(session_uri(&too_long, v6), None);
+    }
+
+    /// IPv6 first: a session from a global IPv6 address is sent to each
+    /// relay's IPv6 address where it has one; any other session to its
+    /// IPv4 address; a family no relay has, to the other.
+    #[test]
+    fn a_session_from_a_global_ipv6_address_is_sent_to_ipv6_any_other_to_ipv4() {
+        let c2 = place(
+            "c2.core-relay.relay-net",
+            Some("203.0.113.2:17443"),
+            Some("[2001:db8::2]:17443"),
+            None,
+        );
+        let c3 = place(
+            "c3.core-relay.relay-net",
+            Some("203.0.113.3:17443"),
+            None,
+            None,
+        );
+        let c4 = place(
+            "c4.core-relay.relay-net",
+            None,
+            Some("[2001:db8::4]:17443"),
+            None,
+        );
+        let at = |place: &director::Place, v6: bool| {
+            let address = if v6 { place.address6 } else { place.address };
+            session_uri(place, address.unwrap()).unwrap()
+        };
+        let to = DrainTo::from_places(&[&c2, &c3, &c4]);
+        let from = |address: &str| to.for_peer(address.parse().unwrap()).to_vec();
+        assert_eq!(from("2a01:4f8::1"), [at(&c2, true), at(&c4, true)]);
+        let v4 = [at(&c2, false), at(&c3, false)];
+        // IPv4, IPv4 through a dual-stack socket, link-local, unique local.
+        for address in ["198.51.100.9", "::ffff:198.51.100.9", "fe80::1", "fd00::1"] {
+            assert_eq!(from(address), v4, "{address}");
+        }
+        let only_v6 = DrainTo::from_places(&[&c4]);
+        assert_eq!(
+            only_v6.for_peer("198.51.100.9".parse().unwrap()),
+            [at(&c4, true)]
+        );
+        let only_v4 = DrainTo::from_places(&[&c3]);
+        assert_eq!(
+            only_v4.for_peer("2a01:4f8::1".parse().unwrap()),
+            [at(&c3, false)]
+        );
+        // `--drain-to` as given, for every session.
+        let given = DrainTo::given(b"moqt://192.0.2.9:17443".to_vec());
+        assert_eq!(
+            given.for_peer("2a01:4f8::1".parse().unwrap()),
+            [b"moqt://192.0.2.9:17443".to_vec()]
+        );
+        assert_eq!(
+            given.for_peer("198.51.100.9".parse().unwrap()),
+            [b"moqt://192.0.2.9:17443".to_vec()]
+        );
+        assert!(DrainTo::default().is_empty());
+    }
 
     /// Sessions that gave one name are siblings; each finds the others in
     /// one lookup, whatever the number of other names.

@@ -288,7 +288,7 @@ and groups.
 
 | Option | Default | What it does |
 |---|---|---|
-| `--drain-to URI` | off | On SIGTERM, first sends devices there by GOAWAY |
+| `--drain-to URI` | off | On SIGTERM, first sends devices there by GOAWAY, as given: write it as `moqt://ADDRESS:PORT?n=NAME`, which devices read (a URI they cannot read keeps them at this relay). A relay that reports to directors asks one where to first, and uses this only when none answers |
 | `--drain-pace N` | `1000` | Devices sent away a second, shared among the cores |
 | `--drain-within SECONDS` | `25` | The drain's time limit. What is left then is stopped |
 

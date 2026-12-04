@@ -1,15 +1,21 @@
-//! A relay below that takes its links upward from the directors, over
-//! real QUIC on loopback: directors and core relays in this process, the
-//! core relays reporting to the directors, a path that slows one down.
+//! Relays that ask the directors, over real QUIC on loopback: a relay
+//! below for its links upward, a draining core relay for where to send its
+//! devices. Directors and core relays in this process, the core relays
+//! reporting to the directors, a path that slows one down.
 
 use device_auth::pki::Issuer;
 use device_auth::ServerRole;
-use moqt_quic::{client_config_from, device_server_config, transport, Credentials};
+use moqt::session::Role;
+use moqt::KeyValue;
+use moqt_quic::{
+    client_config_from, device_client_config, device_server_config, implementation_option,
+    transport, Credentials, Session,
+};
 use moqt_relay::links::{HopRules, Link};
-use moqt_relay::{Directed, Limits, Relay, Reporting, TimesReporting};
+use moqt_relay::{Directed, Drain, Limits, Relay, Reporting, TimesReporting};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -94,6 +100,9 @@ fn director(world: &World, name: &str) -> Director {
         director::Limits {
             per_address: 100_000,
             silent_after: Duration::from_secs(1),
+            // Every relay here shares the test's one thread, whose CPU
+            // each reports as its own: none is left out for it.
+            out_above: u32::MAX,
             ..director::Limits::default()
         },
     )
@@ -411,6 +420,221 @@ async fn a_relay_below_asks_the_directors_an_answer_named() {
         .await;
         c1.relay.shutdown();
         until(|| active(&l1) == Some(c2.name.clone())).await;
+    })
+    .await;
+}
+
+/// Device `name` at `core`, with a certificate of its own.
+async fn device(world: &World, core: &Core, name: &str) -> Session {
+    let leaf = world.issuer.client(name).unwrap();
+    let config = device_client_config(
+        world.roots(),
+        transport(8, 8, WAIT, None).unwrap(),
+        leaf.certificate.clone(),
+        leaf.private_key(),
+    )
+    .unwrap();
+    let connection = within(
+        Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(config, core.announced, &core.name)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let options = vec![
+        KeyValue::Int(
+            moqt_location::CONNECT_COUNT_OPTION,
+            moqt_location::next_connect_count(0),
+        ),
+        implementation_option(),
+    ];
+    within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap()
+}
+
+/// Each GOAWAY's URI as the session hears it, and the session closed
+/// then, as a device that goes.
+fn told(sessions: &[Session]) -> Rc<RefCell<Vec<String>>> {
+    let told: Rc<RefCell<Vec<String>>> = Rc::default();
+    for session in sessions {
+        let (session, told) = (session.clone(), told.clone());
+        spawn_local(async move {
+            if let Ok(goaway) = session.goaway_received().await {
+                told.borrow_mut()
+                    .push(String::from_utf8(goaway.uri).unwrap());
+                session.close(0, "going");
+            }
+        });
+    }
+    told
+}
+
+/// A core relay that asks the directors it reports to when it drains.
+fn asking(world: &World, core: &Core) {
+    core.relay.ask_directors_when_draining(
+        director::ask::client_config(world.roots(), &core.credentials, false).unwrap(),
+    );
+}
+
+/// A drain: `elsewhere` as `--drain-to` gives it.
+fn plan(elsewhere: &str) -> Drain {
+    Drain {
+        elsewhere: elsewhere.as_bytes().to_vec(),
+        per_second: 1_000,
+        within: WAIT,
+    }
+}
+
+#[tokio::test]
+async fn a_draining_core_relay_sends_its_devices_to_the_relays_a_director_names_in_turn() {
+    // c1, c2 and c3 report to d1. c1 drains: it asks d1, and its GOAWAYs
+    // name c2 and c3 in turn, in the form devices read, not the
+    // `--drain-to` given at its start; a device that comes later too.
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let (c1, c2, c3) = (
+            core(&world, "c1", None),
+            core(&world, "c2", None),
+            core(&world, "c3", None),
+        );
+        for core in [&c1, &c2, &c3] {
+            core.report_to(&world, &[&d1]);
+        }
+        asking(&world, &c1);
+        until(|| d1.director.known_relays().len() == 3).await;
+        let mut devices = Vec::new();
+        for number in 0..4 {
+            devices.push(device(&world, &c1, &format!("xx/acme/site1/d{number}")).await);
+        }
+        until(|| c1.relay.stats().devices == 4).await;
+        let told = told(&devices);
+        let stale = "moqt://192.0.2.9:17443?n=c9.core-relay.relay-net";
+        let drained = within(c1.relay.drain(plan(stale))).await;
+        assert_eq!((drained.devices, drained.left), (4, 0));
+        assert!(drained.named);
+        let uri = |core: &Core| format!("moqt://{}?n={}", core.announced, core.name);
+        let mut to = drained.to.clone();
+        to.sort();
+        let mut expected = [uri(&c2).into_bytes(), uri(&c3).into_bytes()];
+        expected.sort();
+        assert_eq!(to, expected);
+        until(|| told.borrow().len() == 4).await;
+        let count = |core: &Core| {
+            told.borrow()
+                .iter()
+                .filter(|told| **told == uri(core))
+                .count()
+        };
+        assert_eq!((count(&c2), count(&c3)), (2, 2), "{:?}", told.borrow());
+        let late = device(&world, &c1, "xx/acme/site1/d9").await;
+        let goaway = within(late.goaway_received()).await.unwrap();
+        let goaway = String::from_utf8(goaway.uri).unwrap();
+        assert!(goaway == uri(&c2) || goaway == uri(&c3), "{goaway}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_draining_relay_no_director_answers_sends_its_devices_to_drain_to() {
+    // d1 knows no relay but c1, so it has nowhere to send c1's devices: c1
+    // sends them to its `--drain-to`. Without one either, it sends none.
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let c1 = core(&world, "c1", None);
+        c1.report_to(&world, &[&d1]);
+        asking(&world, &c1);
+        until(|| d1.director.known_relays().len() == 1).await;
+        let devices = vec![device(&world, &c1, "xx/acme/site1/d1").await];
+        until(|| c1.relay.stats().devices == 1).await;
+        let told = told(&devices);
+        let given = "moqt://192.0.2.9:17443?n=c9.core-relay.relay-net";
+        let drained = within(c1.relay.drain(plan(given))).await;
+        assert_eq!((drained.devices, drained.left), (1, 0));
+        assert!(!drained.named);
+        assert_eq!(drained.to, [given.as_bytes().to_vec()]);
+        until(|| told.borrow().len() == 1).await;
+        assert_eq!(told.borrow()[0], given);
+
+        let c2 = core(&world, "c2", None);
+        let _staying = device(&world, &c2, "xx/acme/site1/d2").await;
+        until(|| c2.relay.stats().devices == 1).await;
+        let drained = within(c2.relay.drain(plan(""))).await;
+        assert_eq!((drained.devices, drained.left), (0, 1));
+        assert!(drained.to.is_empty());
+    })
+    .await;
+}
+
+/// Measurement, not run by default: `ROUNDS` rounds (10) of a core relay
+/// with one device draining, through d1's answer and, for comparison, to
+/// its `--drain-to` with no director asked. Prints the medians and ranges
+/// of the time from the drain's start to the device's GOAWAY.
+/// `cargo test --release -p moqt-relay --test directed -- --ignored
+/// --nocapture measure_draining`
+#[tokio::test]
+#[ignore]
+async fn measure_draining_through_a_director() {
+    let rounds: usize = std::env::var("ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10);
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let (c2, c3) = (core(&world, "c2", None), core(&world, "c3", None));
+        c2.report_to(&world, &[&d1]);
+        c3.report_to(&world, &[&d1]);
+        until(|| d1.director.known_relays().len() == 2).await;
+        let mut through = Vec::new();
+        let mut given = Vec::new();
+        for round in 0..rounds {
+            for asks in [true, false] {
+                let name = format!("r{round}{}", if asks { "a" } else { "g" });
+                let c1 = core(&world, &name, None);
+                if asks {
+                    c1.report_to(&world, &[&d1]);
+                    asking(&world, &c1);
+                    until(|| d1.director.known_relays().len() == 3).await;
+                }
+                let device = device(&world, &c1, &format!("xx/acme/site1/{name}")).await;
+                until(|| c1.relay.stats().devices == 1).await;
+                let started = std::time::Instant::now();
+                let draining = {
+                    let relay = c1.relay.clone();
+                    spawn_local(async move {
+                        relay
+                            .drain(plan("moqt://127.0.0.1:1?n=c2.core-relay.relay-net"))
+                            .await
+                    })
+                };
+                let goaway = within(device.goaway_received()).await.unwrap();
+                let took = started.elapsed().as_secs_f64() * 1000.0;
+                device.close(0, "going");
+                let drained = within(draining).await.unwrap();
+                assert_eq!(drained.named, asks, "{:?}", String::from_utf8_lossy(&goaway.uri));
+                println!("ROUND {round} asks={asks} goaway_ms={took:.2}");
+                if asks {
+                    through.push(took);
+                } else {
+                    given.push(took);
+                }
+                c1.relay.shutdown();
+                until(|| d1.director.known_relays().len() == 2).await;
+            }
+        }
+        let summary = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], times[0], times[times.len() - 1])
+        };
+        let (through, given) = (summary(through), summary(given));
+        println!(
+            "RESULT rounds={rounds} through_ms={:.2} ({:.2} to {:.2}) given_ms={:.2} ({:.2} to {:.2})",
+            through.0, through.1, through.2, given.0, given.1, given.2
+        );
     })
     .await;
 }

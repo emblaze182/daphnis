@@ -17,7 +17,9 @@ anywhere.
 
 Local and mobile relays ask it for their links up as a device asks, and
 report nothing (see [Links from the
-directors](relay-options.md#links-from-the-directors)).
+directors](relay-options.md#links-from-the-directors)). A relay that
+drains asks it where to send its devices (see [A relay that
+drains](#a-relay-that-drains)).
 
 ## Starting
 
@@ -175,6 +177,25 @@ The rest of the answer:
 - `directors`: every director known, this one first.
 - `time`: the director's clock in milliseconds, when it is
   synchronised.
+
+### A relay that drains
+
+A core relay or concentrator that drains asks with the request `drain`
+and its own certificate. The answer has the same form; the relay sends
+its devices to `first`, `second` and `third` in turn:
+
+- only relays of the same level or higher: core relays for a core relay,
+  concentrators and core relays for a concentrator; never the relay
+  itself, one that drains, or one above `--out-above`;
+- from the relay's own region if it has another to give, else from the
+  first region of the plan that has one;
+- those up to `--penalty-from` in turn, starting one further along for
+  each asker, then the others by load;
+- `failover`: the least loaded relay of each of the next two regions.
+
+With no relay to give, the director closes the connection with code 2,
+`no relay to drain to`, and the relay asks the next director, then falls
+back on its `--drain-to`.
 
 An asker without a certificate is closed without an answer. A refused
 asker tries the next director on its list. A refusal is printed once a

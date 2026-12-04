@@ -424,20 +424,142 @@ pub fn answer(asking: &Asking, asker: Asker, turn: usize, time: Option<u64>) -> 
         .map(|(position, _)| pool[*position].at)
         .take(2)
         .collect();
+    let enroll = match asker {
+        Asker::Born => plan.enroll.as_ref(),
+        Asker::Enrolled => None,
+    };
+    Some(Answer {
+        text: write_answer(asking, &chosen, &failover, enroll, time),
+        first: chosen[0],
+    })
+}
 
-    let places =
-        |list: &[usize]| -> Vec<&Place> { list.iter().map(|&at| &relays[at].place).collect() };
+/// A relay that drains, as it asks a director where to send its devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draining<'a> {
+    /// Its full name, as its certificate gives it.
+    pub name: &'a str,
+    /// A core relay; else a relay below, a concentrator.
+    pub core_relay: bool,
+    /// Its region, where it reports one.
+    pub region: Option<&'a str>,
+}
+
+/// What a relay that drains asks for.
+pub const DRAIN_REQUEST: &[u8] = b"drain";
+
+/// The answer for a relay that drains: where to send its devices, which it
+/// does to `first`, `second` and `third` in turn; or `None` when no relay
+/// may take them.
+///
+/// Only relays of the same level or higher are given: core relays to a
+/// core relay, concentrators and core relays to a concentrator; never the
+/// relay itself, one that drains (not in `asking.relays`), one above
+/// `out_above`, or one of a region the plan does not name. `first` to
+/// `third` come from the relay's own region if another relay there may be
+/// given, else from the first region of the plan that has one: those with
+/// room (load up to `penalty_from`) in turn, starting `turn` along, then
+/// the others by load. The failovers are the least loaded relay of each of
+/// the next two regions, the relay's own region first, then the plan's
+/// order.
+pub fn drain_answer(
+    asking: &Asking,
+    draining: &Draining,
+    turn: usize,
+    time: Option<u64>,
+) -> Option<Answer> {
+    let limits = asking.limits;
+    let out = limits.out_above.saturating_mul(10);
+    let from = limits.penalty_from.saturating_mul(10).min(999);
+    let regions = &asking.plan.regions;
+    // The relay's own region first, then the plan's order.
+    let rank = |region: &str| -> Option<usize> {
+        let at = regions.iter().position(|named| named == region)?;
+        Some(if draining.region == Some(region) {
+            0
+        } else {
+            at + 1
+        })
+    };
+    // The relays that may be given: where each is in `asking.relays`, its
+    // region's rank and its load.
+    let mut pool: Vec<(usize, usize, u32)> = Vec::new();
+    for (at, relay) in asking.relays.iter().enumerate() {
+        if relay.place.name == draining.name || relay.load > out {
+            continue;
+        }
+        if draining.core_relay
+            && !matches!(
+                device_auth::identity_of_name(&relay.place.name),
+                Some(device_auth::Identity::Server {
+                    role: device_auth::ServerRole::CoreRelay,
+                    ..
+                })
+            )
+        {
+            continue;
+        }
+        if let Some(rank) = rank(&relay.region) {
+            pool.push((at, rank, relay.load));
+        }
+    }
+    let nearest = pool.iter().map(|&(_, rank, _)| rank).min()?;
+    let (mut room, mut full): (Vec<_>, Vec<_>) = pool
+        .iter()
+        .filter(|&&(_, rank, _)| rank == nearest)
+        .partition(|&&(_, _, load)| load <= from);
+    if !room.is_empty() {
+        let start = turn % room.len();
+        room.rotate_left(start);
+    }
+    full.sort_by_key(|&&(_, _, load)| load);
+    let chosen: Vec<usize> = room
+        .into_iter()
+        .chain(full)
+        .map(|&(at, _, _)| at)
+        .take(3)
+        .collect();
+    // The least loaded of each further region, the first of equals.
+    let mut best: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
+    for &(at, rank, load) in &pool {
+        if rank == nearest {
+            continue;
+        }
+        let held = best.entry(rank).or_insert((at, load));
+        if load < held.1 {
+            *held = (at, load);
+        }
+    }
+    let failover: Vec<usize> = best.values().map(|&(at, _)| at).take(2).collect();
+    Some(Answer {
+        text: write_answer(asking, &chosen, &failover, None, time),
+        first: chosen[0],
+    })
+}
+
+/// An answer's JSON: the relays `chosen`, at most three, and the
+/// `failover`, each by its place in `asking.relays`.
+fn write_answer(
+    asking: &Asking,
+    chosen: &[usize],
+    failover: &[usize],
+    enroll: Option<&Place>,
+    time: Option<u64>,
+) -> String {
+    let places = |list: &[usize]| -> Vec<&Place> {
+        list.iter().map(|&at| &asking.relays[at].place).collect()
+    };
     let mut out = String::with_capacity(1024);
     out.push_str("{\"version\":1,\"valid_for\":");
-    out.push_str(&plan.valid_for.to_string());
-    for (key, place) in ["first", "second", "third"].iter().zip(places(&chosen)) {
+    out.push_str(&asking.plan.valid_for.to_string());
+    for (key, place) in ["first", "second", "third"].iter().zip(places(chosen)) {
         out.push_str(&format!(",\"{key}\":"));
         put_place(&mut out, place);
     }
     out.push_str(",\"failover\":[");
-    put_places(&mut out, &places(&failover));
+    put_places(&mut out, &places(failover));
     out.push(']');
-    if let (Asker::Born, Some(enroll)) = (asker, &plan.enroll) {
+    if let Some(enroll) = enroll {
         out.push_str(",\"enroll\":");
         put_place(&mut out, enroll);
     }
@@ -449,10 +571,7 @@ pub fn answer(asking: &Asking, asker: Asker, turn: usize, time: Option<u64>) -> 
         out.push_str(&time.to_string());
     }
     out.push('}');
-    Some(Answer {
-        text: out,
-        first: chosen[0],
-    })
+    out
 }
 
 /// A list of directors as a director's answer gives it, in an object of its
@@ -1245,11 +1364,11 @@ impl Director {
         }
         let asked = tokio::time::timeout(REQUEST_WAIT, async {
             let (send, mut recv) = connection.accept_bi().await.ok()?;
-            recv.read_to_end(MAX_REQUEST).await.ok()?;
-            Some(send)
+            let request = recv.read_to_end(MAX_REQUEST).await.ok()?;
+            Some((send, request))
         })
         .await;
-        let Ok(Some(mut send)) = asked else {
+        let Ok(Some((mut send, request))) = asked else {
             connection.close(0u32.into(), b"no request");
             return;
         };
@@ -1257,6 +1376,52 @@ impl Director {
         self.turn.set(turn.wrapping_add(1));
         let time = self.clock.synchronised().then(now_ms);
         let directors = self.places.borrow().clone();
+        // A relay that drains, by its certificate, asks where to send its
+        // devices. A device's question costs no look at its certificate.
+        let draining = if request == DRAIN_REQUEST && asker == Asker::Enrolled {
+            match device_auth::peer_identity(&connection) {
+                Some(device_auth::Identity::Server {
+                    role:
+                        role @ (device_auth::ServerRole::CoreRelay | device_auth::ServerRole::Relay),
+                    name,
+                }) => Some((device_auth::server_name(role, &name), role)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((name, role)) = draining {
+            let region = self
+                .relays
+                .borrow()
+                .iter()
+                .find(|((reported, _), _)| *reported == name)
+                .map(|(_, reported)| reported.state.region.clone());
+            let answered = {
+                let plan = self.plan.borrow();
+                let asking = Asking {
+                    plan: &plan,
+                    relays,
+                    directors: &directors,
+                    times: &[],
+                    limits: &self.limits,
+                };
+                let draining = Draining {
+                    name: &name,
+                    core_relay: role == device_auth::ServerRole::CoreRelay,
+                    region: region.as_deref(),
+                };
+                drain_answer(&asking, &draining, turn, time)
+            };
+            let Some(answered) = answered else {
+                connection.close(NO_RELAY.into(), b"no relay to drain to");
+                return;
+            };
+            if send.write_all(answered.text.as_bytes()).await.is_ok() && send.finish().is_ok() {
+                let _ = tokio::time::timeout(REQUEST_WAIT, connection.closed()).await;
+            }
+            return;
+        }
         // The time from the asker's network at each relay: at a relay of
         // several cores, the core with the most connections there.
         let mut from: Vec<Option<times::Figure>> = Vec::new();
@@ -1644,6 +1809,153 @@ mod tests {
         assert_eq!(failover, ["c7", "c9"]);
         let (answer, _) = chosen(&relays, &[], &limits, 1).unwrap();
         assert_eq!(short_names(&answer).0, ["k4", "c2", "c1"]);
+    }
+
+    /// The answer for a relay that drains, parsed: the short names of the
+    /// relays given, `first` to `third` where there are, and of the
+    /// failovers.
+    fn drained(
+        relays: &[KnownRelay],
+        draining: &Draining,
+        turn: usize,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let plan = Plan::read(PLAN).unwrap();
+        let limits = Limits::default();
+        let asking = Asking {
+            plan: &plan,
+            relays,
+            directors: &[],
+            times: &[],
+            limits: &limits,
+        };
+        let text = drain_answer(&asking, draining, turn, None)?.text;
+        let read = ask::Answered::read(text.as_bytes()).unwrap();
+        let short = |place: &Place| place.name.split('.').next().unwrap().to_string();
+        let three = [&read.first, &read.second, &read.third]
+            .into_iter()
+            .flatten()
+            .map(short)
+            .collect();
+        Some((three, read.failover.iter().map(short).collect()))
+    }
+
+    fn draining<'a>(name: &'a str, region: Option<&'a str>) -> Draining<'a> {
+        Draining {
+            name,
+            core_relay: name.contains(".core-relay."),
+            region,
+        }
+    }
+
+    #[test]
+    fn a_draining_core_relay_is_sent_to_the_core_relays_of_its_region() {
+        let relays = vec![
+            relay(
+                "c1.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.10:17443",
+            ),
+            loaded(
+                "c2.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.11:17443",
+                800,
+            ),
+            loaded(
+                "c3.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.12:17443",
+                100,
+            ),
+            relay(
+                "c5.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.13:17443",
+            ),
+            relay("k4.relay.relay-net", "eu-central", "[2001:db8::4]:17443"),
+            relay("c7.core-relay.relay-net", "eu-west", "192.0.2.20:17443"),
+            relay("c9.core-relay.relay-net", "us-east", "192.0.2.40:17443"),
+        ];
+        let c1 = draining("c1.core-relay.relay-net", Some("eu-central"));
+        // Never itself, never a concentrator: those with room in turn,
+        // then c2, above the load where the penalty starts.
+        let (three, failover) = drained(&relays, &c1, 0).unwrap();
+        assert_eq!(three, ["c3", "c5", "c2"]);
+        assert_eq!(failover, ["c7", "c9"]);
+        let (three, _) = drained(&relays, &c1, 1).unwrap();
+        assert_eq!(three, ["c5", "c3", "c2"]);
+    }
+
+    #[test]
+    fn a_draining_concentrator_may_go_to_concentrators_and_core_relays() {
+        let relays = vec![
+            relay(
+                "c1.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.10:17443",
+            ),
+            relay("k4.relay.relay-net", "eu-central", "[2001:db8::4]:17443"),
+            relay("k5.relay.relay-net", "eu-central", "[2001:db8::5]:17443"),
+        ];
+        let k4 = draining("k4.relay.relay-net", Some("eu-central"));
+        let (three, failover) = drained(&relays, &k4, 0).unwrap();
+        assert_eq!(three, ["c1", "k5"]);
+        assert!(failover.is_empty());
+    }
+
+    #[test]
+    fn a_relay_alone_in_its_region_drains_to_the_plans_first_region_with_room() {
+        let relays = vec![
+            relay(
+                "c1.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.10:17443",
+            ),
+            relay("c7.core-relay.relay-net", "eu-west", "192.0.2.20:17443"),
+            relay("c8.core-relay.relay-net", "eu-west", "192.0.2.21:17443"),
+            relay("c9.core-relay.relay-net", "us-east", "192.0.2.40:17443"),
+            relay("x1.core-relay.relay-net", "elsewhere", "192.0.2.99:17443"),
+            relay("x2.core-relay.relay-net", "elsewhere", "192.0.2.98:17443"),
+        ];
+        // Its own region has no other: the plan's order, only the first
+        // region with one given, the next two as failovers.
+        let c9 = draining("c9.core-relay.relay-net", Some("us-east"));
+        let (three, failover) = drained(&relays, &c9, 0).unwrap();
+        assert_eq!(three, ["c1"]);
+        assert_eq!(failover, ["c7"]);
+        let c1 = draining("c1.core-relay.relay-net", Some("eu-central"));
+        let (three, failover) = drained(&relays, &c1, 0).unwrap();
+        assert_eq!(three, ["c7", "c8"]);
+        assert_eq!(failover, ["c9"]);
+        // A region the plan does not name is no region to drain to, even
+        // the relay's own; one that reports none goes by the plan alone.
+        let x1 = draining("x1.core-relay.relay-net", Some("elsewhere"));
+        assert_eq!(drained(&relays, &x1, 0).unwrap().0, ["c1"]);
+        let silent = draining("c7.core-relay.relay-net", None);
+        assert_eq!(drained(&relays, &silent, 0).unwrap().0, ["c1"]);
+    }
+
+    #[test]
+    fn with_nowhere_to_drain_to_there_is_no_answer() {
+        let c1 = relay(
+            "c1.core-relay.relay-net",
+            "eu-central",
+            "203.0.113.10:17443",
+        );
+        let draining_c1 = draining("c1.core-relay.relay-net", Some("eu-central"));
+        assert_eq!(drained(std::slice::from_ref(&c1), &draining_c1, 0), None);
+        // Above the limit, or below a core relay's level.
+        let relays = vec![
+            c1,
+            loaded(
+                "c2.core-relay.relay-net",
+                "eu-central",
+                "203.0.113.11:17443",
+                950,
+            ),
+            relay("k4.relay.relay-net", "eu-central", "[2001:db8::4]:17443"),
+        ];
+        assert_eq!(drained(&relays, &draining_c1, 0), None);
     }
 
     #[test]

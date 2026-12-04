@@ -2075,6 +2075,198 @@ async fn a_relay_below_takes_its_link_from_a_director() {
     .await;
 }
 
+#[tokio::test]
+async fn a_reporting_relay_drains_to_the_relays_a_director_names() {
+    // c1, the program, reports to d1 and has no `--drain-to`; c2 reports
+    // to d1 too. On SIGTERM, on one core and on two, c1 asks d1 and sends
+    // its device to c2, in the form devices read; and on two cores, when
+    // core 0 panics, core 1 does so.
+    use device_auth::pki::Issuer;
+    use device_auth::ServerRole;
+    run(async {
+        let dir = temporary("drain-directed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let issuer = Issuer::new("test issuer").unwrap();
+        let factory = Issuer::new("test factory").unwrap();
+        let roots = || {
+            let mut roots = RootCertStore::empty();
+            roots.add(issuer.certificate()).unwrap();
+            roots
+        };
+        let leaf = |role: ServerRole, name: &str| {
+            issuer
+                .server_role(role, name, &device_auth::server_name(role, name))
+                .unwrap()
+        };
+        let credentials = |leaf: &device_auth::pki::Leaf| {
+            moqt_quic::Credentials::new(leaf.certificate.clone(), leaf.private_key()).unwrap()
+        };
+        // d1, which forgets a relay silent for two seconds.
+        let d1_credentials = credentials(&leaf(ServerRole::Director, "d1"));
+        let config =
+            director::server_config(&d1_credentials, issuer.certificate(), factory.certificate())
+                .unwrap();
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let d1_at = endpoint.local_addr().unwrap();
+        let d1 = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            &factory.certificate(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits {
+                per_address: 100_000,
+                silent_after: Duration::from_secs(2),
+                // c2 shares the test's thread, whose CPU it reports.
+                out_above: u32::MAX,
+                ..director::Limits::default()
+            },
+        )
+        .unwrap();
+        d1.set_own(
+            device_auth::server_name(ServerRole::Director, "d1"),
+            vec![d1_at],
+        );
+        spawn_local(d1.clone().serve(endpoint));
+        let known = |count: usize| {
+            let d1 = d1.clone();
+            within(async move {
+                while d1.known_relays().len() != count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        // c2, in this process.
+        let c2_leaf = leaf(ServerRole::CoreRelay, "c2");
+        let server = moqt_quic::device_server_config(
+            vec![c2_leaf.certificate.clone()],
+            c2_leaf.private_key(),
+            transport(64, 64, WAIT, None).unwrap(),
+            issuer.certificate(),
+        )
+        .unwrap();
+        let c2_endpoint = Endpoint::server(server, ([127, 0, 0, 1], 0).into()).unwrap();
+        let c2_at = c2_endpoint.local_addr().unwrap();
+        let c2 = moqt_relay::Relay::with_device_certificates(moqt_relay::Limits::default(), "c2");
+        let serving = c2.clone();
+        spawn_local(async move { serving.serve(c2_endpoint).await });
+        c2.push_state(
+            Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+            moqt_quic::client_config_from(
+                roots(),
+                transport(4, 4, WAIT, Some(Duration::from_secs(1))).unwrap(),
+                &credentials(&c2_leaf),
+            )
+            .unwrap(),
+            &[(device_auth::server_name(ServerRole::Director, "d1"), d1_at)],
+            None,
+            &moqt_relay::Reporting {
+                region: "here".into(),
+                addresses: vec![c2_at],
+                every: Duration::from_millis(100),
+                forget_after: Duration::from_secs(60),
+                times: moqt_relay::TimesReporting::default(),
+            },
+        );
+        known(1).await;
+        let to_c2 = format!("moqt://{c2_at}?n=c2.core-relay.relay-net");
+        // c1, the program.
+        let c1_leaf = leaf(ServerRole::CoreRelay, "c1");
+        let issuer_file = file("issuer.der", &issuer.certificate());
+        let (certificate_file, key_file) = (
+            file("c1.der", &c1_leaf.certificate),
+            file("c1.key", &c1_leaf.key),
+        );
+        for (cores, fault) in [("1", false), ("2", false), ("2", true)] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+            if fault {
+                command.env(moqt_quic::panics::TEST_PANIC, "core-0");
+            }
+            command
+                .args(["--network", device_auth::DEFAULT_NETWORK])
+                .args(["--listen", "127.0.0.1:0", "--name", "c1", "--cores", cores])
+                .arg("--cert")
+                .arg(&certificate_file)
+                .arg("--key")
+                .arg(&key_file)
+                .arg("--device-issuer")
+                .arg(&issuer_file)
+                .args(["--director", &format!("d1={d1_at}")])
+                .arg("--director-trust")
+                .arg(&issuer_file)
+                .args(["--region", "here", "--announce", "127.0.0.1:1"])
+                .args(["--state-every", "1", "--drain-within", "5"])
+                .stderr(Stdio::null());
+            let mut program = launch(command).await;
+            known(2).await;
+            // A device at c1; with a fault to come, on the core that stays.
+            let device_leaf = issuer.client("xx/acme/4711").unwrap();
+            let mut config = moqt_quic::device_client_config(
+                roots(),
+                transport(8, 8, WAIT, None).unwrap(),
+                device_leaf.certificate.clone(),
+                device_leaf.private_key(),
+            )
+            .unwrap();
+            if fault {
+                moqt_quic::shared_port::to_core(&mut config, 1);
+            }
+            let connection = within(
+                Endpoint::client(([127, 0, 0, 1], 0).into())
+                    .unwrap()
+                    .connect_with(config, program.address, "c1.core-relay.relay-net")
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let mut options = device_options(b"xx/acme/4711", moqt_location::next_connect_count(0));
+            options.push(implementation_option());
+            let device = within(Session::start(connection, Role::Client, options))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let cause = if fault {
+                signal(&program, "USR1");
+                "core 0 panicked and is stopped: the other cores are"
+            } else {
+                signal(&program, "TERM");
+                "SIGTERM:"
+            };
+            line_with(
+                &mut program,
+                &format!("{cause} draining to the relays a director names, else nowhere"),
+            )
+            .await;
+            let goaway = within(device.goaway_received()).await.unwrap();
+            assert_eq!(
+                String::from_utf8(goaway.uri).unwrap(),
+                to_c2,
+                "cores {cores}, fault {fault}"
+            );
+            device.close(0, "moved");
+            line_with(
+                &mut program,
+                &format!("sent to {to_c2}, named by a director"),
+            )
+            .await;
+            line_with(&mut program, "drained: 1 devices sent away, 0 left").await;
+            line_with(&mut program, "moqt-relay stopped").await;
+            if fault {
+                failed(&mut program, 1).await;
+            } else {
+                ended(&mut program).await;
+            }
+            // d1 forgets c1 before it starts again.
+            known(1).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
 #[test]
 fn a_relay_takes_its_links_from_the_directors_only_when_given_them_and_reporting_nothing() {
     for (extra, expected) in [
