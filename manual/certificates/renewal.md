@@ -13,11 +13,21 @@ anyone's help. Nothing needs to reach the issuer's door for it.
    - a device in its own name, when its software decides;
    - a server on `.relay/<role>/<name>`, once a third of its
      certificate's life has passed.
+
+   The request carries its current certificate and the time, and is
+   signed with its current key. It proves the key itself, not by the
+   namespace it came in.
 2. The request goes up to the core relay.
 3. The issuer, connected to every core relay, watches for requests and
-   answers each with a new certificate for the new key.
-4. The device or server writes it and takes it at once. Its running
-   connections are moved over without a gap, and no call is cut.
+   answers each with a new certificate for the new key. It answers only
+   when the current certificate is its own and still valid, names the
+   same device or server as the request, the signature holds, the time is
+   within 10 minutes of its own clock, and the key is new.
+4. The device or server writes it and takes it at once. A server first
+   checks that the answer is from the issuer, names it as its current
+   certificate does and fits its new key; a wrong answer leaves its files
+   as they were. Its running connections are moved over without a gap,
+   and no call is cut.
 
 ## Setting the issuer to watch
 

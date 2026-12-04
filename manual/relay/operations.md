@@ -72,7 +72,9 @@ The location server works the same way with its own `--renew`,
 
 **After a fault inside the program** (a panic), on a relay with several
 cores and `--drain-to`, the core it happened on stops at once and its
-devices reconnect elsewhere. The other cores drain as on SIGTERM, then
+devices reconnect elsewhere. Its share of the port stays open and
+refuses new connections at once, so a device sent to it tries again
+without waiting for a timeout. The other cores drain as on SIGTERM, then
 the program ends with an error, for the orchestrator to start it again.
 A second fault during the drain stops it at once. With one core, or
 without `--drain-to`, it stops at once. The location server and the
