@@ -50,13 +50,14 @@
 
 pub mod report;
 pub mod state;
+pub mod times;
 
 use moqt_quic::moqt::{Message, Parameters};
 use quinn::rustls;
 use quinn::rustls::pki_types::CertificateDer;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -370,6 +371,20 @@ const KNOWN_FOR: Duration = Duration::from_millis(100);
 /// it where it has changed.
 const LIST_EVERY: Duration = Duration::from_millis(500);
 
+/// The tracks followed on a relay core's session: its state, and its
+/// round-trip times.
+#[derive(Default)]
+struct Followed {
+    state: Option<(Option<u8>, moqt_quic::Subscription)>,
+    times: Option<moqt_quic::Subscription>,
+}
+
+/// A track a relay core publishes that the director takes.
+enum Wanted {
+    State(Option<u8>),
+    Times,
+}
+
 /// What a relay core last reported, and on which session.
 struct Reported {
     state: state::State,
@@ -403,6 +418,8 @@ pub struct Director {
     list: tokio::sync::watch::Sender<Rc<state::Directors>>,
     /// The same directors, as answers give them.
     places: RefCell<Rc<Vec<Place>>>,
+    /// The relay cores' round-trip times, by network.
+    times: RefCell<times::Store>,
     leaving: Cell<bool>,
 }
 
@@ -432,8 +449,29 @@ impl Director {
             joined: RefCell::new(BTreeMap::new()),
             list: tokio::sync::watch::Sender::new(Rc::new(state::Directors::default())),
             places: RefCell::new(Rc::new(Vec::new())),
+            times: RefCell::new(times::Store::default()),
             leaving: Cell::new(false),
         }))
+    }
+
+    /// The round-trip times the relays reported for `address`'s network,
+    /// by relay ([`times::Store::at`]).
+    pub fn times_at(&self, address: IpAddr) -> Vec<(String, times::Figure)> {
+        let mut found: Vec<(String, times::Figure)> = self
+            .times
+            .borrow()
+            .at(address)
+            .into_iter()
+            .map(|(relay, figure)| (relay.to_string(), figure))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+
+    /// How many round-trip figures the director keeps, for every network
+    /// and relay core.
+    pub fn times_kept(&self) -> usize {
+        self.times.borrow().len()
     }
 
     /// Where this director is: the name in its certificate and the
@@ -677,6 +715,7 @@ impl Director {
             self.relays
                 .borrow_mut()
                 .retain(|_, reported| reported.session != id);
+            self.times.borrow_mut().forget(id);
             *self.known.borrow_mut() = None;
         } else {
             self.follow_director(&name, &session, id).await;
@@ -687,10 +726,11 @@ impl Director {
         self.refresh_list();
     }
 
-    /// Takes a relay core's one state track on `session` and its states,
-    /// until the session ends; anything else is refused.
+    /// Takes a relay core's one state track and one times track on
+    /// `session`, and what they carry, until the session ends; anything
+    /// else is refused.
     async fn follow_relay(&self, name: &str, session: &moqt_quic::Session, id: u64) {
-        let mut followed = None;
+        let mut followed = Followed::default();
         loop {
             let incoming = tokio::select! {
                 incoming = session.accept_request() => incoming,
@@ -700,24 +740,39 @@ impl Director {
             let Ok(Some(request)) = incoming.request().await else {
                 continue;
             };
-            let core = match &request.message {
+            let wanted = match &request.message {
                 Message::Publish {
                     namespace,
                     name: track,
                     ..
-                } if track == state::TRACK && followed.is_none() => state::core_of(namespace),
+                } if track == state::TRACK && followed.state.is_none() => {
+                    state::core_of(namespace).map(Wanted::State)
+                }
+                Message::Publish {
+                    namespace,
+                    name: track,
+                    ..
+                } if track == times::TRACK
+                    && followed.times.is_none()
+                    && times::is_namespace(namespace) =>
+                {
+                    Some(Wanted::Times)
+                }
                 _ => None,
             };
-            let Some(core) = core else {
+            let Some(wanted) = wanted else {
                 let refused = moqt_quic::refusal(
                     moqt_quic::moqt::request_error::NOT_SUPPORTED,
-                    "one state track a session",
+                    "one state track and one times track a session",
                 );
                 let _ = request.reject(refused).await;
                 continue;
             };
             if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
-                followed = Some((core, subscription));
+                match wanted {
+                    Wanted::State(core) => followed.state = Some((core, subscription)),
+                    Wanted::Times => followed.times = Some(subscription),
+                }
             }
         }
     }
@@ -814,20 +869,22 @@ impl Director {
     async fn states(
         &self,
         name: &str,
-        followed: &mut Option<(Option<u8>, moqt_quic::Subscription)>,
+        followed: &mut Followed,
         session: &moqt_quic::Session,
         id: u64,
     ) {
-        let Some((core, subscription)) = followed else {
+        let Some((core, subscription)) = &mut followed.state else {
             return std::future::pending().await;
         };
+        let times = followed.times.as_ref().map(|times| times.track_alias);
         loop {
             let stream = tokio::select! {
                 stream = session.accept_subgroup() => stream,
                 _ = subscription.done() => return,
             };
             let Ok(mut stream) = stream else { return };
-            if stream.header.track_alias != subscription.track_alias {
+            let alias = stream.header.track_alias;
+            if alias != subscription.track_alias && Some(alias) != times {
                 stream.stop(0);
                 continue;
             }
@@ -837,6 +894,12 @@ impl Director {
             let moqt_quic::moqt::ObjectContent::Payload(payload) = received.object.content else {
                 continue;
             };
+            if alias != subscription.track_alias {
+                if let Some(times) = times::Times::decode(payload) {
+                    self.times.borrow_mut().take(name, id, times);
+                }
+                continue;
+            }
             if let Some(state) = state::State::decode(payload) {
                 self.relays.borrow_mut().insert(
                     (name.to_string(), *core),

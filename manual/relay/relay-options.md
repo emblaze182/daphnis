@@ -84,6 +84,11 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 | `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |
 | `--state-every SECONDS` | `5` | How often each core reports |
 | `--forget-director-after SECONDS` | `86400` | How long a director the relay heard of is tried without a connection before it is forgotten |
+| `--times-every SECONDS` | `30` | How often each core sends the round-trip times of the networks that changed |
+| `--times-full-every SECONDS` | `300` | How often each core sends its whole list of round-trip times |
+| `--times-networks N` | `4096` | The most networks in a list: those with the most connections |
+| `--network-bits-v4 BITS` | `16` | The size of an IPv4 network the times are grouped by |
+| `--network-bits-v6 BITS` | `32` | The size of an IPv6 network |
 
 - A director given by `--director` must show a certificate naming
   `NAME.director.<network>`. At an address the DNS name gave, any
@@ -104,6 +109,15 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
   A director heard of must show a certificate naming the name it was
   given under. Each report says which directors the core holds a
   connection to.
+- Each core also reports how far its connections are: it groups the
+  devices and relays below connected to it by network (`/16` for IPv4,
+  `/32` for IPv6), and gives for each network the connections and the
+  least and the median round-trip time, QUIC's own figure for each
+  connection. The whole list goes every `--times-full-every` seconds, and
+  in between, every `--times-every` seconds, only the networks whose
+  least or median time moved by a millisecond or more, or that came or
+  went. A network missing from a whole list is forgotten. At the default
+  sizes no single device's address is sent.
 - A director that says it leaves is dropped at once. One the relay heard
   of that cannot be reached is tried again, after a wait that doubles up
   to a minute, and forgotten after `--forget-director-after`.

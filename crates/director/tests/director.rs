@@ -1117,3 +1117,79 @@ fn the_programs_join_and_leave() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+fn a_relay_cores_round_trip_times_are_kept_by_network() {
+    // The core sends its whole list first, then what changed, then the
+    // whole list again; the director keeps what the core holds, and
+    // forgets it with the session.
+    use director::times::{group, Grouping};
+    use std::cell::RefCell;
+    run(async {
+        let factory = Authority::new("test factory CA", 30).unwrap();
+        let issuer = Authority::new("test issuer", 20).unwrap();
+        let d1 = director_of(
+            &factory,
+            &issuer,
+            "d1",
+            moqt_quic::Clock::Synchronised,
+            director::Limits::default(),
+        );
+        let fixture = Fixture {
+            factory,
+            issuer,
+            address: d1.address,
+        };
+        let connections = Rc::new(RefCell::new(vec![
+            (
+                "203.0.113.7".parse::<IpAddr>().unwrap(),
+                Duration::from_millis(30),
+            ),
+            ("203.0.9.1".parse().unwrap(), Duration::from_millis(10)),
+            ("2001:db8::1".parse().unwrap(), Duration::from_millis(50)),
+        ]));
+        let reported = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let c2 = following(&fixture, "c2", reported, Duration::from_secs(60));
+        // Given before the report's task first runs, so its session carries
+        // them.
+        let now = connections.clone();
+        c2.reports.report_times(director::report::TimesSource {
+            every: Duration::from_millis(100),
+            full_every: Duration::from_millis(600),
+            take: Box::new(move || group(now.borrow().iter().copied(), Grouping::default())),
+        });
+        let director = d1.director.clone();
+        let at = move |address: &str| director.times_at(address.parse().unwrap());
+        until("the whole list", || at("203.0.200.1").len() == 1).await;
+        let figure = at("203.0.200.1")[0].1;
+        assert_eq!(at("203.0.200.1")[0].0, C2);
+        assert_eq!(
+            (figure.connections, figure.min_us, figure.median_us),
+            (2, 10_000, 10_000)
+        );
+        assert_eq!(at("2001:db8:7::9")[0].1.median_us, 50_000);
+        assert!(at("198.51.100.1").is_empty());
+        // A change: 2001:db8::/32 moves, 198.51/16 comes.
+        *connections.borrow_mut() = vec![
+            ("203.0.113.7".parse().unwrap(), Duration::from_millis(30)),
+            ("203.0.9.1".parse().unwrap(), Duration::from_millis(10)),
+            ("2001:db8::1".parse().unwrap(), Duration::from_millis(80)),
+            ("198.51.100.1".parse().unwrap(), Duration::from_millis(5)),
+        ];
+        until("the change", || {
+            at("2001:db8::9").first().map(|(_, f)| f.median_us) == Some(80_000)
+                && at("198.51.0.1").len() == 1
+        })
+        .await;
+        // 203.0/16 goes: dropped at the next change or whole list.
+        connections
+            .borrow_mut()
+            .retain(|(address, _)| !address.to_string().starts_with("203.0."));
+        until("203.0/16 gone", || at("203.0.200.1").is_empty()).await;
+        assert_eq!(at("198.51.0.1").len(), 1);
+        // The session's end takes all of it.
+        assert!(d1.director.times_kept() > 0);
+        drop(c2);
+        until("all forgotten", || d1.director.times_kept() == 0).await;
+    });
+}

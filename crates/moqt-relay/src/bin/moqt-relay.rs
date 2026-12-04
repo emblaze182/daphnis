@@ -31,7 +31,10 @@
 //!                   [--director NAME=ADDRESS ... | --directors NAME[:PORT]
 //!                    [--directors-every SECONDS]] [--director-trust FILE
 //!                    --region NAME --announce ADDRESS ...
-//!                    [--state-every SECONDS] [--forget-director-after SECONDS]]
+//!                    [--state-every SECONDS] [--forget-director-after SECONDS]
+//!                    [--times-every SECONDS] [--times-full-every SECONDS]
+//!                    [--times-networks N] [--network-bits-v4 BITS]
+//!                    [--network-bits-v6 BITS]]
 //!
 //! `-f FILE` takes options from a TOML file before the command line's
 //! (`moqt_quic::options`): each key an option without its `--`.
@@ -83,7 +86,13 @@
 //! directors it holds a session with. A director that says it leaves is
 //! dropped at once; one heard of that cannot be reached is tried again with
 //! a growing wait and forgotten after `--forget-director-after` seconds
-//! (86400) without a session.
+//! (86400) without a session. Every core also reports its connections'
+//! round-trip times by network (`director::times`): networks of
+//! `--network-bits-v4` (16) and `--network-bits-v6` (32) bits, the
+//! connections and the least and median time of each, at most
+//! `--times-networks` (4096), those with the most connections; the whole
+//! list every `--times-full-every` seconds (300) and the networks that
+//! changed every `--times-every` seconds (30).
 //!
 //! FETCH is forwarded to the track's publisher, here or above.
 //! Tracks under a `--cache` pattern (as in the rules: `fw/**`), such as
@@ -335,6 +344,7 @@ fn main() -> Result<(), Failure> {
     let mut directors_name: Option<String> = None;
     let mut directors_every = 300u64;
     let mut forget_director_after = 86_400u64;
+    let mut times_reporting = moqt_relay::TimesReporting::default();
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -443,6 +453,25 @@ fn main() -> Result<(), Failure> {
             "--directors" => directors_name = Some(value.clone()),
             "--directors-every" => directors_every = value.parse()?,
             "--forget-director-after" => forget_director_after = value.parse()?,
+            "--times-every" => {
+                times_reporting.every = Duration::from_secs(value.parse::<u64>()?.max(1))
+            }
+            "--times-full-every" => {
+                times_reporting.full_every = Duration::from_secs(value.parse::<u64>()?.max(1))
+            }
+            "--times-networks" => times_reporting.grouping.limit = value.parse()?,
+            "--network-bits-v4" => {
+                times_reporting.grouping.bits_v4 = match value.parse()? {
+                    bits @ 0..=32 => bits,
+                    _ => return Err("--network-bits-v4 takes 0 to 32".into()),
+                }
+            }
+            "--network-bits-v6" => {
+                times_reporting.grouping.bits_v6 = match value.parse()? {
+                    bits @ 0..=128 => bits,
+                    _ => return Err("--network-bits-v6 takes 0 to 128".into()),
+                }
+            }
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -479,6 +508,7 @@ fn main() -> Result<(), Failure> {
             addresses: announce.clone(),
             every: Duration::from_secs(state_every.max(1)),
             forget_after: Duration::from_secs(forget_director_after),
+            times: times_reporting,
         })
     };
     if cores == 0 || cores > 255 {

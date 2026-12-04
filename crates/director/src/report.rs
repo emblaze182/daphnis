@@ -13,6 +13,7 @@
 //! `tokio::task::LocalSet`.
 
 use crate::state::{self, DirectorPlace, Directors, State};
+use crate::times::{self, Figure, Network, NetworkTime, Times};
 use moqt_quic::moqt::{Message, Parameters};
 use moqt_quic::{implementation_option, Session};
 use std::cell::RefCell;
@@ -46,6 +47,20 @@ struct Shared {
     /// A new state source for each session.
     state: Box<dyn Fn() -> Box<dyn FnMut() -> State>>,
     book: RefCell<Book>,
+    /// The round-trip times to report, if any, and the last taken.
+    times: RefCell<Option<Rc<TimesSource>>>,
+    last_times: RefCell<Option<(Instant, Rc<Vec<NetworkTime>>)>>,
+}
+
+/// Where a core's round-trip times come from, and how often they are sent
+/// ([`crate::times`]).
+pub struct TimesSource {
+    /// How often the networks that changed are sent.
+    pub every: Duration,
+    /// How often the whole list is sent.
+    pub full_every: Duration,
+    /// The core's networks now ([`times::group`]).
+    pub take: Box<dyn Fn() -> Vec<NetworkTime>>,
 }
 
 /// What a core knows of the directors.
@@ -113,6 +128,8 @@ impl Reports {
             forget_after,
             state: Box::new(state),
             book: RefCell::new(Book::default()),
+            times: RefCell::new(None),
+            last_times: RefCell::new(None),
         });
         let (events, received) = mpsc::unbounded_channel();
         let follow = follow(shared.clone(), events.clone(), received);
@@ -154,6 +171,12 @@ impl Reports {
         }
     }
 
+    /// Reports round-trip times too, to every director from its next
+    /// session on.
+    pub fn report_times(&self, source: TimesSource) {
+        *self.shared.times.borrow_mut() = Some(Rc::new(source));
+    }
+
     /// The directors the core holds a session with now, by name.
     pub fn held(&self) -> Vec<DirectorPlace> {
         self.shared.held()
@@ -168,6 +191,19 @@ impl Reports {
 }
 
 impl Shared {
+    /// The core's networks now: taken anew at most once in half the
+    /// interval, so that the sessions to several directors share them.
+    fn networks(&self, source: &TimesSource) -> Rc<Vec<NetworkTime>> {
+        if let Some((at, networks)) = &*self.last_times.borrow() {
+            if at.elapsed() < source.every / 2 {
+                return networks.clone();
+            }
+        }
+        let networks = Rc::new((source.take)());
+        *self.last_times.borrow_mut() = Some((Instant::now(), networks.clone()));
+        networks
+    }
+
     fn held(&self) -> Vec<DirectorPlace> {
         self.book
             .borrow()
@@ -424,10 +460,23 @@ enum Next {
     Payload(Vec<u8>),
 }
 
+/// The times track on one session: what the director holds, and when the
+/// next changes and the next whole list are due.
+struct TimesTrack {
+    source: Rc<TimesSource>,
+    /// Kept for as long as the track runs.
+    _publication: moqt_quic::Publication,
+    held: HashMap<Network, Figure>,
+    group: u64,
+    next: tokio::time::Instant,
+    next_full: tokio::time::Instant,
+}
+
 /// Publishes the state track on `session` to the director `director` and
-/// sends the state every `every`, with the directors held; takes the
-/// director's list and passes it on. Returns when the director ends the
-/// track or the session, or says it leaves.
+/// sends the state every `every`, with the directors held, and the
+/// round-trip times if the core reports them; takes the director's list
+/// and passes it on. Returns when the director ends the state track or the
+/// session, or says it leaves.
 async fn report_on(
     shared: &Shared,
     session: &Session,
@@ -446,20 +495,56 @@ async fn report_on(
     let Ok(mut publication) = published else {
         return Ended::Closed;
     };
+    // A director that takes no times refuses the track; the state goes on.
+    let source = shared.times.borrow().clone();
+    let mut times = match source {
+        Some(source) => session
+            .publish(
+                times::namespace(shared.core),
+                times::TRACK.to_vec(),
+                times::ALIAS,
+                Parameters::default(),
+                Vec::new(),
+            )
+            .await
+            .ok()
+            .map(|publication| TimesTrack {
+                source,
+                _publication: publication,
+                held: HashMap::new(),
+                group: 0,
+                next: tokio::time::Instant::now(),
+                next_full: tokio::time::Instant::now(),
+            }),
+        None => None,
+    };
     let mut state = (shared.state)();
     let mut list: Option<moqt_quic::Subscription> = None;
     let mut group = 0;
+    let mut next_state = tokio::time::Instant::now();
     loop {
-        let mut now = state();
-        now.directors = shared.held();
-        if state::send(session, state::ALIAS, group, &now.encode())
-            .await
-            .is_err()
-        {
-            return Ended::Closed;
+        let now = tokio::time::Instant::now();
+        if now >= next_state {
+            let mut current = state();
+            current.directors = shared.held();
+            if state::send(session, state::ALIAS, group, &current.encode())
+                .await
+                .is_err()
+            {
+                return Ended::Closed;
+            }
+            group += 1;
+            next_state = now + shared.every;
         }
-        group += 1;
-        let due = tokio::time::sleep(shared.every);
+        if let Some(track) = times.as_mut() {
+            if now >= track.next && send_times(shared, session, track, now).await.is_err() {
+                return Ended::Closed;
+            }
+        }
+        let wake = times
+            .as_ref()
+            .map_or(next_state, |track| next_state.min(track.next));
+        let due = tokio::time::sleep_until(wake);
         tokio::pin!(due);
         loop {
             let next = tokio::select! {
@@ -495,6 +580,47 @@ async fn report_on(
             }
         }
     }
+}
+
+/// Sends the whole list of networks when it is due, otherwise those that
+/// changed since the director last heard, if any.
+async fn send_times(
+    shared: &Shared,
+    session: &Session,
+    track: &mut TimesTrack,
+    now: tokio::time::Instant,
+) -> Result<(), moqt_quic::Error> {
+    let networks = shared.networks(&track.source);
+    let full = now >= track.next_full;
+    let sent = Times {
+        full,
+        networks: if full {
+            networks.to_vec()
+        } else {
+            times::changes(&track.held, &networks)
+        },
+    };
+    if full || !sent.networks.is_empty() {
+        state::send(session, times::ALIAS, track.group, &sent.encode()).await?;
+        track.group += 1;
+        // What the director holds now: small moves not sent stay out, so
+        // that they add up to a change.
+        if full {
+            track.held.clear();
+        }
+        for network in &sent.networks {
+            if network.figure.connections == 0 {
+                track.held.remove(&network.network);
+            } else {
+                track.held.insert(network.network, network.figure);
+            }
+        }
+    }
+    track.next = now + track.source.every;
+    if full {
+        track.next_full = now + track.source.full_every;
+    }
+    Ok(())
 }
 
 /// Takes the director's list track, the one request a director makes;

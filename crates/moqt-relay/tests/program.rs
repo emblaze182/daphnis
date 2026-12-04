@@ -1840,3 +1840,113 @@ async fn the_relay_reports_to_a_director_that_joined() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_relay_reports_its_round_trip_times_by_network() {
+    // A relay below connects to the core relay program; the director then
+    // holds a round-trip time for loopback's network at r1.
+    use device_auth::ServerRole;
+    use quinn::rustls::pki_types::PrivateKeyDer;
+    run(async {
+        let dir = temporary("times");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        let (certificate, key) = issuer
+            .server_certificate(
+                ServerRole::Director,
+                "d1",
+                &["d1.director.relay-net".to_string()],
+                1,
+            )
+            .unwrap();
+        let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+        let config = director::server_config(
+            &credentials,
+            CertificateDer::from(issuer.der().to_vec()),
+            CertificateDer::from(factory.der().to_vec()),
+        )
+        .unwrap();
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let at = endpoint.local_addr().unwrap();
+        let director = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            factory.der(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits::default(),
+        )
+        .unwrap();
+        spawn_local(director.clone().serve(endpoint));
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(key) = key else {
+            panic!("not PKCS#8")
+        };
+        let issuer_file = file("issuer.der", issuer.der());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+            .arg("--cert")
+            .arg(file("r1.der", &certificate))
+            .arg("--key")
+            .arg(file("r1.key", key.secret_pkcs8_der()))
+            .arg("--device-issuer")
+            .arg(&issuer_file)
+            .args(["--director", &format!("d1={at}")])
+            .arg("--director-trust")
+            .arg(&issuer_file)
+            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+            .args(["--state-every", "1", "--times-every", "1"])
+            .args(["--times-full-every", "1", "--network-bits-v4", "24"])
+            .stderr(Stdio::null());
+        let program = launch(command).await;
+        // A relay below, l3.
+        let (below, below_key) = issuer
+            .server_certificate(ServerRole::Relay, "l3", &[], 1)
+            .unwrap();
+        let below = moqt_quic::Credentials::new(below, below_key).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(issuer.der().to_vec()))
+            .unwrap();
+        let config =
+            moqt_quic::client_config_from(roots, transport(8, 8, WAIT, None).unwrap(), &below)
+                .unwrap();
+        let connection = Endpoint::client(([127, 0, 0, 1], 0).into())
+            .unwrap()
+            .connect_with(config, program.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut options = moqt_location::relay_options(b"l3", moqt_location::next_connect_count(0));
+        options.push(implementation_option());
+        let _l3 = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        let held = within(async {
+            loop {
+                let held = director.times_at("127.0.0.200".parse().unwrap());
+                if !held.is_empty() {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].0, "r1.core-relay.relay-net");
+        assert_eq!(held[0].1.connections, 1);
+        assert!(held[0].1.median_us > 0);
+        // A /24, as asked: another /16 neighbour is not in it.
+        assert!(director.times_at("127.1.0.1".parse().unwrap()).is_empty());
+    })
+    .await;
+}

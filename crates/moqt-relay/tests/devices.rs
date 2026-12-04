@@ -669,3 +669,33 @@ async fn an_older_connect_of_a_connected_device_is_refused() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_core_groups_its_connections_by_network_for_the_directors() {
+    // Every connection from below counts, devices and servers alike, by the
+    // network its address is in, with QUIC's own round-trip time.
+    run(async {
+        let relay = checking_relay();
+        let _one = relay.device("xx/acme/1", 1).await;
+        let _two = relay.device("xx/acme/2", 1).await;
+        let grouping = director::times::Grouping::default();
+        let networks = relay.relay.network_times(grouping);
+        assert_eq!(networks.len(), 1, "{networks:?}");
+        let network = networks[0];
+        assert_eq!(
+            network.network,
+            director::times::Network::of("127.0.0.0".parse().unwrap(), 16).unwrap()
+        );
+        assert_eq!(network.figure.connections, 2);
+        assert!(network.figure.min_us > 0);
+        assert!(network.figure.min_us <= network.figure.median_us);
+        // Narrower networks, and at most one.
+        let narrow = director::times::Grouping {
+            bits_v4: 32,
+            limit: 1,
+            ..grouping
+        };
+        assert_eq!(relay.relay.network_times(narrow)[0].network.bits, 32);
+    })
+    .await;
+}

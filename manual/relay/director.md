@@ -9,8 +9,9 @@ answer carries all of it, on the same port as the relays, UDP 17443.
 Core relays and concentrators report themselves to every director (see
 [Reporting to the directors](relay-options.md#reporting-to-the-directors)).
 The director gives a relay by the name in its certificate, at the
-addresses it announced, and chooses by region order. Round-trip times
-and load are planned, not built. Directors find one another through the
+addresses it announced, and chooses by region order. The relays also report their connections'
+round-trip times by network, which the director keeps; choosing by them
+and by load is planned, not built. Directors find one another through the
 relays: a new one joins an active one, and no list of directors is kept
 anywhere.
 

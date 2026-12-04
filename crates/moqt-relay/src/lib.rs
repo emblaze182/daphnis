@@ -317,6 +317,29 @@ pub struct Reporting {
     /// How long a director heard of is tried without a session before it
     /// is forgotten.
     pub forget_after: Duration,
+    /// How the core's round-trip times are reported ([`director::times`]).
+    pub times: TimesReporting,
+}
+
+/// How a core reports its connections' round-trip times by network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimesReporting {
+    /// How often the networks that changed are sent.
+    pub every: Duration,
+    /// How often the whole list is sent.
+    pub full_every: Duration,
+    /// The networks' sizes, and the most networks in a list.
+    pub grouping: director::times::Grouping,
+}
+
+impl Default for TimesReporting {
+    fn default() -> TimesReporting {
+        TimesReporting {
+            every: Duration::from_secs(30),
+            full_every: Duration::from_secs(300),
+            grouping: director::times::Grouping::default(),
+        }
+    }
 }
 
 /// The directors found by a DNS name: its A and AAAA records, each with
@@ -1683,6 +1706,16 @@ impl Relay {
             reporting.forget_after,
             move || Box::new(reporter(hub.clone(), about.clone(), cores)),
         );
+        let hub = Rc::downgrade(&self.hub);
+        let grouping = reporting.times.grouping;
+        reports.report_times(director::report::TimesSource {
+            every: reporting.times.every,
+            full_every: reporting.times.full_every,
+            take: Box::new(move || match hub.upgrade() {
+                Some(hub) => hub.network_times(grouping),
+                None => Vec::new(),
+            }),
+        });
         self.hub.keep(spawn_local(follow));
         for (name, address) in directors {
             self.hub.keep(spawn_local(reports.to(
@@ -1695,6 +1728,16 @@ impl Relay {
             self.hub
                 .keep(spawn_local(look_up_directors(reports, lookup.clone())));
         }
+    }
+
+    /// This core's connections from below, devices and relays, grouped by
+    /// network with their round-trip times, as the directors are told
+    /// ([`director::times::group`]).
+    pub fn network_times(
+        &self,
+        grouping: director::times::Grouping,
+    ) -> Vec<director::times::NetworkTime> {
+        self.hub.network_times(grouping)
     }
 
     /// Pushes the location-update track on one established session to a
@@ -3074,6 +3117,20 @@ impl Hub {
     /// The sessions that live tracks run over now, either way: calls, as
     /// opposed to subscriptions that only wait: from the ledger, as many
     /// as the calls, whatever the number of tracks.
+    /// The connections from below, grouped by network ([`Relay::network_times`]).
+    fn network_times(
+        &self,
+        grouping: director::times::Grouping,
+    ) -> Vec<director::times::NetworkTime> {
+        let devices = self.devices.borrow();
+        let relays = self.relays_below.borrow();
+        let connections = devices.values().chain(relays.values()).map(|session| {
+            let connection = session.connection();
+            (connection.remote_address().ip(), connection.rtt())
+        });
+        director::times::group(connections, grouping)
+    }
+
     fn sessions_in_calls(&self) -> HashSet<u64> {
         self.state.borrow().tracks.ledger.in_calls.clone()
     }

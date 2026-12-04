@@ -5,7 +5,11 @@
 //! `--program PATH`) on loopback with a plan of one region. With
 //! `--mode report`, the default, `--relays` relay cores report their state
 //! every `--every` milliseconds, each with its own certificate, from one
-//! client socket, through `director::state::push_to` as a relay does. Over
+//! client socket, through `director::report::Reports` as a relay does;
+//! with `--networks N`, each also reports round-trip times for N networks
+//! (the same networks at every relay, a fifth of them moving each time),
+//! the changes every `--times-every` milliseconds and the whole list ten
+//! times as seldom, as a relay does by default. Over
 //! `--seconds`, the director's CPU a report and this tool's (the relays'
 //! side) are measured, and the director's memory a relay core. Then
 //! `--asks` askers ask, `--concurrency` at a time, each on a new
@@ -17,7 +21,7 @@
 //!
 //! Usage: director-load [--program PATH] [--mode report|plan] [--relays N]
 //!                      [--every MS] [--seconds S] [--asks N]
-//!                      [--concurrency N]
+//!                      [--concurrency N] [--networks N] [--times-every MS]
 //!
 //! Prints one RESULT line.
 
@@ -44,6 +48,8 @@ struct Options {
     seconds: u64,
     asks: u32,
     concurrency: u32,
+    networks: u32,
+    times_every: Duration,
 }
 
 fn main() -> Result<(), Failure> {
@@ -55,6 +61,8 @@ fn main() -> Result<(), Failure> {
         seconds: 10,
         asks: 2000,
         concurrency: 8,
+        networks: 0,
+        times_every: Duration::from_millis(6000),
     };
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
@@ -67,6 +75,8 @@ fn main() -> Result<(), Failure> {
             "--seconds" => options.seconds = value.parse()?,
             "--asks" => options.asks = value.parse()?,
             "--concurrency" => options.concurrency = value.parse()?,
+            "--networks" => options.networks = value.parse()?,
+            "--times-every" => options.times_every = Duration::from_millis(value.parse()?),
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -74,6 +84,29 @@ fn main() -> Result<(), Failure> {
         .enable_all()
         .build()?;
     tokio::task::LocalSet::new().block_on(&runtime, measure(options))
+}
+
+/// The networks relay `relay` reports at its `tick`th report: `count` IPv4
+/// networks of 16 bits, the same at every relay; a fifth of them move by
+/// 2 ms from one report to the next.
+fn networks_of(relay: u32, count: u32, tick: u32) -> Vec<director::times::NetworkTime> {
+    (0..count)
+        .filter_map(|j| {
+            let [_, _, a, b] = j.to_be_bytes();
+            let address = IpAddr::V4(Ipv4Addr::new(a.wrapping_add(1), b, 0, 0));
+            let network = director::times::Network::of(address, 16)?;
+            let min_us = 5_000 + 100 * (relay % 100) + j % 1000;
+            let moving = if j % 10 == tick % 10 { 2_000 } else { 0 };
+            Some(director::times::NetworkTime {
+                network,
+                figure: director::times::Figure {
+                    connections: 1 + j % 50,
+                    min_us,
+                    median_us: min_us + 3_000 + moving,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The address relay `i` announces: one of its own, never used.
@@ -206,29 +239,43 @@ async fn run(
                 moqt_quic::transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?;
             let config = moqt_quic::client_config_from(roots.clone(), limits, &credentials)?;
             let counted = reports.clone();
-            let state = move || {
-                counted.set(counted.get() + 1);
-                director::state::State {
-                    region: "here".into(),
-                    addresses: vec![address_of(i)],
-                    cores: 1,
-                    sessions: u64::from(i),
-                    in_calls: 0,
-                    max_sessions: None,
-                    cpu: 0.0,
-                    draining: false,
-                    directors: Vec::new(),
-                }
+            let state = move || -> Box<dyn FnMut() -> director::state::State> {
+                let counted = counted.clone();
+                Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    director::state::State {
+                        region: "here".into(),
+                        addresses: vec![address_of(i)],
+                        cores: 1,
+                        sessions: u64::from(i),
+                        in_calls: 0,
+                        max_sessions: None,
+                        cpu: 0.0,
+                        draining: false,
+                        directors: Vec::new(),
+                    }
+                })
             };
-            tokio::task::spawn_local(director::state::push_to(
-                state,
+            let (relay, _not_followed) = director::report::Reports::new(
                 None,
                 options.every,
                 endpoint.clone(),
-                config,
-                at,
-                DIRECTOR.to_string(),
-            ));
+                config.clone(),
+                Duration::MAX,
+                state,
+            );
+            if options.networks > 0 {
+                let (count, tick) = (options.networks, Cell::new(0u32));
+                relay.report_times(director::report::TimesSource {
+                    every: options.times_every,
+                    full_every: options.times_every * 10,
+                    take: Box::new(move || {
+                        tick.set(tick.get() + 1);
+                        networks_of(i, count, tick.get())
+                    }),
+                });
+            }
+            tokio::task::spawn_local(relay.to(at, DIRECTOR.to_string(), config));
         }
         // Every relay has sent its first state, then a moment to settle.
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -295,12 +342,13 @@ async fn run(
     let answered = times.len().max(1) as f64;
     times.sort_unstable();
     println!(
-        "RESULT mode={} relays={} every_ms={} director_us_per_report={:.1} \
+        "RESULT mode={} relays={} every_ms={} networks={} director_us_per_report={:.1} \
          relay_side_us_per_report={:.1} director_kb_per_relay={:.2} asks={} failed={} \
          director_us_per_answer={:.1} answer_p50_ms={:.3} answer_p99_ms={:.3}",
         if options.report { "report" } else { "plan" },
         options.relays,
         options.every.as_millis(),
+        options.networks,
         us_per_report,
         tool_us_per_report,
         kb_per_relay,
