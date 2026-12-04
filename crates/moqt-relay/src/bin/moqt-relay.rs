@@ -82,12 +82,14 @@
 //! the `--announce` addresses askers are to use (IPv4 and IPv6), its
 //! sessions, those in calls, its `--max-sessions`, its CPU and whether it
 //! drains, every `--state-every` seconds (5). The director must show a
-//! certificate from `--director-trust` naming `NAME.director.<network>`,
-//! and takes the relay's name from its certificate, so the relay needs
-//! `--cert`, `--key` and `--device-issuer`. Each director tells the relay
-//! of the other directors it knows, and the relay reports to them too,
-//! checking each by the name the list gives; it says in its state which
-//! directors it holds a session with. A director that says it leaves is
+//! certificate from `--director-trust` naming `NAME.director.<network>`
+//! (NAME may be given so, in full), and takes the relay's name from its
+//! certificate, so the relay needs `--cert`, `--key` and
+//! `--device-issuer`. A director whose certificate is refused is said on
+//! stderr, once until it connects or the reason changes. Each director
+//! tells the relay of the other directors it knows, and the relay reports
+//! to them too, checking each by the name the list gives; it says in its
+//! state which directors it holds a session with. A director that says it leaves is
 //! dropped at once; one heard of that cannot be reached is tried again with
 //! a growing wait and forgotten after `--forget-director-after` seconds
 //! (86400) without a session. Every core also reports its connections'
@@ -301,6 +303,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// A director's full name from `--director NAME=ADDRESS`: a director's
+/// full name as it is (`d1.director.relay-net`), a short name completed
+/// (`d1`). A name of the network that names no director is refused.
+fn director_name(given: &str) -> Result<String, String> {
+    use device_auth::{Identity, ServerRole};
+    match device_auth::identity_of_name(given) {
+        Some(Identity::Device(_)) => Ok(device_auth::server_name(ServerRole::Director, given)),
+        Some(Identity::Server {
+            role: ServerRole::Director,
+            ..
+        }) => Ok(given.to_string()),
+        _ => Err(format!(
+            "--director {given}: not a director's name (NAME or NAME.director.{})",
+            device_auth::network()
+        )),
+    }
+}
 
 /// Where the panic hook tells which core panicked, set when the other
 /// cores can drain.
@@ -526,11 +546,8 @@ fn main() -> Result<(), Failure> {
     // The directors' full names, now that the network is known.
     let directors: Vec<(String, SocketAddr)> = directors
         .into_iter()
-        .map(|(director, address)| {
-            let name = device_auth::server_name(device_auth::ServerRole::Director, &director);
-            (name, address)
-        })
-        .collect();
+        .map(|(director, address)| Ok((director_name(&director)?, address)))
+        .collect::<Result<_, String>>()?;
     // A relay below that takes its links from the directors asks them and
     // reports nothing: the directors send askers only to the relays that
     // report.

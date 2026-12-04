@@ -78,7 +78,7 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 |---|---|---|
 | `--directors NAME[:PORT]` | | A DNS name whose A and AAAA records are the directors. The relay reports to every address it has, port 17443 unless given |
 | `--directors-every SECONDS` | `300` | How often the DNS name is looked up again: a new address gets a report, one gone stops |
-| `--director NAME=ADDRESS` | | A director to report to, by its name and address. Repeat for each director. For tests and hosts without DNS |
+| `--director NAME=ADDRESS` | | A director to report to, by its name and address. NAME is the director's short name (`d1`) or the full name its certificate gives (`d1.director.relay-net`). Repeat for each director. For tests and hosts without DNS. A director whose certificate the relay refuses is named on stderr, with the reason, once until it connects or the reason changes |
 | `--director-trust FILE` | | The issuer certificate, DER, the directors' certificates come from |
 | `--region NAME` | | The relay's region, as the directors' plans name it |
 | `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |

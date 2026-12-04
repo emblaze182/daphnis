@@ -141,7 +141,13 @@ pub async fn ask(
             .connect_with(config, address, name)
             .map_err(|error| error.to_string())?
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                if let Some(why) = crate::refusals::certificate_refused(&error) {
+                    crate::refusals::say(name, address, &format!("certificate refused: {why}"));
+                }
+                error.to_string()
+            })?;
+        crate::refusals::connected(name, address);
         let answered = async {
             let (mut send, mut recv) = connection.open_bi().await?;
             send.write_all(what).await?;

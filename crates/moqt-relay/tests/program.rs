@@ -1489,81 +1489,117 @@ async fn ask_director_named(
     String::from_utf8(answer).map_err(|error| error.to_string())
 }
 
-#[tokio::test]
-async fn the_relay_reports_its_state_to_the_directors() {
-    // A core relay with --director: the director sends askers to it, by the
-    // name in its certificate and at the address it announced.
+/// Director d1 in this process, and the relay program r1 reporting to it,
+/// given to the relay as `--director <given>=<d1's address>`.
+struct ReportingToD1 {
+    _program: Program,
+    at: SocketAddr,
+    issuer: issuer::Authority,
+    dir: std::path::PathBuf,
+    /// The relay's stderr, line by line.
+    errors: mpsc::Receiver<String>,
+}
+
+impl Drop for ReportingToD1 {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn reporting_to_d1(given: &str) -> ReportingToD1 {
     use device_auth::ServerRole;
     use quinn::rustls::pki_types::PrivateKeyDer;
-    run(async {
-        let dir = temporary("reporting");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str, bytes: &[u8]| {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).unwrap();
-            path
-        };
-        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
-        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
-        // The director, in this process.
-        let director_name = "d1.director.relay-net".to_string();
-        let (certificate, key) = issuer
-            .server_certificate(ServerRole::Director, "d1", &[director_name], 1)
-            .unwrap();
-        let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
-        let config = director::server_config(
-            &credentials,
-            CertificateDer::from(issuer.der().to_vec()),
-            CertificateDer::from(factory.der().to_vec()),
-        )
+    let dir = temporary("reporting");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+    let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+    // The director, in this process.
+    let director_name = "d1.director.relay-net".to_string();
+    let (certificate, key) = issuer
+        .server_certificate(ServerRole::Director, "d1", &[director_name], 1)
         .unwrap();
-        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
-        let at = endpoint.local_addr().unwrap();
-        let director = director::Director::new(
-            director::Plan::read("regions here\n").unwrap(),
-            factory.der(),
-            moqt_quic::Clock::Unsynchronised,
-            director::Limits::default(),
-        )
+    let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+    let config = director::server_config(
+        &credentials,
+        CertificateDer::from(issuer.der().to_vec()),
+        CertificateDer::from(factory.der().to_vec()),
+    )
+    .unwrap();
+    let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+    let at = endpoint.local_addr().unwrap();
+    let director = director::Director::new(
+        director::Plan::read("regions here\n").unwrap(),
+        factory.der(),
+        moqt_quic::Clock::Unsynchronised,
+        director::Limits::default(),
+    )
+    .unwrap();
+    spawn_local(director.serve(endpoint));
+    // The relay, as a program.
+    let (certificate, key) = issuer
+        .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
         .unwrap();
-        spawn_local(director.serve(endpoint));
-        // The relay, as a program.
-        let (certificate, key) = issuer
-            .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
-            .unwrap();
-        let PrivateKeyDer::Pkcs8(key) = key else {
-            panic!("not PKCS#8")
-        };
-        let issuer_file = file("issuer.der", issuer.der());
-        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
-        command
-            .args(["--network", device_auth::DEFAULT_NETWORK])
-            .args(["--listen", "127.0.0.1:0", "--name", "r1"])
-            .arg("--cert")
-            .arg(file("r1.der", &certificate))
-            .arg("--key")
-            .arg(file("r1.key", key.secret_pkcs8_der()))
-            .arg("--device-issuer")
-            .arg(&issuer_file)
-            .args(["--director", &format!("d1={at}")])
-            .arg("--director-trust")
-            .arg(&issuer_file)
-            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
-            .args(["--state-every", "1"])
-            .stderr(Stdio::null());
-        let _program = launch(command).await;
-        // An enrolled asker is sent to it.
-        let (asker, asker_key) = issuer
+    let PrivateKeyDer::Pkcs8(key) = key else {
+        panic!("not PKCS#8")
+    };
+    let issuer_file = file("issuer.der", issuer.der());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+    command
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+        .arg("--cert")
+        .arg(file("r1.der", &certificate))
+        .arg("--key")
+        .arg(file("r1.key", key.secret_pkcs8_der()))
+        .arg("--device-issuer")
+        .arg(&issuer_file)
+        .args(["--director", &format!("{given}={at}")])
+        .arg("--director-trust")
+        .arg(&issuer_file)
+        .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+        .args(["--state-every", "1"])
+        .stderr(Stdio::piped());
+    let mut program = launch(command).await;
+    let stderr = program.child.stderr.take().unwrap();
+    let (sender, errors) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    ReportingToD1 {
+        _program: program,
+        at,
+        issuer,
+        dir,
+        errors,
+    }
+}
+
+impl ReportingToD1 {
+    /// What d1 answers an enrolled asker, once it names a relay.
+    async fn answer(&self) -> String {
+        use device_auth::ServerRole;
+        use quinn::rustls::pki_types::PrivateKeyDer;
+        let (asker, asker_key) = self
+            .issuer
             .server_certificate(ServerRole::Relay, "l3", &[], 1)
             .unwrap();
         let PrivateKeyDer::Pkcs8(asker_key) = asker_key else {
             panic!("not PKCS#8")
         };
-        let answer = within(async {
+        within(async {
             loop {
                 let asked = ask_director(
-                    at,
-                    issuer.der(),
+                    self.at,
+                    self.issuer.der(),
                     asker.to_vec(),
                     asker_key.secret_pkcs8_der().to_vec(),
                 )
@@ -1574,8 +1610,31 @@ async fn the_relay_reports_its_state_to_the_directors() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
-        .await;
-        let _ = std::fs::remove_dir_all(&dir);
+        .await
+    }
+
+    /// The relay's stderr lines with `needle` in them, within `wait`.
+    async fn errors_with(&self, needle: &str, wait: Duration) -> Vec<String> {
+        let mut found = Vec::new();
+        let until = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < until {
+            match self.errors.try_recv() {
+                Ok(line) if line.contains(needle) => found.push(line),
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        found
+    }
+}
+
+#[tokio::test]
+async fn the_relay_reports_its_state_to_the_directors() {
+    // A core relay with --director: the director sends askers to it, by the
+    // name in its certificate and at the address it announced.
+    run(async {
+        let reporting = reporting_to_d1("d1").await;
+        let answer = reporting.answer().await;
         assert!(
             answer.contains("\"name\":\"r1.core-relay.relay-net\""),
             "{answer}"
@@ -1586,6 +1645,56 @@ async fn the_relay_reports_its_state_to_the_directors() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn the_relay_takes_a_directors_full_name_as_it_is() {
+    // `--director d1.director.relay-net=ADDRESS`: the name the director's
+    // certificate gives, not completed a second time.
+    run(async {
+        let reporting = reporting_to_d1("d1.director.relay-net").await;
+        let answer = reporting.answer().await;
+        assert!(
+            answer.contains("\"name\":\"r1.core-relay.relay-net\""),
+            "{answer}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_relay_says_when_a_directors_certificate_does_not_match() {
+    // d2 is asked for at d1's address: the relay refuses d1's certificate
+    // and says so on stderr, once while it goes on trying.
+    run(async {
+        let reporting = reporting_to_d1("d2").await;
+        let said = reporting
+            .errors_with("d2.director.relay-net", Duration::from_secs(4))
+            .await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&reporting.at.to_string()), "{said:?}");
+        assert!(said[0].contains("certificate"), "{said:?}");
+    })
+    .await;
+}
+
+#[test]
+fn a_director_is_given_by_a_directors_name() {
+    // A name the network gives another role, or none, is no director's.
+    for given in ["c1.core-relay.relay-net", "x.relay-net"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(["--network", device_auth::DEFAULT_NETWORK, "--name", "r1"])
+            .args(["--director", &format!("{given}=127.0.0.1:9")])
+            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{given}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!("--director {given}: not a director's name")),
+            "{given}: {error}"
+        );
+    }
 }
 
 #[tokio::test]

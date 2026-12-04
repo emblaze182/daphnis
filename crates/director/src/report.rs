@@ -453,11 +453,19 @@ pub(crate) async fn connect(
     address: SocketAddr,
     director: &str,
 ) -> Option<(Session, String)> {
-    let connection = endpoint
+    let connection = match endpoint
         .connect_with(config.clone(), address, director)
         .ok()?
         .await
-        .ok()?;
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Some(why) = crate::refusals::certificate_refused(&error) {
+                crate::refusals::say(director, address, &format!("certificate refused: {why}"));
+            }
+            return None;
+        }
+    };
     let shown = device_auth::peer_identity(&connection);
     let expected = device_auth::identity_of_name(director);
     // A director's name must be the one shown; a DNS name takes any.
@@ -467,10 +475,23 @@ pub(crate) async fn connect(
             device_auth::server_name(*role, name)
         }
         _ => {
+            let shows = match &shown {
+                Some(device_auth::Identity::Server { role, name }) => {
+                    device_auth::server_name(*role, name)
+                }
+                Some(device_auth::Identity::Device(name)) => name.clone(),
+                None => "no name".to_string(),
+            };
+            crate::refusals::say(
+                director,
+                address,
+                &format!("certificate refused: it names {shows}, not the director asked for"),
+            );
             connection.close(0u32.into(), b"not the director asked for");
             return None;
         }
     };
+    crate::refusals::connected(director, address);
     let options = vec![implementation_option()];
     let session = Session::start(connection, moqt_quic::moqt::session::Role::Client, options)
         .await
