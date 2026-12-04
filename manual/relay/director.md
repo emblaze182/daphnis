@@ -15,6 +15,10 @@ answers](#what-it-answers)). Directors find one another through the
 relays: a new one joins an active one, and no list of directors is kept
 anywhere.
 
+Local and mobile relays ask it for their links up as a device asks, and
+report nothing (see [Links from the
+directors](relay-options.md#links-from-the-directors)).
+
 ## Starting
 
 ```

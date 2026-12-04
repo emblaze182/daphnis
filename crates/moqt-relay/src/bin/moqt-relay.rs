@@ -16,7 +16,9 @@
 //!                   [--rules FILE [--rules-reload SECONDS]]
 //!                   [--relay-scopes FILE]
 //!                   [--upstream ADDRESS[@LOCAL] ... --upstream-trust FILE
-//!                    [--upstream-name NAME] [--hop-sample MS]
+//!                    [--upstream-name NAME]
+//!                    [--upstream directors[@LOCAL] [--ask-every SECONDS]
+//!                     [--better-by MS]] [--hop-sample MS]
 //!                    [--hop-after N] [--hop-hold-down SECONDS]
 //!                    [--standby-on-demand SECONDS]
 //!                    [--cut-off-after SECONDS] [--steady-for SECONDS]]
@@ -206,6 +208,28 @@
 //! neither has been so for this many seconds. A link that is down is
 //! connected again after a random delay that doubles up to 2 s.
 //!
+//! `--upstream directors` takes the links upward from the directors
+//! (`--director`, `--directors`, `--director-trust`, as above): the relay
+//! asks one at start, every `--ask-every` seconds (300), and at once when
+//! its path up is lost with no other route, trying the directors in turn:
+//! the one that answered last first, then those given, those the last
+//! answer named and those the DNS name finds. It races the relays the
+//! answer names; the first up carries everything, the next stands by. A
+//! relay whose round-trip time is shorter by more than `--better-by` ms
+//! (20) than the active link's is moved to, make before break, and one
+//! shorter than the standby's stands by in its place; relays nearer to
+//! each other are not swapped. A link the answers no longer name is let go
+//! once it is down. It reports nothing to the directors, so it takes no
+//! `--region` or `--announce`; it needs `--device-issuer`, `--cert` and
+//! `--key`, as a director answers only a relay with a certificate, and
+//! `--upstream-trust`, the relays' issuer. `@LOCAL` is the local address
+//! its links and asks are sent from, whose kind picks the relays'
+//! addresses. The fixed `--upstream ADDRESS` links given beside it are held
+//! only while no director has answered and no link is up, and let go once
+//! a relay a director named carries everything. With `--renew`, the
+//! certificate is renewed through the first fixed `--upstream`, which must
+//! then be given.
+//!
 //! A relay with links up tells the relays and devices below it when it is
 //! cut off from the core, to those that asked in their SETUP: when
 //! its path up has been broken for `--cut-off-after` seconds (5), counted
@@ -319,6 +343,10 @@ fn main() -> Result<(), Failure> {
     let mut rules_reload = 10u64;
     let mut scopes_file: Option<std::path::PathBuf> = None;
     let mut upstreams: Vec<(SocketAddr, Option<std::net::IpAddr>)> = Vec::new();
+    // `--upstream directors`, with its local address if given.
+    let mut directed: Option<Option<std::net::IpAddr>> = None;
+    let mut ask_every = 300u64;
+    let mut better_by = 20u64;
     let mut hop_rules = moqt_relay::links::HopRules::default();
     let mut upstream_trust = None;
     let mut upstream_name = "localhost".to_string();
@@ -385,8 +413,16 @@ fn main() -> Result<(), Failure> {
                     Some((address, local)) => (address, Some(local.parse()?)),
                     None => (value.as_str(), None),
                 };
-                upstreams.push((address.parse()?, local));
+                if address == "directors" {
+                    if directed.replace(local).is_some() {
+                        return Err("--upstream directors is given once".into());
+                    }
+                } else {
+                    upstreams.push((address.parse()?, local));
+                }
             }
+            "--ask-every" => ask_every = value.parse()?,
+            "--better-by" => better_by = value.parse()?,
             "--hop-sample" => hop_rules.sample = Duration::from_millis(value.parse()?),
             "--hop-after" => hop_rules.degraded_for = value.parse()?,
             "--hop-hold-down" => hop_rules.hold_down = Duration::from_secs(value.parse()?),
@@ -489,7 +525,26 @@ fn main() -> Result<(), Failure> {
             (name, address)
         })
         .collect();
-    let reporting = if directors.is_empty() && directors_name.is_none() {
+    // A relay below that takes its links from the directors asks them and
+    // reports nothing: the directors send askers only to the relays that
+    // report.
+    if directed.is_some() {
+        if directors.is_empty() && directors_name.is_none() {
+            return Err(
+                "--upstream directors needs --director NAME=ADDRESS or --directors NAME".into(),
+            );
+        }
+        if region.is_some() || !announce.is_empty() {
+            return Err(
+                "--upstream directors takes its links from the directors and \
+                        reports nothing to them: no --region or --announce"
+                    .into(),
+            );
+        }
+    }
+    // Linked below another relay, by a link given or one a director names.
+    let below = !upstreams.is_empty() || directed.is_some();
+    let reporting = if directors.is_empty() && directors_name.is_none() || directed.is_some() {
         None
     } else {
         let region = region
@@ -520,9 +575,9 @@ fn main() -> Result<(), Failure> {
         // What needs more than one core's own state comes with later
         // steps.
         for (option, given) in [
-            ("--upstream", !upstreams.is_empty()),
+            ("--upstream", below),
             ("--discovery", !discovery.networks.is_empty()),
-            ("--renew", renew.is_some() && !upstreams.is_empty()),
+            ("--renew", renew.is_some() && below),
         ] {
             if given {
                 return Err(format!("{option}: not yet with --cores above 1").into());
@@ -590,7 +645,7 @@ fn main() -> Result<(), Failure> {
             let door = enroll_name
                 .clone()
                 .ok_or("--enroll-code needs --enroll-name NAME")?;
-            let role = if upstreams.is_empty() {
+            let role = if !below {
                 device_auth::ServerRole::CoreRelay
             } else {
                 device_auth::ServerRole::Relay
@@ -637,7 +692,7 @@ fn main() -> Result<(), Failure> {
     let identity = match &device_issuer {
         None => None,
         Some(_) => {
-            let core = upstreams.is_empty();
+            let core = !below;
             let role = if core {
                 device_auth::ServerRole::CoreRelay
             } else {
@@ -717,7 +772,7 @@ fn main() -> Result<(), Failure> {
         _ => None,
     };
 
-    if !upstreams.is_empty() && !location_servers.is_empty() {
+    if below && !location_servers.is_empty() {
         return Err(
             "a relay with --upstream reports its devices through its link: no --location-server"
                 .into(),
@@ -726,9 +781,49 @@ fn main() -> Result<(), Failure> {
     if renew.is_some() && (identity.is_none() || files.is_none()) {
         return Err("--renew needs --device-issuer, --cert FILE and --key FILE".into());
     }
-    let upstream_roots_file = upstream_trust.clone();
-    let upstream_config = match upstreams.first() {
+    if renew.is_some() && directed.is_some() && upstreams.is_empty() {
+        return Err(
+            "--renew renews through a fixed --upstream: give one beside --upstream directors"
+                .into(),
+        );
+    }
+    // How a relay below asks the directors: showing its certificate, as a
+    // director answers only a relay with one.
+    let asking = match directed {
         Some(_) => {
+            if identity.is_none() {
+                return Err(
+                    "--upstream directors needs --device-issuer, --cert and --key: \
+                            a director answers only a relay with a certificate"
+                        .into(),
+                );
+            }
+            let trust = director_trust
+                .as_ref()
+                .ok_or("--upstream directors needs --director-trust FILE")?;
+            let roots = || -> Result<quinn::rustls::RootCertStore, Failure> {
+                let mut roots = quinn::rustls::RootCertStore::empty();
+                roots.add(CertificateDer::from(std::fs::read(trust)?))?;
+                Ok(roots)
+            };
+            let lookup = match &directors_name {
+                Some(given) => Some(match given.rsplit_once(':') {
+                    Some((host, port)) => (host.to_string(), port.parse()?),
+                    None => (given.clone(), device_auth::PORT),
+                }),
+                None => None,
+            };
+            Some((
+                director::ask::client_config(roots()?, &credentials, false)?,
+                director::ask::client_config(roots()?, &credentials, true)?,
+                lookup,
+            ))
+        }
+        None => None,
+    };
+    let upstream_roots_file = upstream_trust.clone();
+    let upstream_config = match below {
+        true => {
             let mut roots = quinn::rustls::RootCertStore::empty();
             roots.add(CertificateDer::from(std::fs::read(
                 upstream_trust.ok_or("give --upstream-trust FILE")?,
@@ -743,7 +838,7 @@ fn main() -> Result<(), Failure> {
                 )?,
             )?)
         }
-        None => None,
+        false => None,
     };
 
     let locating = if lookup_servers.is_empty() {
@@ -1026,7 +1121,26 @@ fn main() -> Result<(), Failure> {
                     server_name: upstream_name.clone(),
                 });
             }
-            relay.hold_links(links, hop_rules);
+            match (directed, asking) {
+                (Some(local), Some((asking, asking_any, lookup))) => {
+                    say!("taking the links upward from the directors");
+                    relay.take_links_from_directors(
+                        moqt_relay::Directed {
+                            directors: directors.clone(),
+                            lookup,
+                            asking,
+                            asking_any,
+                            linking: config,
+                            local,
+                            every: Duration::from_secs(ask_every.max(1)),
+                            better_by: Duration::from_millis(better_by),
+                            fallback: links,
+                        },
+                        hop_rules,
+                    );
+                }
+                _ => relay.hold_links(links, hop_rules),
+            }
         }
         if let Some(config) = location_config {
             let any: SocketAddr = match location_servers[0] {

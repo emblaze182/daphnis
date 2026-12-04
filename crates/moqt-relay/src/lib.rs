@@ -94,7 +94,10 @@
 //!   (by its name) on a new link moves what it gets from it the same way.
 //!   Nothing is lost or doubled; the old link is closed once empty. A
 //!   mobile relay keeps no standby while idle and opens one the moment a
-//!   call goes live over its link or the link degrades.
+//!   call goes live over its link or the link degrades. The links may
+//!   also come from the directors ([`Relay::take_links_from_directors`]):
+//!   the relay asks, races the relays named, and moves to a clearly
+//!   nearer one.
 //!
 //! - **Finding a device elsewhere:** a core relay with a
 //!   locator ([`Relay::set_locator`]) that holds a waiting subscription no
@@ -352,6 +355,38 @@ pub struct Lookup {
     pub every: Duration,
     pub config: quinn::ClientConfig,
 }
+
+/// How a relay below takes its links upward from the directors
+/// ([`Relay::take_links_from_directors`]).
+#[derive(Clone)]
+pub struct Directed {
+    /// The directors given, each by the name in its certificate and its
+    /// address.
+    pub directors: Vec<(String, SocketAddr)>,
+    /// A DNS name and port: each address its A and AAAA records give is a
+    /// director, any of the network, looked up again at each ask.
+    pub lookup: Option<(String, u16)>,
+    /// How to ask a director named (`director::ask::client_config`).
+    pub asking: quinn::ClientConfig,
+    /// How to ask any director of the network, for those found by name.
+    pub asking_any: quinn::ClientConfig,
+    /// How to link to a relay above: showing this relay's certificate,
+    /// trusting the issuer.
+    pub linking: quinn::ClientConfig,
+    /// The local address links are sent from, and asks; its kind picks
+    /// the relays' addresses. Without it, any, by each relay's address.
+    pub local: Option<std::net::IpAddr>,
+    /// How often it asks while its path up works.
+    pub every: Duration,
+    /// How much shorter a relay's round-trip time must be for a move to
+    /// it, or for it to stand by in place of the standby.
+    pub better_by: Duration,
+    /// Links held while no director has answered and no link is up.
+    pub fallback: Vec<Link>,
+}
+
+/// How long one director is given to answer.
+const ASK_WAIT: Duration = Duration::from_secs(2);
 
 /// A core's state as it is now, for each report to one director.
 fn reporter(
@@ -1314,13 +1349,26 @@ impl Changes {
     }
 }
 
+/// A relay above as a director's answer names it: its name and core.
+type Named = (String, Option<u64>);
+
 /// One link the relay holds.
 struct LinkSlot {
+    /// The link's number, for as long as it is held: links taken from the
+    /// directors come and go.
+    id: u64,
     name: String,
     session: Option<(u64, Session)>,
     health: Health,
     /// When the relay last hopped away from it.
     left: Option<tokio::time::Instant>,
+    /// For a link a director's answer named, the relay above as named
+    /// there: its name and core. `None` for a link given.
+    named: Option<Named>,
+    /// Let go: once its session ends, it is not connected again.
+    retired: bool,
+    /// The task that holds it.
+    task: Option<tokio::task::AbortHandle>,
 }
 
 /// The relay's location-update track.
@@ -1406,8 +1454,15 @@ struct Hub {
     /// Our links upward, the active one and standby: their
     /// sessions are the relay above; nothing they ask for goes back up.
     link_sessions: RefCell<HashSet<u64>>,
-    /// The links the relay holds, if given several.
+    /// The links the relay holds, if given several or taken from the
+    /// directors.
     links: RefCell<Vec<LinkSlot>>,
+    /// The number of the next link held.
+    next_link: Cell<u64>,
+    /// The path up is broken, or there is none, and no other link offers
+    /// a route: a relay that takes its links from the directors asks
+    /// again at once.
+    route_lost: Cell<bool>,
     /// Hops between links so far.
     hops: Cell<u64>,
     hops_unsettled: Cell<u64>,
@@ -1849,24 +1904,26 @@ impl Relay {
         let hub = &self.hub;
         let rules = Rc::new(rules);
         *hub.hop_rules.borrow_mut() = rules.clone();
-        *hub.links.borrow_mut() = links
-            .iter()
-            .map(|link| LinkSlot {
-                name: link.name.clone(),
-                session: None,
-                health: Health::default(),
-                left: None,
-            })
-            .collect();
-        for (index, link) in links.into_iter().enumerate() {
-            hub.keep(spawn_local(hold_link(
-                hub.clone(),
-                index,
-                link,
-                rules.clone(),
-            )));
+        for link in links {
+            hub.add_link(link, None, None);
         }
         hub.keep(spawn_local(judge_links(hub.clone(), rules)));
+    }
+
+    /// Takes the links upward from the directors ([`Directed`]): asks one
+    /// at start, every `every`, and at once when the path up is lost with
+    /// no other route; races the relays the answer names, the first up
+    /// carrying everything and the next standing by, and moves make before
+    /// break to a relay shorter by `better_by` ([`links::choose`]). The
+    /// links given in `fallback` are held while no director has answered
+    /// and no link is up. Holds no session at a director, and reports
+    /// nothing to it. Must run inside a `tokio::task::LocalSet`.
+    pub fn take_links_from_directors(&self, directed: Directed, rules: HopRules) {
+        let hub = &self.hub;
+        let rules = Rc::new(rules);
+        *hub.hop_rules.borrow_mut() = rules.clone();
+        hub.keep(spawn_local(judge_links(hub.clone(), rules.clone())));
+        hub.keep(spawn_local(take_directed(hub.clone(), directed, rules)));
     }
 
     /// The links held, as the relay sees them now.
@@ -2956,6 +3013,81 @@ impl Hub {
         })
     }
 
+    /// Runs `with` on the link `id`, if it is still held.
+    fn with_link<R>(&self, id: u64, with: impl FnOnce(&mut LinkSlot) -> R) -> Option<R> {
+        self.links
+            .borrow_mut()
+            .iter_mut()
+            .find(|slot| slot.id == id)
+            .map(with)
+    }
+
+    /// Holds `link`, connected again whenever it drops, until it is let
+    /// go: `named` for one a director's answer named, `first` its session
+    /// if already up, which becomes the relay above if there is none.
+    /// Returns the link's number.
+    fn add_link(
+        self: &Rc<Self>,
+        link: Link,
+        named: Option<Named>,
+        first: Option<(u64, Session)>,
+    ) -> u64 {
+        let id = self.next_link.get();
+        self.next_link.set(id + 1);
+        self.links.borrow_mut().push(LinkSlot {
+            id,
+            name: link.name.clone(),
+            session: first.clone(),
+            health: Health::default(),
+            left: None,
+            named,
+            retired: false,
+            task: None,
+        });
+        // Taken as ours, and as the relay above, before its task runs, so
+        // that another link up meanwhile does not take its place.
+        if let Some((session_id, session)) = &first {
+            self.link_sessions.borrow_mut().insert(*session_id);
+            if self.upstream.borrow().is_none() {
+                self.activate(*session_id, session);
+            }
+        }
+        let rules = self.hop_rules.borrow().clone();
+        let task = spawn_local(hold_link(self.clone(), id, link, rules, first));
+        self.with_link(id, |slot| slot.task = Some(task.abort_handle()));
+        self.keep(task);
+        id
+    }
+
+    /// Lets the link `id` go: closed at once, unless it carries
+    /// everything, which a hop away closes; then it is not connected
+    /// again.
+    fn retire_link(self: &Rc<Self>, id: u64) {
+        let active = self.upstream.borrow().as_ref().map(|(id, _)| *id);
+        let slot = {
+            let mut links = self.links.borrow_mut();
+            let Some(at) = links.iter().position(|slot| slot.id == id) else {
+                return;
+            };
+            let carries = links[at]
+                .session
+                .as_ref()
+                .is_some_and(|(session_id, _)| Some(*session_id) == active);
+            if carries {
+                links[at].retired = true;
+                return;
+            }
+            links.remove(at)
+        };
+        if let Some(task) = slot.task {
+            task.abort();
+        }
+        if let Some((session_id, session)) = slot.session {
+            session.close(session_error::NO_ERROR, "link no longer needed");
+            self.link_lost(session_id);
+        }
+    }
+
     fn link_lost(self: &Rc<Self>, session_id: u64) {
         self.link_sessions.borrow_mut().remove(&session_id);
         let active = {
@@ -3093,9 +3225,8 @@ impl Hub {
         }
     }
 
-    /// A moment picked at random between `first` and `last`, evenly; now
-    /// if both are past.
-    fn between(&self, first: Instant, last: Instant) -> Instant {
+    /// The next number of the relay's own random sequence.
+    fn next_random(&self) -> u64 {
         let mut x = self.random.get();
         if x == 0 {
             x = std::time::SystemTime::now()
@@ -3107,6 +3238,21 @@ impl Hub {
         x ^= x >> 7;
         x ^= x << 17;
         self.random.set(x);
+        x
+    }
+
+    /// A number below `count`, picked at random; 0 for none.
+    fn random_below(&self, count: usize) -> usize {
+        match u64::try_from(count) {
+            Ok(count) if count > 0 => (self.next_random() % count) as usize,
+            _ => 0,
+        }
+    }
+
+    /// A moment picked at random between `first` and `last`, evenly; now
+    /// if both are past.
+    fn between(&self, first: Instant, last: Instant) -> Instant {
+        let x = self.next_random();
         let first = first.max(Instant::now());
         let span = last.saturating_duration_since(first);
         first + span.mul_f64((x % 1_000_000) as f64 / 1_000_000.0)
@@ -5695,12 +5841,22 @@ async fn watch_namespaces(hub: Rc<Hub>, session_id: u64, request: Request, mut g
 /// relay above asks before a certificate the link was opened with ends,
 /// it links again at once and moves over, make before break;
 /// the old session is served until nothing is left on it.
-async fn hold_link(hub: Rc<Hub>, index: usize, link: Link, rules: Rc<HopRules>) {
+async fn hold_link(
+    hub: Rc<Hub>,
+    id: u64,
+    link: Link,
+    rules: Rc<HopRules>,
+    first: Option<(u64, Session)>,
+) {
     let mut window = rules.retry;
-    let mut again: Option<(u64, Session)> = None;
+    let mut again: Option<(u64, Session)> = first;
     loop {
         if again.is_none() && rules.on_demand.is_some() {
             standby_needed(&hub).await;
+        }
+        if hub.with_link(id, |slot| slot.retired).unwrap_or(true) {
+            hub.links.borrow_mut().retain(|slot| slot.id != id);
+            return;
         }
         let opened = match again.take() {
             Some(opened) => Some(opened),
@@ -5708,11 +5864,13 @@ async fn hold_link(hub: Rc<Hub>, index: usize, link: Link, rules: Rc<HopRules>) 
         };
         if let Some((session_id, session)) = opened {
             window = rules.retry;
-            {
-                let mut links = hub.links.borrow_mut();
-                let slot = &mut links[index];
+            let held = hub.with_link(id, |slot| {
                 slot.session = Some((session_id, session.clone()));
                 slot.health = Health::default();
+            });
+            if held.is_none() {
+                session.close(session_error::NO_ERROR, "link no longer needed");
+                return;
             }
             hub.link_sessions.borrow_mut().insert(session_id);
             // The first link up is the relay above; a link that comes up
@@ -5774,15 +5932,15 @@ async fn hold_link(hub: Rc<Hub>, index: usize, link: Link, rules: Rc<HopRules>) 
                     let hub = hub.clone();
                     spawn_local(async move {
                         let _ = running.await;
-                        let mut links = hub.links.borrow_mut();
-                        if links[index]
-                            .session
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == session_id)
-                        {
-                            links[index].session = None;
-                        }
-                        drop(links);
+                        hub.with_link(id, |slot| {
+                            if slot
+                                .session
+                                .as_ref()
+                                .is_some_and(|(held, _)| *held == session_id)
+                            {
+                                slot.session = None;
+                            }
+                        });
                         hub.link_lost(session_id);
                     });
                     again = Some(next);
@@ -5793,14 +5951,331 @@ async fn hold_link(hub: Rc<Hub>, index: usize, link: Link, rules: Rc<HopRules>) 
                 session.close(session_error::NO_ERROR, "standby not needed");
                 let _ = running.await;
             }
-            hub.links.borrow_mut()[index].session = None;
+            let retired = hub
+                .with_link(id, |slot| {
+                    slot.session = None;
+                    slot.retired
+                })
+                .unwrap_or(true);
             hub.link_lost(session_id);
+            if retired {
+                hub.links.borrow_mut().retain(|slot| slot.id != id);
+                return;
+            }
             if idle {
                 continue;
             }
         }
         tokio::time::sleep(moqt_location::jitter(window)).await;
         window = rules.retry_after(window);
+    }
+}
+
+/// Takes the links upward from the directors for as long as it runs:
+/// asks, follows the answer ([`follow`]), and holds the fallback links
+/// while no link is up; asks again after `every`, or as soon as the path up
+/// is lost with no other route, waiting `rules.retry` and twice that after
+/// each ask that found none, up to `rules.retry_max`.
+async fn take_directed(hub: Rc<Hub>, directed: Directed, rules: Rc<HopRules>) {
+    let mut asking = Asking {
+        directed,
+        v4: None,
+        v6: None,
+        heard: Vec::new(),
+        last: None,
+    };
+    let mut window = rules.retry;
+    loop {
+        let asked_at = Instant::now();
+        if let Some(answer) = asking.ask(&hub).await {
+            asking.heard = answer.directors.clone();
+            follow(&hub, &mut asking, &answer, &rules).await;
+        }
+        let fallback_held = hub.links.borrow().iter().any(|slot| slot.named.is_none());
+        if hub.upstream.borrow().is_none() && !fallback_held {
+            for link in asking.directed.fallback.clone() {
+                hub.add_link(link, None, None);
+            }
+        }
+        let next = asked_at + asking.directed.every;
+        loop {
+            if hub.stopped() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            if !hub.route_lost.get() {
+                window = rules.retry;
+            } else if now.duration_since(asked_at) >= window {
+                window = rules.retry_after(window);
+                break;
+            }
+            tokio::time::sleep(rules.sample.min(next - now)).await;
+        }
+    }
+}
+
+/// What a relay below asks with, and what it heard.
+struct Asking {
+    directed: Directed,
+    v4: Option<quinn::Endpoint>,
+    v6: Option<quinn::Endpoint>,
+    /// The directors the last answer named.
+    heard: Vec<director::Place>,
+    /// The director that answered last, asked first next time.
+    last: Option<SocketAddr>,
+}
+
+impl Asking {
+    /// The endpoint for addresses of one kind, bound to the local
+    /// address if given: made at first use.
+    fn endpoint(&mut self, v6: bool) -> Option<quinn::Endpoint> {
+        let local = self.directed.local;
+        let held = if v6 { &mut self.v6 } else { &mut self.v4 };
+        if held.is_none() {
+            let bind: SocketAddr = match (local, v6) {
+                (Some(local), _) => (local, 0).into(),
+                (None, false) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                (None, true) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            *held = quinn::Endpoint::client(bind).ok();
+        }
+        held.clone()
+    }
+
+    /// Where to reach `place` from here: by the local address's kind, or
+    /// IPv4 first when none is given.
+    fn reach(&mut self, place: &director::Place) -> Option<(SocketAddr, quinn::Endpoint)> {
+        let address = match self.directed.local {
+            Some(std::net::IpAddr::V4(_)) => place.address?,
+            Some(std::net::IpAddr::V6(_)) => place.address6?,
+            None => place.address.or(place.address6)?,
+        };
+        let endpoint = self.endpoint(address.is_ipv6())?;
+        Some((address, endpoint))
+    }
+
+    /// Asks the directors in turn until one answers: the one that
+    /// answered last first, then the others from a place picked at
+    /// random: those given, those the last answer named, and those the
+    /// DNS name finds.
+    async fn ask(&mut self, hub: &Hub) -> Option<director::ask::Answered> {
+        let mut tries: Vec<(SocketAddr, String, quinn::ClientConfig)> = Vec::new();
+        for (name, address) in &self.directed.directors {
+            tries.push((*address, name.clone(), self.directed.asking.clone()));
+        }
+        for place in self.heard.clone() {
+            if let Some((address, _)) = self.reach(&place) {
+                tries.push((address, place.name, self.directed.asking.clone()));
+            }
+        }
+        if let Some((name, port)) = self.directed.lookup.clone() {
+            if let Ok(found) = tokio::net::lookup_host((name.as_str(), port)).await {
+                for address in found {
+                    tries.push((address, name.clone(), self.directed.asking_any.clone()));
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        tries.retain(|(address, _, _)| seen.insert(*address));
+        if !tries.is_empty() {
+            let start = hub.random_below(tries.len());
+            tries.rotate_left(start);
+        }
+        if let Some(at) = tries
+            .iter()
+            .position(|(address, _, _)| Some(*address) == self.last)
+        {
+            let last = tries.remove(at);
+            tries.insert(0, last);
+        }
+        for (address, name, config) in tries {
+            let Some(endpoint) = self.endpoint(address.is_ipv6()) else {
+                continue;
+            };
+            let answered =
+                director::ask::ask(&endpoint, config, address, &name, b"relay", ASK_WAIT).await;
+            if let Ok(answer) = answered {
+                self.last = Some(address);
+                return Some(answer);
+            }
+        }
+        None
+    }
+}
+
+/// A link's name for a relay an answer named: its name, and its core.
+fn link_name(place: &director::Place) -> String {
+    match place.core {
+        Some(core) => format!("{}/{core}", place.name),
+        None => place.name.clone(),
+    }
+}
+
+/// Follows a director's answer: races the relays it names that no link
+/// holds yet, the first up carrying everything at once if no link does;
+/// then holds one link to carry everything and one to stand by, by
+/// [`links::choose`] over the links up and those raced; moves make before
+/// break where the one to carry everything changed; lets the others go,
+/// and the fallback links once a named one carries everything. A link
+/// that is down is kept while the answer names it, as it may be back
+/// soon. While a hop runs, nothing is changed.
+async fn follow(
+    hub: &Rc<Hub>,
+    asking: &mut Asking,
+    answer: &director::ask::Answered,
+    rules: &HopRules,
+) {
+    let named: Vec<Named> = answer
+        .relays()
+        .iter()
+        .map(|place| (place.name.clone(), place.core))
+        .collect();
+    let held: Vec<Named> = hub
+        .links
+        .borrow()
+        .iter()
+        .filter_map(|slot| slot.named.clone())
+        .collect();
+    let mut race = tokio::task::JoinSet::new();
+    for place in answer.relays() {
+        let key = (place.name.clone(), place.core);
+        if held.contains(&key) {
+            continue;
+        }
+        let Some((address, endpoint)) = asking.reach(place) else {
+            continue;
+        };
+        let mut config = asking.directed.linking.clone();
+        if let Some(core) = place.core.and_then(|core| usize::try_from(core).ok()) {
+            moqt_quic::shared_port::to_core(&mut config, core);
+        }
+        let link = Link {
+            name: link_name(place),
+            endpoint,
+            config,
+            address,
+            server_name: place.name.clone(),
+        };
+        let hub = hub.clone();
+        race.spawn_local(async move {
+            let opened = open_link(&hub, &link).await;
+            (link, key, opened)
+        });
+    }
+    let mut raced: Vec<(Link, Named, (u64, Session))> = Vec::new();
+    while let Some(done) = race.join_next().await {
+        let Ok((link, key, Some(opened))) = done else {
+            continue;
+        };
+        if hub.stopped() {
+            opened.1.close(session_error::NO_ERROR, "stopped");
+        } else if hub.upstream.borrow().is_none() && !hub.hopping.get() {
+            // With no link at all, the first up carries everything now.
+            hub.add_link(link, Some(key), Some(opened));
+        } else {
+            raced.push((link, key, opened));
+        }
+    }
+    if hub.hopping.get() || hub.stopped() {
+        for (_, _, (_, session)) in raced {
+            session.close(session_error::NO_ERROR, "not needed");
+        }
+        return;
+    }
+    // The links held that a director named and are up, then those raced.
+    let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+    let mut aboves = Vec::new();
+    let mut ups: Vec<u64> = Vec::new();
+    let mut down_unnamed: Vec<u64> = Vec::new();
+    for slot in hub.links.borrow().iter() {
+        let Some(key) = &slot.named else { continue };
+        if slot.retired {
+            continue;
+        }
+        match &slot.session {
+            Some((session_id, session)) => {
+                let carries = Some(*session_id) == active;
+                aboves.push(links::Above {
+                    active: carries,
+                    standby: !carries,
+                    rtt: Some(session.connection().rtt()),
+                });
+                ups.push(slot.id);
+            }
+            None if !named.contains(key) => down_unnamed.push(slot.id),
+            None => {}
+        }
+    }
+    for (_, _, (_, session)) in &raced {
+        aboves.push(links::Above {
+            active: false,
+            standby: false,
+            rtt: Some(session.connection().rtt()),
+        });
+    }
+    let chosen = links::choose(&aboves, asking.directed.better_by);
+    // The raced ones chosen are held now; the others closed.
+    let mut chosen_ids: Vec<Option<u64>> = vec![None, None];
+    for (place, at) in [chosen.active, chosen.standby].into_iter().enumerate() {
+        if let Some(at) = at.filter(|at| *at < ups.len()) {
+            chosen_ids[place] = Some(ups[at]);
+        }
+    }
+    for (at, (link, key, opened)) in raced.into_iter().enumerate() {
+        let at = ups.len() + at;
+        let place = [chosen.active, chosen.standby]
+            .iter()
+            .position(|chosen| *chosen == Some(at));
+        match place {
+            Some(place) => chosen_ids[place] = Some(hub.add_link(link, Some(key), Some(opened))),
+            None => opened.1.close(session_error::NO_ERROR, "not needed"),
+        }
+    }
+    // Moves make before break to the one chosen to carry everything.
+    if let Some(to) = chosen_ids[0] {
+        let session = hub
+            .links
+            .borrow()
+            .iter()
+            .find(|slot| slot.id == to)
+            .and_then(|slot| slot.session.clone());
+        let carrying = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        match (session, carrying) {
+            (Some(session), None) => hub.activate(session.0, &session.1),
+            (Some(session), Some(carrying)) if carrying != session.0 => {
+                let now = Instant::now();
+                for slot in hub.links.borrow_mut().iter_mut() {
+                    if slot.session.as_ref().map(|(id, _)| *id) == Some(carrying) {
+                        slot.left = Some(now);
+                    }
+                }
+                hub.hopping.set(true);
+                spawn_local(hub.clone().hop(session, rules.settle));
+            }
+            _ => {}
+        }
+    }
+    // The others let go: links up not chosen, links down no longer
+    // named, and the fallback links once a named link carries everything.
+    let mut going: Vec<u64> = ups
+        .into_iter()
+        .filter(|id| !chosen_ids.contains(&Some(*id)))
+        .collect();
+    going.extend(down_unnamed);
+    if chosen_ids[0].is_some() {
+        going.extend(
+            hub.links
+                .borrow()
+                .iter()
+                .filter(|slot| slot.named.is_none())
+                .map(|slot| slot.id),
+        );
+    }
+    for id in going {
+        hub.retire_link(id);
     }
 }
 
@@ -5914,9 +6389,12 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
                 && !slot.health.silent
                 && above(slot).is_none_or(|reach| reach.core)
         };
-        let current = links
-            .iter()
-            .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == active);
+        // With no link active, a link that is down is not it.
+        let current = active.and_then(|active| {
+            links
+                .iter()
+                .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == Some(active))
+        });
         let broken_for = match current {
             None => Some(Duration::ZERO),
             Some(index) if links[index].health.silent => Some(links[index].health.unheard()),
@@ -5933,6 +6411,8 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
         let cut_above = current.is_some_and(|index| {
             !links[index].health.silent && above(&links[index]).is_some_and(|reach| !reach.core)
         });
+        hub.route_lost
+            .set(broken_for.is_some() && route.is_none() && !hub.hopping.get());
         hub.judge_reach(broken_for, route.is_some(), now, &rules);
         if cut_above && !hub.hopping.get() {
             if let (Some(current), Some(route)) = (current, route) {

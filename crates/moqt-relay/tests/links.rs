@@ -1270,6 +1270,28 @@ async fn a_relay_without_a_route_tells_its_devices_and_tells_them_again_when_bac
 }
 
 #[tokio::test]
+async fn a_relay_whose_link_up_closes_tells_its_devices_it_is_cut_off() {
+    // The relay above stops: the link is closed, not silent, and every
+    // try to link again fails. With no link up, a link that is down is no
+    // path that works.
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, "c1");
+        let k = relay(&pki, "k");
+        let up = path(c1.address);
+        k.relay
+            .hold_links(vec![link(&pki, "up", &up)], reach_rules());
+        until(|| active(&k.relay).as_deref() == Some("up")).await;
+        let device_session = listening_device(&pki, &k).await;
+        let heard = heard_reach(&device_session);
+        c1.relay.shutdown();
+        until(|| !heard.borrow().is_empty()).await;
+        assert!(!heard.borrow()[0].core);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_path_that_flips_fast_is_not_told_each_time() {
     run(async {
         let pki = Pki::new();

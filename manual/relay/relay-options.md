@@ -208,6 +208,9 @@ takes no `--location-server`.
 | `--upstream ADDRESS[@LOCAL]` | none | A link to a relay above. Repeat for several. `@LOCAL` sends it from that local address |
 | `--upstream-trust FILE` | | The relay above's certificate, or issuer, DER. Needed with `--upstream` |
 | `--upstream-name NAME` | `localhost` | The name in its certificate |
+| `--upstream directors[@LOCAL]` | off | Takes the links up from the directors instead (see below). `@LOCAL` sends links and asks from that local address |
+| `--ask-every SECONDS` | `300` | With `--upstream directors`: how often the relay asks while its path up works |
+| `--better-by MS` | `20` | With `--upstream directors`: how much shorter a relay's round-trip time must be for the relay to move there, or to have it stand by instead |
 | `--hop-sample MS` | `250` | How often each link's health is measured, in milliseconds |
 | `--hop-after N` | `3` | Samples in a row the active link must look degraded before the relay moves to a better one |
 | `--hop-hold-down SECONDS` | `30` | A link left is not taken again for this long |
@@ -220,6 +223,34 @@ second. A link that breaks is replaced by a standby at once. A move to a
 better link is made before the old one is left, so no call is cut. A
 link that is down is tried again after a random delay that doubles, up to
 2 seconds.
+
+### Links from the directors
+
+A local or mobile relay can take its links up from the directors, with
+`--upstream directors` and the directors given as for reporting:
+`--director NAME=ADDRESS` or `--directors NAME[:PORT]`, and
+`--director-trust`. It asks a director once at start, every
+`--ask-every` seconds, and at once when its path up is lost and no other
+link offers a route. It tries the directors in turn: first the one that
+answered last, then the ones given, the ones the last answer named and
+the ones the DNS name finds. It holds no session at a director and
+reports nothing to it, so it takes no `--region` or `--announce`.
+
+The relay connects to every relay the answer names at the same time. The
+first to complete carries everything and the next stands by. At each
+later ask it does the same for the relays it holds no link to. It moves,
+make before break, only to a relay whose round-trip time is shorter than
+the active link's by more than `--better-by`; the standby is replaced the
+same way. So relays that are about as near as each other are never
+swapped. A link the answers no longer name is let go once it is down.
+
+The relay needs `--device-issuer`, `--cert` and `--key`, as a director
+answers only a relay with a certificate, and `--upstream-trust`, the
+relays' issuer. Fixed `--upstream ADDRESS` links given with it are a
+fallback: held only while no director has answered and no link is up,
+and let go once a relay a director named carries everything. With
+`--renew`, the certificate is renewed through the first fixed
+`--upstream`, which must then be given.
 
 ## Local relays
 

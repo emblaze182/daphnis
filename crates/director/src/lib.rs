@@ -48,6 +48,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod ask;
 pub mod report;
 pub mod state;
 pub mod times;

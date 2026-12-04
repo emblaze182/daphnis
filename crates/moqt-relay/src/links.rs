@@ -256,6 +256,68 @@ impl HopRules {
     }
 }
 
+/// A relay above, in [`choose`]: whether it carries everything now or
+/// stands by now, and its round-trip time, if measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Above {
+    pub active: bool,
+    pub standby: bool,
+    pub rtt: Option<Duration>,
+}
+
+/// Which relays above to hold, as places in the list given to [`choose`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Chosen {
+    pub active: Option<usize>,
+    pub standby: Option<usize>,
+}
+
+/// Which of `aboves` a relay below holds, for links taken from the
+/// directors: one to carry everything and one to stand by. `aboves` are
+/// the links held, then those of a race, in the order they completed.
+///
+/// With no active link, the first up carries everything and the next
+/// stands by, as the race ran. Else the active one is kept unless another
+/// has a round-trip time shorter by more than `better_by`, and so is the
+/// standby: relays near each other in time are not swapped, and the link
+/// a move leaves may stand by. One never measured is not taken.
+pub fn choose(aboves: &[Above], better_by: Duration) -> Chosen {
+    let measured = |at: usize| aboves[at].rtt.is_some();
+    let rtt = |at: usize| aboves[at].rtt.unwrap_or(Duration::MAX);
+    let best_but = |skip: &[usize]| {
+        (0..aboves.len())
+            .filter(|at| !skip.contains(at) && measured(*at))
+            .min_by_key(|at| (rtt(*at), *at))
+    };
+    let shorter = |one: usize, than: usize| rtt(one).saturating_add(better_by) < rtt(than);
+    let Some(held) = aboves.iter().position(|above| above.active) else {
+        let mut up = (0..aboves.len()).filter(|at| measured(*at));
+        return Chosen {
+            active: up.next(),
+            standby: up.next(),
+        };
+    };
+    let active = match best_but(&[held]) {
+        Some(best) if shorter(best, held) => best,
+        _ => held,
+    };
+    let standing = aboves
+        .iter()
+        .enumerate()
+        .position(|(at, above)| above.standby && at != active && measured(at));
+    let standby = match standing {
+        Some(standing) => match best_but(&[active, standing]) {
+            Some(best) if shorter(best, standing) => Some(best),
+            _ => Some(standing),
+        },
+        None => best_but(&[active]),
+    };
+    Chosen {
+        active: Some(active),
+        standby,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A relay's link upward is its only way out, and a try while
@@ -380,6 +442,95 @@ mod tests {
         assert!(!health.degrading);
         health.judge(sample(20, 20, 300, 0, 3), &rules);
         assert!(health.degrading);
+    }
+
+    fn up(rtt_ms: u64) -> Above {
+        Above {
+            active: false,
+            standby: false,
+            rtt: Some(Duration::from_millis(rtt_ms)),
+        }
+    }
+
+    fn active(rtt_ms: u64) -> Above {
+        Above {
+            active: true,
+            ..up(rtt_ms)
+        }
+    }
+
+    fn standby(rtt_ms: u64) -> Above {
+        Above {
+            standby: true,
+            ..up(rtt_ms)
+        }
+    }
+
+    const BETTER_BY: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn with_no_link_the_first_two_up_carry_and_stand_by() {
+        // As they completed the race, not by their times.
+        assert_eq!(
+            choose(&[up(30), up(10), up(20)], BETTER_BY),
+            Chosen {
+                active: Some(0),
+                standby: Some(1)
+            }
+        );
+        assert_eq!(
+            choose(&[up(30)], BETTER_BY),
+            Chosen {
+                active: Some(0),
+                standby: None
+            }
+        );
+        assert_eq!(choose(&[], BETTER_BY), Chosen::default());
+    }
+
+    #[test]
+    fn the_active_link_is_left_only_for_one_shorter_by_the_margin() {
+        // 15 ms shorter: kept.
+        assert_eq!(choose(&[active(40), up(25)], BETTER_BY).active, Some(0));
+        // 25 ms shorter: left, and it stands by now.
+        assert_eq!(
+            choose(&[active(40), up(15)], BETTER_BY),
+            Chosen {
+                active: Some(1),
+                standby: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn the_standby_is_replaced_only_by_one_shorter_by_the_margin() {
+        assert_eq!(
+            choose(&[active(10), standby(50), up(35)], BETTER_BY).standby,
+            Some(1)
+        );
+        assert_eq!(
+            choose(&[active(10), standby(50), up(25)], BETTER_BY).standby,
+            Some(2)
+        );
+        // With no standby, the shortest other stands by.
+        assert_eq!(
+            choose(&[active(10), up(50), up(35)], BETTER_BY).standby,
+            Some(2)
+        );
+        // One never measured is no standby.
+        let unknown = Above { rtt: None, ..up(0) };
+        assert_eq!(choose(&[active(10), unknown], BETTER_BY).standby, None);
+    }
+
+    #[test]
+    fn after_a_move_the_link_left_may_stand_by() {
+        assert_eq!(
+            choose(&[active(80), standby(120), up(10)], BETTER_BY),
+            Chosen {
+                active: Some(2),
+                standby: Some(0)
+            }
+        );
     }
 
     #[test]

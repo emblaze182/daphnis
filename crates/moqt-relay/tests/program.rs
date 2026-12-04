@@ -1950,3 +1950,160 @@ async fn the_relay_reports_its_round_trip_times_by_network() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_relay_below_takes_its_link_from_a_director() {
+    // The relay program with `--upstream directors`: it asks d1, which
+    // names c1, and links there. d1 and c1 run in this process.
+    use device_auth::ServerRole;
+    use quinn::rustls::pki_types::PrivateKeyDer;
+    run(async {
+        let dir = temporary("directed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        let issuer_der = || CertificateDer::from(issuer.der().to_vec());
+        let roots = || {
+            let mut roots = RootCertStore::empty();
+            roots.add(issuer_der()).unwrap();
+            roots
+        };
+        let credentials = |role: ServerRole, name: &str| {
+            let full = device_auth::server_name(role, name);
+            let (certificate, key) = issuer
+                .server_certificate(role, name, std::slice::from_ref(&full), 1)
+                .unwrap();
+            (full, moqt_quic::Credentials::new(certificate, key).unwrap())
+        };
+        // d1.
+        let (d1_name, d1_credentials) = credentials(ServerRole::Director, "d1");
+        let config = director::server_config(
+            &d1_credentials,
+            issuer_der(),
+            CertificateDer::from(factory.der().to_vec()),
+        )
+        .unwrap();
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+        let d1_at = endpoint.local_addr().unwrap();
+        let d1 = director::Director::new(
+            director::Plan::read("regions here\n").unwrap(),
+            factory.der(),
+            moqt_quic::Clock::Unsynchronised,
+            director::Limits {
+                per_address: 100_000,
+                ..director::Limits::default()
+            },
+        )
+        .unwrap();
+        d1.set_own(d1_name.clone(), vec![d1_at]);
+        spawn_local(d1.clone().serve(endpoint));
+        // c1, reporting to d1.
+        let (_, c1_credentials) = credentials(ServerRole::CoreRelay, "c1");
+        let server = moqt_quic::server_config_from(
+            &c1_credentials,
+            transport(64, 64, WAIT, None).unwrap(),
+            Some(issuer_der()),
+        )
+        .unwrap();
+        let c1_endpoint = Endpoint::server(server, ([127, 0, 0, 1], 0).into()).unwrap();
+        let c1_at = c1_endpoint.local_addr().unwrap();
+        let c1 = moqt_relay::Relay::with_device_certificates(moqt_relay::Limits::default(), "c1");
+        let serving = c1.clone();
+        spawn_local(async move { serving.serve(c1_endpoint).await });
+        c1.push_state(
+            Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+            moqt_quic::client_config_from(
+                roots(),
+                transport(4, 4, WAIT, Some(Duration::from_secs(1))).unwrap(),
+                &c1_credentials,
+            )
+            .unwrap(),
+            &[(d1_name.clone(), d1_at)],
+            None,
+            &moqt_relay::Reporting {
+                region: "here".into(),
+                addresses: vec![c1_at],
+                every: Duration::from_millis(100),
+                forget_after: Duration::from_secs(60),
+                times: moqt_relay::TimesReporting::default(),
+            },
+        );
+        within(async {
+            while d1.known_relays().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        // l1, the program.
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::Relay, "l1", &[], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(key) = key else {
+            panic!("not PKCS#8")
+        };
+        let issuer_file = file("issuer.der", issuer.der());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "l1"])
+            .arg("--cert")
+            .arg(file("l1.der", &certificate))
+            .arg("--key")
+            .arg(file("l1.key", key.secret_pkcs8_der()))
+            .arg("--device-issuer")
+            .arg(&issuer_file)
+            .args(["--upstream", "directors", "--upstream-trust"])
+            .arg(&issuer_file)
+            .args(["--director", &format!("d1={d1_at}")])
+            .arg("--director-trust")
+            .arg(&issuer_file)
+            .args(["--stats", "1"])
+            .stderr(Stdio::null());
+        let mut program = launch(command).await;
+        line_with(
+            &mut program,
+            "name: \"c1.core-relay.relay-net\", up: true, active: true",
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await;
+}
+
+#[test]
+fn a_relay_takes_its_links_from_the_directors_only_when_given_them_and_reporting_nothing() {
+    for (extra, expected) in [
+        (
+            &["--upstream", "directors"][..],
+            "--upstream directors needs",
+        ),
+        (
+            &[
+                "--upstream",
+                "directors",
+                "--director",
+                "d1=127.0.0.1:9",
+                "--region",
+                "here",
+                "--announce",
+                "127.0.0.1:9",
+            ][..],
+            "reports nothing",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--self-signed", "/dev/null"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{extra:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(expected), "{extra:?}: {said}");
+    }
+}

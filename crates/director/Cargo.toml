@@ -14,14 +14,14 @@ moqt-location = { path = "../moqt-location" }
 moqt-quic = { path = "../moqt-quic" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+# Reading an answer, as a relay below asks.
+serde_json = "1"
 # Telling a birth certificate from a working one by its issuer.
 x509-parser = { version = "0.16", features = ["verify"] }
 
 [dev-dependencies]
 # Certificates from a factory CA and a working issuer, as in production.
 issuer = { path = "../issuer" }
-# Reading the answer as a device would.
-serde_json = "1"
 # The renewal test: a core relay and the issuer service.
 moqt = { path = "../moqt" }
 moqt-relay = { path = "../moqt-relay" }
