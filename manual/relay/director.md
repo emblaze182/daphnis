@@ -10,7 +10,9 @@ Core relays and concentrators report themselves to every director (see
 [Reporting to the directors](relay-options.md#reporting-to-the-directors)).
 The director gives a relay by the name in its certificate, at the
 addresses it announced, and chooses by region order. Round-trip times
-and load are planned, not built.
+and load are planned, not built. Directors find one another through the
+relays: a new one joins an active one, and no list of directors is kept
+anywhere.
 
 ## Starting
 
@@ -18,7 +20,7 @@ and load are planned, not built.
 director --network relay-net \
   --cert director.der --key director.key \
   --issuer issuer.der --factory factory.der \
-  --plan plan.txt
+  --plan plan.txt --announce 203.0.113.2:17443 --announce [2001:db8::2]:17443
 ```
 
 | Option | Default | What it does |
@@ -30,7 +32,9 @@ director --network relay-net \
 | `--key FILE` | required | Its private key, PKCS#8 DER |
 | `--issuer FILE` | required | The working issuer's certificate: askers that are enrolled |
 | `--factory FILE` | required | The factory CA's certificate: askers with a birth certificate |
-| `--plan FILE` | required | The region order, the enrollment service and the directors |
+| `--plan FILE` | required | The region order and the enrollment service |
+| `--announce ADDRESS` | required | An address askers and relays are to reach this director at, IPv4 or IPv6, with the port. Repeat for both |
+| `--join ADDRESS` | | An active director's address, for a new director: see [Adding a director](#adding-a-director) |
 | `--reload SECONDS` | `10` | How often the plan file is read again when it has changed |
 | `--per-address N` | `60` | New connections a minute from one address; more are refused before the handshake |
 | `--per-second N` | `1000` | New connections a second in all; more are refused before the handshake |
@@ -50,7 +54,8 @@ written anew is taken while it runs (write the key first), and with
 relay where the issuer service watches `.relay`. Each asker's
 connection lasts one answer, so none outlives a certificate.
 
-It prints `director listening on ADDRESS`, one line about the plan, and
+It prints `director listening on ADDRESS`, its name and announced
+addresses, one line about the plan, and
 `plan: N regions` whenever a changed plan is taken. A plan with a mistake
 is not taken: it prints `plan not changed: line N: ...` and keeps the
 one it has. If its output goes away, as when the program reading its log
@@ -83,6 +88,36 @@ connection with code 2, `no relay known yet`, and the asker tries the
 next director. A director that has just started fills up within seconds,
 as the relays connect to it again.
 
+## Adding a director
+
+Start the new director with `--join` and the address of a director
+that runs:
+
+```
+director ... --cert d2.der --key d2.key --announce 192.0.2.2:17443 \
+  --join 203.0.113.2:17443
+```
+
+- The new director connects there with its own certificate, which must
+  be a director's from the working issuer, and says where it is.
+- The active director tells every relay that reports to it. The relays
+  report to the new director too, so its table fills within seconds. No
+  list of relays is copied.
+- Every director tells its relays of every director it knows: itself,
+  those that joined it, and those its relays report they are connected
+  to. So a relay that reaches one director soon reports to all, and every
+  answer gives all of them.
+- A relay checks a director it is told of by its certificate, which must
+  name the name it was given under.
+
+**Stopping a director.** On SIGTERM or Ctrl-C the director tells its
+relays and the director it joined that it leaves, and stops half a
+second later. They drop it at once, and the other directors stop giving
+it within seconds. A director that ends without a word is tried again
+by the relays, with a wait that doubles up to a minute, and forgotten
+after a day (`--forget-director-after` at the relay). A relay keeps
+trying a director it was given by `--director` or the DNS name.
+
 ## The plan file
 
 ```
@@ -92,16 +127,14 @@ valid-for 3600
 regions eu-central eu-west us-east
 # The enrollment service, for devices with a birth certificate.
 enroll e1.enroll.relay-net 198.51.100.50:17443
-# Every director, so askers keep a current list.
-director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
-director d2.director.relay-net 192.0.2.2:17443
 ```
 
 - Each name is the name in that server's certificate.
 - Each place has an IPv4 address, an IPv6 address, or both, always with
   the port.
-- The relays are not in it: they report themselves. A plan with a
-  `relay` line is not taken.
+- The relays are not in it: they report themselves. Nor are the
+  directors: they find one another. A plan with a `relay` or `director`
+  line is not taken.
 
 ## What it answers
 
@@ -110,7 +143,7 @@ director d2.director.relay-net 192.0.2.2:17443
   three, relays of the next regions fill in.
 - `failover`: the first relay of each further region, up to two.
 - `enroll`: only for an asker with a birth certificate.
-- `directors`: every director in the plan.
+- `directors`: every director known, this one first.
 - `time`: the director's clock in milliseconds, when it is
   synchronised.
 

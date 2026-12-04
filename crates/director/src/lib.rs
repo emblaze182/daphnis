@@ -33,11 +33,22 @@
 //! the first relay of each further region for the failovers; never one
 //! that drains. A director that knows no relay answers no asker, so the
 //! asker tries the next. Round-trip times and load come later.
+//!
+//! Directors find one another without a list. A new director starts with
+//! an active one's address and joins it ([`Director::join`]): it publishes
+//! itself there on the directors track ([`state::Directors`]). Every
+//! director publishes the same track to each relay core that reports to it,
+//! with every director it knows: itself ([`Director::set_own`]), those that
+//! joined it and those its relays report they hold a session with. The
+//! relays connect to each director they hear of ([`report`]), so a new
+//! director's table fills from their own reports. One that leaves says so
+//! on its track ([`Director::leave`]) and its relays drop it at once.
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod report;
 pub mod state;
 
 use moqt_quic::moqt::{Message, Parameters};
@@ -83,8 +94,9 @@ pub struct KnownRelay {
     pub region: String,
 }
 
-/// What the director is told by its plan file. The relays are not in it:
-/// they report themselves.
+/// What the director is told by its plan file. The relays and the other
+/// directors are not in it: relays report themselves, and directors are
+/// heard of from joins and from the relays.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
     /// How long an asker keeps an answer, in seconds.
@@ -93,8 +105,6 @@ pub struct Plan {
     pub regions: Vec<String>,
     /// The enrollment service, for askers with a birth certificate.
     pub enroll: Option<Place>,
-    /// Every director, for the asker's list.
-    pub directors: Vec<Place>,
 }
 
 impl Plan {
@@ -103,8 +113,7 @@ impl Plan {
     /// ```text
     /// valid-for 3600
     /// regions eu-central eu-west us-east
-    /// enroll e1.enroll.relay-net 198.51.100.50:17443
-    /// director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
+    /// enroll e1.enroll.relay-net 198.51.100.50:17443 [2001:db8::50]:17443
     /// ```
     ///
     /// Each place has one or two addresses, IPv4 and IPv6.
@@ -133,8 +142,12 @@ impl Plan {
                     ))
                 }
                 ["enroll", name, rest @ ..] => plan.enroll = Some(place(name, rest).map_err(at)?),
-                ["director", name, rest @ ..] => {
-                    plan.directors.push(place(name, rest).map_err(at)?)
+                ["director", ..] => {
+                    return Err(at(
+                        "directors are heard of now: no director lines; give each director \
+                         --announce, and a new one --join"
+                            .into(),
+                    ))
                 }
                 _ => return Err(at(format!("not understood: {line:?}"))),
             }
@@ -192,10 +205,11 @@ pub enum Asker {
 /// The answer for an asker: the JSON object, as text, or `None` when no
 /// relay is known. `turn` spreads askers over the home region's relays;
 /// `time` is left out when `None`. Relays of a region the plan does not
-/// name are not given.
+/// name are not given. `directors` is every director known.
 pub fn answer(
     plan: &Plan,
     relays: &[KnownRelay],
+    directors: &[Place],
     asker: Asker,
     turn: usize,
     time: Option<u64>,
@@ -261,7 +275,7 @@ pub fn answer(
         put_place(&mut out, enroll);
     }
     out.push_str(",\"directors\":[");
-    put_places(&mut out, &plan.directors.iter().collect::<Vec<_>>());
+    put_places(&mut out, &directors.iter().collect::<Vec<_>>());
     out.push(']');
     if let Some(time) = time {
         out.push_str(",\"time\":");
@@ -352,6 +366,10 @@ impl Default for Limits {
 /// at a few thousand relays cost more than the rest of an answer.
 const KNOWN_FOR: Duration = Duration::from_millis(100);
 
+/// How often the director builds its list of directors again, and sends
+/// it where it has changed.
+const LIST_EVERY: Duration = Duration::from_millis(500);
+
 /// What a relay core last reported, and on which session.
 struct Reported {
     state: state::State,
@@ -375,6 +393,17 @@ pub struct Director {
     factory_subject: Vec<u8>,
     limits: Limits,
     gate: RefCell<moqt_quic::gate::Gate>,
+    /// This director, as askers and relays reach it.
+    own: RefCell<Option<state::DirectorPlace>>,
+    /// The directors that joined this one, by name: where each is, and on
+    /// which session.
+    joined: RefCell<BTreeMap<String, (Vec<SocketAddr>, u64)>>,
+    /// Every director known, and whether this one leaves: what its
+    /// directors track says.
+    list: tokio::sync::watch::Sender<Rc<state::Directors>>,
+    /// The same directors, as answers give them.
+    places: RefCell<Rc<Vec<Place>>>,
+    leaving: Cell<bool>,
 }
 
 impl Director {
@@ -399,7 +428,153 @@ impl Director {
                 limits.per_address,
                 limits.per_second,
             )),
+            own: RefCell::new(None),
+            joined: RefCell::new(BTreeMap::new()),
+            list: tokio::sync::watch::Sender::new(Rc::new(state::Directors::default())),
+            places: RefCell::new(Rc::new(Vec::new())),
+            leaving: Cell::new(false),
         }))
+    }
+
+    /// Where this director is: the name in its certificate and the
+    /// addresses askers and relays are to use. It is first in its own list.
+    pub fn set_own(&self, name: String, addresses: Vec<SocketAddr>) {
+        *self.own.borrow_mut() = Some(state::DirectorPlace { name, addresses });
+        self.refresh_list();
+    }
+
+    /// Every director known: this one first, then by name those that joined
+    /// it and those its relays hold a session with.
+    pub fn directors(&self) -> Vec<state::DirectorPlace> {
+        let own = self.own.borrow().clone();
+        let mut others: BTreeMap<String, Vec<SocketAddr>> = BTreeMap::new();
+        for (name, (addresses, _)) in self.joined.borrow().iter() {
+            others.insert(name.clone(), addresses.clone());
+        }
+        let silent_after = self.limits.silent_after;
+        for reported in self.relays.borrow().values() {
+            if reported.at.elapsed() > silent_after {
+                continue;
+            }
+            for place in &reported.state.directors {
+                others
+                    .entry(place.name.clone())
+                    .or_insert_with(|| place.addresses.clone());
+            }
+        }
+        if let Some(own) = &own {
+            others.remove(&own.name);
+        }
+        own.into_iter()
+            .chain(
+                others
+                    .into_iter()
+                    .filter(|(_, addresses)| !addresses.is_empty())
+                    .map(|(name, addresses)| state::DirectorPlace { name, addresses }),
+            )
+            .collect()
+    }
+
+    /// Builds the list of directors again, and has it sent where it changed.
+    fn refresh_list(&self) {
+        let new = state::Directors {
+            list: self.directors(),
+            leaving: self.leaving.get(),
+        };
+        let places: Vec<Place> = new
+            .list
+            .iter()
+            .map(|director| Place {
+                address: director.addresses.iter().copied().find(SocketAddr::is_ipv4),
+                address6: director.addresses.iter().copied().find(SocketAddr::is_ipv6),
+                name: director.name.clone(),
+                core: None,
+            })
+            .collect();
+        self.list.send_if_modified(|old| {
+            let changed = **old != new;
+            if changed {
+                *old = Rc::new(new);
+                *self.places.borrow_mut() = Rc::new(places);
+            }
+            changed
+        });
+    }
+
+    /// Says on its track, to every relay and the director it joined, that
+    /// this director leaves: they drop it at once. It goes on answering
+    /// until its endpoint is closed; give the word a moment to arrive
+    /// first.
+    pub fn leave(&self) {
+        self.leaving.set(true);
+        self.refresh_list();
+    }
+
+    /// Joins the director at `address` for as long as the task runs: any
+    /// director of the network, by the certificate it shows (`config` from
+    /// `moqt_quic::client_config_for_any`, with this director's own
+    /// certificate). It publishes this director on the directors track
+    /// there, so that the other tells its relays, and says so when it
+    /// leaves. After any end it connects again after a random wait that
+    /// doubles, up to a minute.
+    pub async fn join(
+        self: Rc<Self>,
+        endpoint: quinn::Endpoint,
+        config: quinn::ClientConfig,
+        address: SocketAddr,
+    ) {
+        let mut window = Duration::from_secs(1);
+        while !self.leaving.get() {
+            if let Some((session, _)) =
+                report::connect(&endpoint, &config, address, "director").await
+            {
+                window = Duration::from_secs(1);
+                self.joined_on(&session).await;
+                session.close(moqt_quic::moqt::session_error::NO_ERROR, "joined");
+            }
+            if self.leaving.get() {
+                break;
+            }
+            tokio::time::sleep(moqt_location::jitter(window)).await;
+            window = (window * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    /// Publishes this director on `session`, and that it leaves when it
+    /// does. Returns when it has said so, or the session ends.
+    async fn joined_on(&self, session: &moqt_quic::Session) {
+        let mut changes = self.list.subscribe();
+        let published = session
+            .publish(
+                state::list_namespace(),
+                state::LIST.to_vec(),
+                state::LIST_ALIAS,
+                Parameters::default(),
+                Vec::new(),
+            )
+            .await;
+        let Ok(mut publication) = published else {
+            return;
+        };
+        let mut group = 0;
+        loop {
+            let own = state::Directors {
+                list: self.own.borrow().iter().cloned().collect(),
+                leaving: self.leaving.get(),
+            };
+            if state::send(session, state::LIST_ALIAS, group, &own.encode())
+                .await
+                .is_err()
+                || own.leaving
+            {
+                return;
+            }
+            group += 1;
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return },
+                _ = publication.ended() => return,
+            }
+        }
     }
 
     /// Takes a new plan, for the answers from now on.
@@ -457,24 +632,31 @@ impl Director {
         }
     }
 
-    /// Takes a relay's state track on an established MoQT connection, for
-    /// as long as it lasts. Only a core relay or a concentrator with a
-    /// certificate from the working issuer may report, under the name in
-    /// that certificate.
-    async fn follow_relay(self: Rc<Self>, connection: quinn::Connection) {
+    /// Takes a relay's state track, or a director's join, on an
+    /// established MoQT connection, for as long as it lasts. Only a core
+    /// relay, a concentrator or a director with a certificate from the
+    /// working issuer is taken, under the name in that certificate.
+    async fn follow_peer(self: Rc<Self>, connection: quinn::Connection) {
         let shown = connection
             .peer_identity()
             .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
             .and_then(|chain| chain.first().map(|certificate| certificate.to_vec()));
         let enrolled =
             shown.as_deref().and_then(|shown| self.asker(shown)) == Some(Asker::Enrolled);
-        let name = match device_auth::peer_identity(&connection) {
+        let (name, relay) = match device_auth::peer_identity(&connection) {
             Some(device_auth::Identity::Server {
                 role: role @ (device_auth::ServerRole::CoreRelay | device_auth::ServerRole::Relay),
                 name,
-            }) if enrolled => device_auth::server_name(role, &name),
+            }) if enrolled => (device_auth::server_name(role, &name), true),
+            Some(device_auth::Identity::Server {
+                role: role @ device_auth::ServerRole::Director,
+                name,
+            }) if enrolled => (device_auth::server_name(role, &name), false),
             _ => {
-                connection.close(UNAUTHORIZED.into(), b"only relays report here");
+                connection.close(
+                    UNAUTHORIZED.into(),
+                    b"only relays and directors report here",
+                );
                 return;
             }
         };
@@ -487,12 +669,32 @@ impl Director {
         };
         let id = self.sessions.get() + 1;
         self.sessions.set(id);
-        // One state track a session; anything else is refused.
+        if relay {
+            tokio::select! {
+                () = self.follow_relay(&name, &session, id) => {}
+                () = self.tell(&session) => {}
+            }
+            self.relays
+                .borrow_mut()
+                .retain(|_, reported| reported.session != id);
+            *self.known.borrow_mut() = None;
+        } else {
+            self.follow_director(&name, &session, id).await;
+            self.joined
+                .borrow_mut()
+                .retain(|_, (_, session)| *session != id);
+        }
+        self.refresh_list();
+    }
+
+    /// Takes a relay core's one state track on `session` and its states,
+    /// until the session ends; anything else is refused.
+    async fn follow_relay(&self, name: &str, session: &moqt_quic::Session, id: u64) {
         let mut followed = None;
         loop {
             let incoming = tokio::select! {
                 incoming = session.accept_request() => incoming,
-                () = self.states(&name, &mut followed, &session, id) => break,
+                () = self.states(name, &mut followed, session, id) => break,
             };
             let Ok(incoming) = incoming else { break };
             let Ok(Some(request)) = incoming.request().await else {
@@ -518,10 +720,93 @@ impl Director {
                 followed = Some((core, subscription));
             }
         }
-        self.relays
-            .borrow_mut()
-            .retain(|_, reported| reported.session != id);
-        *self.known.borrow_mut() = None;
+    }
+
+    /// Publishes the directors track on a relay core's `session`: the list
+    /// now, and again each time it changes. Waits for ever once it cannot,
+    /// as with a relay that takes no such track.
+    async fn tell(&self, session: &moqt_quic::Session) {
+        let mut changes = self.list.subscribe();
+        let published = session
+            .publish(
+                state::list_namespace(),
+                state::LIST.to_vec(),
+                state::LIST_ALIAS,
+                Parameters::default(),
+                Vec::new(),
+            )
+            .await;
+        if let Ok(mut publication) = published {
+            let mut group = 0;
+            loop {
+                let list = changes.borrow_and_update().clone();
+                if state::send(session, state::LIST_ALIAS, group, &list.encode())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                group += 1;
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { break },
+                    _ = publication.ended() => break,
+                }
+            }
+        }
+        std::future::pending().await
+    }
+
+    /// Takes a joining director's one directors track on `session`, and
+    /// from it the joining director's own place, under the name in its
+    /// certificate; others it names are not taken. Returns when the
+    /// session ends or the director says it leaves.
+    async fn follow_director(&self, name: &str, session: &moqt_quic::Session, id: u64) {
+        let mut followed = None;
+        loop {
+            let next = tokio::select! {
+                incoming = session.accept_request() => Err(incoming),
+                payload = state::next_payload(session, &mut followed) => Ok(payload),
+            };
+            let incoming = match next {
+                Ok(payload) => {
+                    let Some(directors) = state::Directors::decode(&payload) else {
+                        continue;
+                    };
+                    if directors.leaving {
+                        return;
+                    }
+                    if let Some(own) = directors.list.into_iter().find(|place| place.name == name) {
+                        self.joined
+                            .borrow_mut()
+                            .insert(name.to_string(), (own.addresses, id));
+                        self.refresh_list();
+                    }
+                    continue;
+                }
+                Err(incoming) => incoming,
+            };
+            let Ok(incoming) = incoming else { return };
+            let Ok(Some(request)) = incoming.request().await else {
+                continue;
+            };
+            let wanted = followed.is_none()
+                && matches!(
+                    &request.message,
+                    Message::Publish { namespace, name: track, .. }
+                        if *namespace == state::list_namespace() && track == state::LIST
+                );
+            if !wanted {
+                let refused = moqt_quic::refusal(
+                    moqt_quic::moqt::request_error::NOT_SUPPORTED,
+                    "one directors track a session",
+                );
+                let _ = request.reject(refused).await;
+                continue;
+            }
+            if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                followed = Some(subscription);
+            }
+        }
     }
 
     /// Reads the states of the track followed on `session`, if any, until
@@ -577,7 +862,16 @@ impl Director {
 
     /// Serves askers on `endpoint` until it closes.
     pub async fn serve(self: Rc<Self>, endpoint: quinn::Endpoint) {
-        while let Some(incoming) = endpoint.accept().await {
+        let mut tick = tokio::time::interval(LIST_EVERY);
+        loop {
+            let incoming = tokio::select! {
+                incoming = endpoint.accept() => incoming,
+                _ = tick.tick() => {
+                    self.refresh_list();
+                    continue;
+                }
+            };
+            let Some(incoming) = incoming else { break };
             let from = incoming.remote_address().ip();
             let said = self.gate.borrow_mut().admit(from);
             match said {
@@ -613,7 +907,7 @@ impl Director {
                     .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
                     .and_then(|data| data.protocol);
                 if protocol.as_deref() == Some(moqt_quic::moqt::ALPN) {
-                    director.follow_relay(connection).await;
+                    director.follow_peer(connection).await;
                 } else {
                     director.answer_one(connection).await;
                 }
@@ -648,7 +942,8 @@ impl Director {
         let turn = self.turn.get();
         self.turn.set(turn.wrapping_add(1));
         let time = self.clock.synchronised().then(now_ms);
-        let Some(text) = answer(&self.plan.borrow(), &relays, asker, turn, time) else {
+        let directors = self.places.borrow().clone();
+        let Some(text) = answer(&self.plan.borrow(), &relays, &directors, asker, turn, time) else {
             connection.close(NO_RELAY.into(), b"no relay of the plan's regions");
             return;
         };
@@ -719,8 +1014,7 @@ mod tests {
     const PLAN: &str = "
         valid-for 600
         regions eu-central eu-west us-east
-        enroll e1.enroll.relay-net 198.51.100.50:17443
-        director d1.director.relay-net 203.0.113.2:17443 [2001:db8::2]:17443
+        enroll e1.enroll.relay-net 198.51.100.50:17443 [2001:db8::50]:17443
     ";
 
     fn relay(name: &str, region: &str, address: &str) -> KnownRelay {
@@ -760,11 +1054,12 @@ mod tests {
         let plan = Plan::read(PLAN).unwrap();
         assert_eq!(plan.valid_for, 600);
         assert_eq!(plan.regions, ["eu-central", "eu-west", "us-east"]);
-        assert_eq!(plan.directors.len(), 1);
-        let d1 = &plan.directors[0];
-        assert_eq!(d1.address, Some("203.0.113.2:17443".parse().unwrap()));
-        assert_eq!(d1.address6, Some("[2001:db8::2]:17443".parse().unwrap()));
-        assert!(plan.enroll.is_some());
+        let enroll = plan.enroll.unwrap();
+        assert_eq!(enroll.address, Some("198.51.100.50:17443".parse().unwrap()));
+        assert_eq!(
+            enroll.address6,
+            Some("[2001:db8::50]:17443".parse().unwrap())
+        );
     }
 
     #[test]
@@ -780,6 +1075,10 @@ mod tests {
                 "two addresses",
             ),
             ("enroll x.enroll.n 192.0.2.1:1", "no regions"),
+            (
+                "regions a\ndirector d1.director.n 192.0.2.1:1",
+                "no director lines",
+            ),
             ("regions a\nwhatever", "line 2"),
         ] {
             let error = Plan::read(text).unwrap_err();
@@ -792,7 +1091,7 @@ mod tests {
         let plan = Plan::read(PLAN).unwrap();
         let relays = relays();
         let names = |turn| {
-            let text = answer(&plan, &relays, Asker::Enrolled, turn, None).unwrap();
+            let text = answer(&plan, &relays, &[], Asker::Enrolled, turn, None).unwrap();
             ["c1.", "c2.", "k4."]
                 .iter()
                 .map(|name| text.find(name).unwrap())
@@ -803,7 +1102,7 @@ mod tests {
         let second = names(1);
         assert!(first[0] < first[1] && first[1] < first[2], "{first:?}");
         assert!(second[1] < second[2] && second[2] < second[0], "{second:?}");
-        let text = answer(&plan, &relays, Asker::Enrolled, 0, None).unwrap();
+        let text = answer(&plan, &relays, &[], Asker::Enrolled, 0, None).unwrap();
         let failover = &text[text.find("\"failover\"").unwrap()..];
         assert!(failover.find("c7.").unwrap() < failover.find("c9.").unwrap());
         // A relay of a region the plan does not name is not given.
@@ -813,13 +1112,13 @@ mod tests {
     #[test]
     fn without_a_relay_of_the_plans_regions_there_is_no_answer() {
         let plan = Plan::read(PLAN).unwrap();
-        assert_eq!(answer(&plan, &[], Asker::Born, 0, None), None);
+        assert_eq!(answer(&plan, &[], &[], Asker::Born, 0, None), None);
         let elsewhere = [relay(
             "x1.core-relay.relay-net",
             "elsewhere",
             "192.0.2.99:1",
         )];
-        assert_eq!(answer(&plan, &elsewhere, Asker::Born, 0, None), None);
+        assert_eq!(answer(&plan, &elsewhere, &[], Asker::Born, 0, None), None);
     }
 
     #[test]

@@ -1439,10 +1439,21 @@ fn the_relay_refuses_a_wrong_option_in_its_file_with_its_line() {
     assert!(said.contains("line 2"), "{said}");
 }
 
-/// Asks the director at `at` as the server whose certificate and key are
-/// given, trusting `issuer`: the answer as text, or why there is none.
+/// Asks the director `d1` at `at` as the server whose certificate and key
+/// are given, trusting `issuer`: the answer as text, or why there is none.
 async fn ask_director(
     at: SocketAddr,
+    issuer: &[u8],
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+) -> Result<String, String> {
+    ask_director_named(at, "d1.director.relay-net", issuer, certificate, key).await
+}
+
+/// [`ask_director`] for the director `name`.
+async fn ask_director_named(
+    at: SocketAddr,
+    name: &str,
     issuer: &[u8],
     certificate: Vec<u8>,
     key: Vec<u8>,
@@ -1466,7 +1477,7 @@ async fn ask_director(
     let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
     let config = quinn::ClientConfig::new(std::sync::Arc::new(crypto));
     let connection = endpoint
-        .connect_with(config, at, "d1.director.relay-net")
+        .connect_with(config, at, name)
         .map_err(|error| error.to_string())?
         .await
         .map_err(|error| error.to_string())?;
@@ -1706,4 +1717,126 @@ fn a_relay_reports_to_directors_only_with_its_region_and_addresses() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(said), "{leave_out}: {error}");
     }
+}
+
+#[tokio::test]
+async fn the_relay_reports_to_a_director_that_joined() {
+    // A core relay given d1 alone. d2 joins d1, d1 tells the relay, and
+    // the relay reports to d2 too: d2 sends askers to it.
+    use device_auth::ServerRole;
+    use quinn::rustls::pki_types::PrivateKeyDer;
+    run(async {
+        let dir = temporary("joined");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        // The two directors, in this process.
+        let start = |name: &str| {
+            let full = device_auth::server_name(ServerRole::Director, name);
+            let (certificate, key) = issuer
+                .server_certificate(ServerRole::Director, name, std::slice::from_ref(&full), 1)
+                .unwrap();
+            let credentials = moqt_quic::Credentials::new(certificate, key).unwrap();
+            let config = director::server_config(
+                &credentials,
+                CertificateDer::from(issuer.der().to_vec()),
+                CertificateDer::from(factory.der().to_vec()),
+            )
+            .unwrap();
+            let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let director = director::Director::new(
+                director::Plan::read("regions here\n").unwrap(),
+                factory.der(),
+                moqt_quic::Clock::Unsynchronised,
+                director::Limits::default(),
+            )
+            .unwrap();
+            director.set_own(full, vec![at]);
+            spawn_local(director.clone().serve(endpoint.clone()));
+            (director, endpoint, at, credentials)
+        };
+        let (_d1, _, d1_at, _) = start("d1");
+        let (d2, d2_endpoint, d2_at, d2_credentials) = start("d2");
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(issuer.der().to_vec()))
+            .unwrap();
+        let joining = moqt_quic::client_config_for_any(
+            roots,
+            moqt_quic::transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))
+                .unwrap(),
+            &d2_credentials,
+            ServerRole::Director,
+        )
+        .unwrap();
+        spawn_local(d2.clone().join(d2_endpoint, joining, d1_at));
+        // The relay, as a program, given d1 alone.
+        let (certificate, key) = issuer
+            .server_certificate(ServerRole::CoreRelay, "r1", &["localhost".to_string()], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(key) = key else {
+            panic!("not PKCS#8")
+        };
+        let issuer_file = file("issuer.der", issuer.der());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1"])
+            .arg("--cert")
+            .arg(file("r1.der", &certificate))
+            .arg("--key")
+            .arg(file("r1.key", key.secret_pkcs8_der()))
+            .arg("--device-issuer")
+            .arg(&issuer_file)
+            .args(["--director", &format!("d1={d1_at}")])
+            .arg("--director-trust")
+            .arg(&issuer_file)
+            .args(["--region", "here", "--announce", "203.0.113.9:17443"])
+            .args(["--state-every", "1", "--forget-director-after", "60"])
+            .stderr(Stdio::null());
+        let _program = launch(command).await;
+        // d2 sends an enrolled asker to it.
+        let (asker, asker_key) = issuer
+            .server_certificate(ServerRole::Relay, "l3", &[], 1)
+            .unwrap();
+        let PrivateKeyDer::Pkcs8(asker_key) = asker_key else {
+            panic!("not PKCS#8")
+        };
+        let answer = within(async {
+            loop {
+                let asked = ask_director_named(
+                    d2_at,
+                    "d2.director.relay-net",
+                    issuer.der(),
+                    asker.to_vec(),
+                    asker_key.secret_pkcs8_der().to_vec(),
+                )
+                .await;
+                // Once the relay has said it holds d1 too.
+                if let Ok(answer) = asked {
+                    if answer.contains("d1.director.relay-net") {
+                        return answer;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            answer.contains("\"name\":\"r1.core-relay.relay-net\""),
+            "{answer}"
+        );
+        // Both directors are given, d2 first.
+        let d1_named = answer.find("\"name\":\"d1.director.relay-net\"");
+        let d2_named = answer.find("\"name\":\"d2.director.relay-net\"");
+        assert!(d2_named.is_some() && d1_named > d2_named, "{answer}");
+    })
+    .await;
 }

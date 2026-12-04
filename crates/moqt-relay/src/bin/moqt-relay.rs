@@ -31,7 +31,7 @@
 //!                   [--director NAME=ADDRESS ... | --directors NAME[:PORT]
 //!                    [--directors-every SECONDS]] [--director-trust FILE
 //!                    --region NAME --announce ADDRESS ...
-//!                    [--state-every SECONDS]]
+//!                    [--state-every SECONDS] [--forget-director-after SECONDS]]
 //!
 //! `-f FILE` takes options from a TOML file before the command line's
 //! (`moqt_quic::options`): each key an option without its `--`.
@@ -77,7 +77,13 @@
 //! drains, every `--state-every` seconds (5). The director must show a
 //! certificate from `--director-trust` naming `NAME.director.<network>`,
 //! and takes the relay's name from its certificate, so the relay needs
-//! `--cert`, `--key` and `--device-issuer`.
+//! `--cert`, `--key` and `--device-issuer`. Each director tells the relay
+//! of the other directors it knows, and the relay reports to them too,
+//! checking each by the name the list gives; it says in its state which
+//! directors it holds a session with. A director that says it leaves is
+//! dropped at once; one heard of that cannot be reached is tried again with
+//! a growing wait and forgotten after `--forget-director-after` seconds
+//! (86400) without a session.
 //!
 //! FETCH is forwarded to the track's publisher, here or above.
 //! Tracks under a `--cache` pattern (as in the rules: `fw/**`), such as
@@ -328,6 +334,7 @@ fn main() -> Result<(), Failure> {
     let mut state_every = 5u64;
     let mut directors_name: Option<String> = None;
     let mut directors_every = 300u64;
+    let mut forget_director_after = 86_400u64;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -435,6 +442,7 @@ fn main() -> Result<(), Failure> {
             "--state-every" => state_every = value.parse()?,
             "--directors" => directors_name = Some(value.clone()),
             "--directors-every" => directors_every = value.parse()?,
+            "--forget-director-after" => forget_director_after = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -470,6 +478,7 @@ fn main() -> Result<(), Failure> {
             region,
             addresses: announce.clone(),
             every: Duration::from_secs(state_every.max(1)),
+            forget_after: Duration::from_secs(forget_director_after),
         })
     };
     if cores == 0 || cores > 255 {

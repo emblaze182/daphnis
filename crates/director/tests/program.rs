@@ -159,6 +159,7 @@ async fn the_director_renews_its_certificate_through_a_core_relay() {
                 .arg(&factory_file)
                 .arg("--plan")
                 .arg(&plan_file)
+                .args(["--announce", "203.0.113.2:17443"])
                 .args(["--renew", "1", "--reload", "1"])
                 .args([
                     "--renew-at",

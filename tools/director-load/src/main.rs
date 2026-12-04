@@ -163,6 +163,7 @@ async fn measure(options: Options) -> Result<(), Failure> {
         .args(["--issuer", &file("issuer.der", issuer.der())?])
         .args(["--factory", &file("factory.der", factory.der())?])
         .args(["--plan", &file("plan.txt", plan.as_bytes())?])
+        .args(["--announce", "203.0.113.2:17443"])
         .args(["--per-address", "4000000000", "--per-second", "4000000000"]);
     if options.report {
         command.args(["--silent-after", "3600"]);
@@ -216,6 +217,7 @@ async fn run(
                     max_sessions: None,
                     cpu: 0.0,
                     draining: false,
+                    directors: Vec::new(),
                 }
             };
             tokio::task::spawn_local(director::state::push_to(

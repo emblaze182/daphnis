@@ -2,6 +2,7 @@
 //!
 //! Usage: director [-f FILE] --network NAME --cert FILE --key FILE
 //!                 --issuer FILE --factory FILE --plan FILE
+//!                 --announce ADDRESS ... [--join ADDRESS ...]
 //!                 [--listen ADDRESS] [--reload SECONDS]
 //!                 [--per-address N] [--per-second N] [--silent-after SECONDS]
 //!                 [--renew SECONDS --renew-at ADDRESS --renew-name NAME]
@@ -13,10 +14,17 @@
 //! certificate, `<name>.director.<network>`, and PKCS#8 key, in DER.
 //! Askers show a certificate from the working issuer (`--issuer`) or a
 //! birth certificate from the factory CA (`--factory`), both in DER.
-//! `--plan` gives the region order, the enrollment service and the
-//! directors (`director::Plan::read`); the relays report themselves over
+//! `--plan` gives the region order and the enrollment service
+//! (`director::Plan::read`); the relays report themselves over
 //! MoQT on the same port, and one silent for `--silent-after` seconds (15)
-//! is given to no asker. The plan is read again every `--reload` seconds
+//! is given to no asker. `--announce`, given for IPv4 and IPv6, is where
+//! askers and relays are to reach this director, which every answer gives
+//! with the other directors known. A new director starts with
+//! `--join ADDRESS`, an active director's address: it joins there with its
+//! certificate, the active one tells its relays, and they report to the new
+//! one too. On SIGTERM or Ctrl-C it says on its track that it leaves, so
+//! that its relays drop it at once, and stops a moment later. The plan is
+//! read again every `--reload` seconds
 //! (10) when it has changed. The time goes into an answer only while the
 //! kernel says this host's clock is synchronised. New
 //! connections beyond `--per-address` (60) a minute from one address or
@@ -47,6 +55,10 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long a director that leaves goes on after saying so, for the word
+/// to reach its relays.
+const LEAVING: Duration = Duration::from_millis(500);
+
 fn main() -> Result<(), Failure> {
     // A panic ends the program at once.
     moqt_quic::panics::end_program();
@@ -63,6 +75,8 @@ fn main() -> Result<(), Failure> {
     let mut enroll_at: Option<SocketAddr> = None;
     let mut enroll_name = None;
     let mut name = None;
+    let mut announce: Vec<SocketAddr> = Vec::new();
+    let mut join: Vec<SocketAddr> = Vec::new();
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -87,12 +101,20 @@ fn main() -> Result<(), Failure> {
             "--enroll-at" => enroll_at = Some(value.parse()?),
             "--enroll-name" => enroll_name = Some(value.clone()),
             "--name" => name = Some(value.clone()),
+            "--announce" => announce.push(value.parse()?),
+            "--join" => join.push(value.parse()?),
             _ => return Err(format!("unknown option {option}").into()),
         }
         Ok(())
     })?;
     if !network_given {
         return Err(device_auth::NETWORK_NEEDED.into());
+    }
+    if announce.is_empty() {
+        return Err(
+            "--announce ADDRESS is needed: where askers and relays are to reach this director"
+                .into(),
+        );
     }
     let read = |file: Option<PathBuf>, option: &str| -> Result<Vec<u8>, Failure> {
         let file = file.ok_or_else(|| format!("{option} FILE is needed"))?;
@@ -138,6 +160,13 @@ fn main() -> Result<(), Failure> {
     }
     let certificate = read(Some(certificate_file.clone()), "--cert")?;
     let key = read(Some(key_file.clone()), "--key")?;
+    let own_name = match device_auth::identity(&certificate) {
+        Some(device_auth::Identity::Server {
+            role: role @ device_auth::ServerRole::Director,
+            name,
+        }) => device_auth::server_name(role, &name),
+        _ => return Err("--cert is no director's certificate".into()),
+    };
     let credentials = moqt_quic::Credentials::new(
         CertificateDer::from(certificate),
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
@@ -164,15 +193,23 @@ fn main() -> Result<(), Failure> {
     let plan_text = std::fs::read_to_string(&plan_file)?;
     let plan = Plan::read(&plan_text).map_err(|why| format!("{}: {why}", plan_file.display()))?;
     moqt_quic::say!(
-        "plan: {} regions, {} directors, enrollment {}",
+        "plan: {} regions, enrollment {}",
         plan.regions.len(),
-        plan.directors.len(),
         if plan.enroll.is_some() {
             "given"
         } else {
             "not given"
         }
     );
+    let joining = match join.is_empty() {
+        true => None,
+        false => Some(moqt_quic::client_config_for_any(
+            trusted()?,
+            moqt_quic::transport(4, 4, Duration::from_secs(30), Some(Duration::from_secs(5)))?,
+            &credentials,
+            device_auth::ServerRole::Director,
+        )?),
+    };
     let config = director::server_config(
         &credentials,
         CertificateDer::from(issuer),
@@ -183,8 +220,20 @@ fn main() -> Result<(), Failure> {
         let endpoint = quinn::Endpoint::server(config, listen)?;
         moqt_quic::say!("director listening on {}", endpoint.local_addr()?);
         let director = Director::new(plan, &factory, moqt_quic::Clock::Kernel, limits)?;
+        director.set_own(own_name.clone(), announce.clone());
+        moqt_quic::say!("{own_name} at {announce:?}");
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         tokio::task::spawn_local(director.clone().serve(endpoint.clone()));
+        if let Some(config) = joining {
+            for at in &join {
+                moqt_quic::say!("joining the director at {at}");
+                tokio::task::spawn_local(director.clone().join(
+                    endpoint.clone(),
+                    config.clone(),
+                    *at,
+                ));
+            }
+        }
         tokio::task::spawn_local(moqt_location::renewal::take_renewed_files(
             credentials.clone(),
             certificate_file.clone(),
@@ -223,6 +272,9 @@ fn main() -> Result<(), Failure> {
             }
             last = text;
         }
+        // Relays and the director joined drop this one at once.
+        director.leave();
+        tokio::time::sleep(LEAVING).await;
         endpoint.close(0u32.into(), b"director stopping");
         endpoint.wait_idle().await;
         moqt_quic::say!("director stopped");

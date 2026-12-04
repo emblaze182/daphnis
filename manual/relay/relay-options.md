@@ -83,6 +83,7 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 | `--region NAME` | | The relay's region, as the directors' plans name it |
 | `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |
 | `--state-every SECONDS` | `5` | How often each core reports |
+| `--forget-director-after SECONDS` | `86400` | How long a director the relay heard of is tried without a connection before it is forgotten |
 
 - A director given by `--director` must show a certificate naming
   `NAME.director.<network>`. At an address the DNS name gave, any
@@ -97,6 +98,15 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
   used and whether the relay drains.
 - A report that ends is started again, after a wait that doubles up to a
   minute.
+- Each director tells the relay of the other directors it knows, and the
+  relay reports to those too, so one DNS name or one `--director` is
+  enough to reach them all (see [Adding a director](director.md#adding-a-director)).
+  A director heard of must show a certificate naming the name it was
+  given under. Each report says which directors the core holds a
+  connection to.
+- A director that says it leaves is dropped at once. One the relay heard
+  of that cannot be reached is tried again, after a wait that doubles up
+  to a minute, and forgotten after `--forget-director-after`.
 
 ## Limits per session
 

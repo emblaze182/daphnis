@@ -314,6 +314,9 @@ pub struct Reporting {
     pub addresses: Vec<SocketAddr>,
     /// How often it reports.
     pub every: Duration,
+    /// How long a director heard of is tried without a session before it
+    /// is forgotten.
+    pub forget_after: Duration,
 }
 
 /// The directors found by a DNS name: its A and AAAA records, each with
@@ -344,6 +347,7 @@ fn reporter(
             max_sessions: None,
             cpu: cpu.share(),
             draining: true,
+            directors: Vec::new(),
         };
         if let Some(hub) = hub.upgrade() {
             state.sessions = hub.sessions.get();
@@ -359,14 +363,8 @@ fn reporter(
 /// Reports to every address `lookup.name` has, looking it up again every
 /// `lookup.every`: a new address gets its own report, one gone stops. A
 /// lookup that fails keeps the directors found before.
-async fn look_up_directors(
-    hub: std::rc::Weak<Hub>,
-    reporting: Reporting,
-    (core, cores): (Option<u8>, u8),
-    endpoint: quinn::Endpoint,
-    lookup: Lookup,
-) {
-    let mut reports = tokio::task::JoinSet::new();
+async fn look_up_directors(reports: director::report::Reports, lookup: Lookup) {
+    let mut tasks = tokio::task::JoinSet::new();
     let mut by_address: HashMap<SocketAddr, tokio::task::AbortHandle> = HashMap::new();
     loop {
         let found = tokio::net::lookup_host((lookup.name.as_str(), lookup.port)).await;
@@ -383,19 +381,15 @@ async fn look_up_directors(
                 if by_address.contains_key(&address) {
                     continue;
                 }
-                let report = reports.spawn_local(director::state::push_to(
-                    reporter(hub.clone(), reporting.clone(), cores),
-                    core,
-                    reporting.every,
-                    endpoint.clone(),
-                    lookup.config.clone(),
+                let report = tasks.spawn_local(reports.to(
                     address,
                     lookup.name.clone(),
+                    lookup.config.clone(),
                 ));
                 by_address.insert(address, report);
             }
         }
-        while reports.try_join_next().is_some() {}
+        while tasks.try_join_next().is_some() {}
         tokio::time::sleep(lookup.every).await;
     }
 }
@@ -1655,12 +1649,14 @@ impl Relay {
 
     /// Reports this core's state to each director, through `endpoint`,
     /// connecting again whenever a report ends
-    /// (`director::state::push_to`): to each of `directors`, by its full
+    /// (`director::report::Reports`): to each of `directors`, by its full
     /// name, which its certificate must name, and its address, with
-    /// `config`; and, with `lookup`, to every address its DNS name has,
+    /// `config`; with `lookup`, to every address its DNS name has,
     /// looked up again every `lookup.every`, taking any director of the
-    /// network there. Must run inside a `tokio::task::LocalSet`, on this
-    /// core's thread: the CPU it reports is that thread's.
+    /// network there; and to every director these tell it of, checked with
+    /// `config` by the name they give. Must run inside a
+    /// `tokio::task::LocalSet`, on this core's thread: the CPU it reports
+    /// is that thread's.
     pub fn push_state(
         &self,
         endpoint: quinn::Endpoint,
@@ -1678,25 +1674,26 @@ impl Relay {
         };
         // A weak handle: the tasks are the hub's own, kept until they end.
         let hub = Rc::downgrade(&self.hub);
+        let about = reporting.clone();
+        let (reports, follow) = director::report::Reports::new(
+            core,
+            reporting.every,
+            endpoint,
+            config.clone(),
+            reporting.forget_after,
+            move || Box::new(reporter(hub.clone(), about.clone(), cores)),
+        );
+        self.hub.keep(spawn_local(follow));
         for (name, address) in directors {
-            self.hub.keep(spawn_local(director::state::push_to(
-                reporter(hub.clone(), reporting.clone(), cores),
-                core,
-                reporting.every,
-                endpoint.clone(),
-                config.clone(),
+            self.hub.keep(spawn_local(reports.to(
                 *address,
                 name.clone(),
+                config.clone(),
             )));
         }
         if let Some(lookup) = lookup {
-            self.hub.keep(spawn_local(look_up_directors(
-                hub,
-                reporting.clone(),
-                (core, cores),
-                endpoint,
-                lookup.clone(),
-            )));
+            self.hub
+                .keep(spawn_local(look_up_directors(reports, lookup.clone())));
         }
     }
 

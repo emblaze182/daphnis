@@ -11,11 +11,18 @@
 //! as MoQT's own parameters are written: an even field holds a number, an
 //! odd one a length and that many bytes. A field the reader does not know
 //! is skipped, so fields can be added without breaking older directors.
+//!
+//! The other way, each director publishes `.director/directors` to every
+//! relay core that reports to it ([`Directors`]): every director it knows,
+//! and whether it leaves itself. A director that joins another publishes
+//! the same track to it, with itself alone. A core reports in its state the
+//! directors it holds a session with, so each director learns of the others
+//! from the relays ([`crate::report`]).
 
 use moqt_quic::moqt::{
-    varint, Namespace, ObjectContent, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
+    varint, Namespace, ObjectContent, SubgroupHeader, SubgroupId, SubgroupObject,
 };
-use moqt_quic::{implementation_option, Session};
+use moqt_quic::Session;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -24,7 +31,41 @@ pub const NAMESPACE: &[u8] = b".director";
 /// The track's name.
 pub const TRACK: &[u8] = b"state";
 /// The track alias the relay gives its one track.
-const ALIAS: u64 = 1;
+pub(crate) const ALIAS: u64 = 1;
+/// The name of the directors track.
+pub const LIST: &[u8] = b"directors";
+/// The track alias a director gives its directors track.
+pub(crate) const LIST_ALIAS: u64 = 2;
+
+/// Where a director is: the name in its certificate,
+/// `<name>.director.<network>`, and its addresses, IPv4 and IPv6, with the
+/// port.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirectorPlace {
+    pub name: String,
+    pub addresses: Vec<SocketAddr>,
+}
+
+impl DirectorPlace {
+    /// The name and the addresses, each after a space.
+    fn to_text(&self) -> String {
+        let mut text = self.name.clone();
+        for address in &self.addresses {
+            text.push(' ');
+            text.push_str(&address.to_string());
+        }
+        text
+    }
+
+    fn from_text(text: &str) -> Option<DirectorPlace> {
+        let mut words = text.split_whitespace();
+        let name = words.next()?.to_string();
+        let addresses = words
+            .map(|word| word.parse().ok())
+            .collect::<Option<Vec<SocketAddr>>>()?;
+        Some(DirectorPlace { name, addresses })
+    }
+}
 
 /// What a relay core reports.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,11 +86,15 @@ pub struct State {
     pub cpu: f64,
     /// Whether the relay drains: it takes no new devices.
     pub draining: bool,
+    /// The directors this core holds a session with now.
+    pub directors: Vec<DirectorPlace>,
 }
 
 const REGION: u64 = 0x01;
 const CORES: u64 = 0x02;
 const ADDRESS: u64 = 0x03;
+/// A director held, as its name and addresses in text.
+const DIRECTOR: u64 = 0x05;
 const SESSIONS: u64 = 0x04;
 const IN_CALLS: u64 = 0x06;
 const MAX_SESSIONS: u64 = 0x08;
@@ -74,6 +119,9 @@ impl State {
         for address in &self.addresses {
             bytes(&mut out, ADDRESS, address.to_string().as_bytes());
         }
+        for director in &self.directors {
+            bytes(&mut out, DIRECTOR, director.to_text().as_bytes());
+        }
         number(&mut out, CORES, u64::from(self.cores));
         number(&mut out, SESSIONS, self.sessions);
         number(&mut out, IN_CALLS, self.in_calls);
@@ -96,6 +144,7 @@ impl State {
             max_sessions: None,
             cpu: 0.0,
             draining: false,
+            directors: Vec::new(),
         };
         while !input.is_empty() {
             let (field, used) = varint::get(input)?;
@@ -111,6 +160,9 @@ impl State {
                     ADDRESS => state
                         .addresses
                         .push(std::str::from_utf8(bytes).ok()?.parse().ok()?),
+                    DIRECTOR => state
+                        .directors
+                        .push(DirectorPlace::from_text(std::str::from_utf8(bytes).ok()?)?),
                     _ => {}
                 }
                 continue;
@@ -155,22 +207,138 @@ pub fn core_of(namespace: &Namespace) -> Option<Option<u8>> {
     }
 }
 
-/// The first wait before a relay connects again to a director.
-const FIRST_WINDOW: Duration = Duration::from_secs(1);
-/// The longest wait.
-const LONGEST_WINDOW: Duration = Duration::from_secs(60);
+/// What a director tells a relay core, or a director it joins: every
+/// director it knows, itself first, and whether it leaves itself. A core
+/// that hears of a director it does not report to yet connects to it; one
+/// that hears its director leave drops it at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Directors {
+    pub list: Vec<DirectorPlace>,
+    pub leaving: bool,
+}
+
+/// A director of the list, as its name and addresses in text.
+const ENTRY: u64 = 0x01;
+const LEAVING: u64 = 0x02;
+
+impl Directors {
+    /// The list as one object's payload, in the fields of [`State`].
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        for director in &self.list {
+            let text = director.to_text();
+            varint::put(&mut out, ENTRY);
+            varint::put(&mut out, text.len() as u64);
+            out.extend_from_slice(text.as_bytes());
+        }
+        varint::put(&mut out, LEAVING);
+        varint::put(&mut out, u64::from(self.leaving));
+        out
+    }
+
+    /// The list in an object's payload; `None` if it is not one.
+    pub fn decode(mut input: &[u8]) -> Option<Directors> {
+        let mut directors = Directors::default();
+        while !input.is_empty() {
+            let (field, used) = varint::get(input)?;
+            input = &input[used..];
+            let (value, used) = varint::get(input)?;
+            input = &input[used..];
+            if field % 2 == 1 {
+                let length = usize::try_from(value).ok()?;
+                let bytes = input.get(..length)?;
+                input = &input[length..];
+                if field == ENTRY {
+                    let text = std::str::from_utf8(bytes).ok()?;
+                    directors.list.push(DirectorPlace::from_text(text)?);
+                }
+                continue;
+            }
+            if field == LEAVING {
+                directors.leaving = value != 0;
+            }
+        }
+        Some(directors)
+    }
+}
+
+/// The namespace of the directors track: `.director/directors`.
+pub fn list_namespace() -> Namespace {
+    Namespace::new([NAMESPACE.to_vec(), LIST.to_vec()])
+}
+
+/// Sends `payload` as the one object of group `group` of the track
+/// `alias`, on a subgroup stream of its own.
+pub(crate) async fn send(
+    session: &Session,
+    alias: u64,
+    group: u64,
+    payload: &[u8],
+) -> Result<(), moqt_quic::Error> {
+    let header = SubgroupHeader {
+        track_alias: alias,
+        group,
+        subgroup: SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: true,
+        first_object: true,
+    };
+    let mut writer = session.open_subgroup(header).await?;
+    writer
+        .write(&SubgroupObject {
+            object: 0,
+            properties: None,
+            content: ObjectContent::Payload(payload),
+        })
+        .await?;
+    writer.finish();
+    Ok(())
+}
+
+/// The payload of the next object of the track followed in `followed`, on
+/// a subgroup stream of its own; streams of other tracks are stopped. Once
+/// the track ends, or while none is followed, it waits for ever, and
+/// `followed` is left empty.
+pub(crate) async fn next_payload(
+    session: &Session,
+    followed: &mut Option<moqt_quic::Subscription>,
+) -> Vec<u8> {
+    loop {
+        let Some(subscription) = followed.as_mut() else {
+            return std::future::pending().await;
+        };
+        let alias = subscription.track_alias;
+        let stream = tokio::select! {
+            stream = session.accept_subgroup() => stream.ok(),
+            _ = subscription.done() => None,
+        };
+        let Some(mut stream) = stream else {
+            *followed = None;
+            continue;
+        };
+        if stream.header.track_alias != alias {
+            stream.stop(0);
+            continue;
+        }
+        let Ok(Some(received)) = stream.next().await else {
+            continue;
+        };
+        if let ObjectContent::Payload(payload) = received.object.content {
+            return payload.to_vec();
+        }
+    }
+}
 
 /// Reports a relay core's state to one director for as long as the relay
-/// runs: connects to `address`, checks the server, publishes the state
-/// track and sends `state()` every `every`. After any end it connects again
-/// after a random wait that doubles with each failure, up to a minute.
-/// `director` is the director's name, `<name>.director.<network>`, which its
-/// certificate must name; or a DNS name that found the address, and then
-/// any director of the network is taken (with a `config` from
-/// `moqt_quic::client_config_for_any`). Stopped, the task closes its
-/// session. Must run inside a `tokio::task::LocalSet`.
+/// runs, as [`crate::report::Reports::to`] does, but follows none of the
+/// directors it is told of. `director` is the director's name,
+/// `<name>.director.<network>`, which its certificate must name; or a DNS
+/// name, and then any director of the network is taken (with a `config`
+/// from `moqt_quic::client_config_for_any`). Must run inside a
+/// `tokio::task::LocalSet`.
 pub async fn push_to(
-    mut state: impl FnMut() -> State,
+    state: impl FnMut() -> State + 'static,
     core: Option<u8>,
     every: Duration,
     endpoint: quinn::Endpoint,
@@ -178,109 +346,19 @@ pub async fn push_to(
     address: SocketAddr,
     director: String,
 ) {
-    let mut window = FIRST_WINDOW;
-    loop {
-        if let Some(session) = connect(&endpoint, &config, address, &director).await {
-            window = FIRST_WINDOW;
-            let closing = Closing(session);
-            let _ = push(&closing.0, core, every, &mut state).await;
-        }
-        tokio::time::sleep(moqt_location::jitter(window)).await;
-        window = (window * 2).min(LONGEST_WINDOW);
-    }
-}
-
-/// Closes a session when dropped, as when the task that holds it stops.
-struct Closing(Session);
-
-impl Drop for Closing {
-    fn drop(&mut self) {
-        self.0
-            .close(moqt_quic::moqt::session_error::NO_ERROR, "state ends");
-    }
-}
-
-/// A session with the director at `address`, if it answers and its
-/// certificate names the director `director` names, or, for a DNS name,
-/// any director.
-async fn connect(
-    endpoint: &quinn::Endpoint,
-    config: &quinn::ClientConfig,
-    address: SocketAddr,
-    director: &str,
-) -> Option<Session> {
-    let connection = endpoint
-        .connect_with(config.clone(), address, director)
-        .ok()?
-        .await
-        .ok()?;
-    let is_director = |identity: &Option<device_auth::Identity>| {
-        matches!(
-            identity,
-            Some(device_auth::Identity::Server {
-                role: device_auth::ServerRole::Director,
-                ..
-            })
-        )
-    };
-    let shown = device_auth::peer_identity(&connection);
-    let expected = device_auth::identity_of_name(director);
-    // A director's name must be the one shown; a DNS name takes any.
-    let right = is_director(&shown) && (!is_director(&expected) || shown == expected);
-    if !right {
-        connection.close(0u32.into(), b"not the director asked for");
-        return None;
-    }
-    let options = vec![implementation_option()];
-    Session::start(connection, moqt_quic::moqt::session::Role::Client, options)
-        .await
-        .ok()
-}
-
-/// Publishes the state track on `session` and sends the state every
-/// `every`, until the director ends the track or the session.
-async fn push(
-    session: &Session,
-    core: Option<u8>,
-    every: Duration,
-    state: &mut impl FnMut() -> State,
-) -> Result<(), moqt_quic::Error> {
-    let mut publication = session
-        .publish(
-            namespace(core),
-            TRACK.to_vec(),
-            ALIAS,
-            Parameters::default(),
-            Vec::new(),
-        )
-        .await?;
-    let mut group = 0;
-    loop {
-        let payload = state().encode();
-        let header = SubgroupHeader {
-            track_alias: ALIAS,
-            group,
-            subgroup: SubgroupId::Zero,
-            priority: None,
-            has_properties: false,
-            end_of_group: true,
-            first_object: true,
-        };
-        let mut writer = session.open_subgroup(header).await?;
-        writer
-            .write(&SubgroupObject {
-                object: 0,
-                properties: None,
-                content: ObjectContent::Payload(&payload),
-            })
-            .await?;
-        writer.finish();
-        group += 1;
-        tokio::select! {
-            _ = tokio::time::sleep(every) => {}
-            _ = publication.ended() => return Ok(()),
-        }
-    }
+    let state = std::rc::Rc::new(std::cell::RefCell::new(state));
+    let (reports, _not_followed) = crate::report::Reports::new(
+        core,
+        every,
+        endpoint,
+        config.clone(),
+        Duration::MAX,
+        move || {
+            let state = state.clone();
+            Box::new(move || (state.borrow_mut())())
+        },
+    );
+    reports.to(address, director, config).await;
 }
 
 #[cfg(test)]
@@ -300,6 +378,13 @@ mod tests {
             max_sessions: Some(40_000),
             cpu: 0.734,
             draining: true,
+            directors: vec![DirectorPlace {
+                name: "d2.director.relay-net".into(),
+                addresses: vec![
+                    "192.0.2.2:17443".parse().unwrap(),
+                    "[2001:db8::2]:17443".parse().unwrap(),
+                ],
+            }],
         }
     }
 
@@ -333,6 +418,43 @@ mod tests {
         let payload = state().encode();
         assert_eq!(State::decode(&payload[..payload.len() - 1]), None);
         assert_eq!(State::decode(b""), None);
+    }
+
+    #[test]
+    fn a_list_of_directors_comes_back_as_it_was_sent() {
+        let place = |name: &str, addresses: &[&str]| DirectorPlace {
+            name: name.to_string(),
+            addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+        };
+        let sent = Directors {
+            list: vec![
+                place("d1.director.relay-net", &["203.0.113.2:17443"]),
+                place(
+                    "d2.director.relay-net",
+                    &["192.0.2.2:17443", "[2001:db8::2]:17443"],
+                ),
+            ],
+            leaving: false,
+        };
+        assert_eq!(Directors::decode(&sent.encode()), Some(sent.clone()));
+        let leaving = Directors {
+            leaving: true,
+            ..sent
+        };
+        assert_eq!(Directors::decode(&leaving.encode()), Some(leaving));
+        assert_eq!(Directors::decode(b""), Some(Directors::default()));
+        // A director without a name, or with an address that is none, is
+        // no list.
+        let mut wrong = Vec::new();
+        varint::put(&mut wrong, ENTRY);
+        varint::put(&mut wrong, 1);
+        wrong.push(b' ');
+        assert_eq!(Directors::decode(&wrong), None);
+        let mut wrong = Vec::new();
+        varint::put(&mut wrong, ENTRY);
+        varint::put(&mut wrong, 4);
+        wrong.extend_from_slice(b"d1 x");
+        assert_eq!(Directors::decode(&wrong), None);
     }
 
     #[test]
