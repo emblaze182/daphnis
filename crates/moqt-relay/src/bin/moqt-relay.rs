@@ -68,8 +68,8 @@
 //! by default: three of a device's keep-alives every 25 s, so one lost
 //! keep-alive ends no session; QUIC takes the shorter of both ends'.
 //!
-//! `--handshakes N` is how many handshakes may be in progress at once,
-//! on each core with `--cores`, from a connection's first packet to its
+//! `--handshakes N` (1,024) is how many handshakes may be in progress at
+//! once, on each core with `--cores`, from a connection's first packet to its
 //! session set up; a connection beyond them is refused before any
 //! handshake work, so in a storm the relay finishes what it takes and the
 //! rest go back to their wait at once. `--handshake-within SECONDS` (10)

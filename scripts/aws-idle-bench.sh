@@ -53,6 +53,8 @@
 #                 (default: 10000)
 #   IDLE          the idle time of both ends, seconds (default: three
 #                 keep-alives)
+#   RELAY_HANDSHAKES  the relay's handshakes in progress at once (default:
+#                 the relay's own)
 #   BACK_WITHIN   seconds the devices may take to come back (default: 900)
 #   AFTER_SECONDS how long the calls run after a restart (default: 60)
 set -euo pipefail
@@ -83,6 +85,7 @@ AFTER_SECONDS=${AFTER_SECONDS:-60}
 WINDOW_RESET_AFTER=${WINDOW_RESET_AFTER:-60}
 HANDSHAKE_LIMIT_MS=${HANDSHAKE_LIMIT_MS:-10000}
 IDLE=${IDLE:-0}
+RELAY_HANDSHAKES=${RELAY_HANDSHAKES:-0}
 pin=""
 [ -n "$RELAY_CPUS" ] && pin="taskset -c $RELAY_CPUS"
 restart=""
@@ -137,6 +140,7 @@ timeout $(( (MAX_MINUTES - 10) * 60 )) \$BIN --part load --control $RELAY_IP:$CO
   --reconnect-start-ms $RECONNECT_START_MS --reconnect-max-ms $RECONNECT_MAX_MS \\
   --back-within $BACK_WITHIN --after-seconds $AFTER_SECONDS \\
   --window-reset-after $WINDOW_RESET_AFTER --handshake-limit-ms $HANDSHAKE_LIMIT_MS --idle $IDLE \\
+  --relay-handshakes $RELAY_HANDSHAKES \\
   >> /bench/result.txt 2> >(while read -r line; do step "\$line"; echo "\$line" >> /bench/result.txt; done)
 status=\$?
 sleep 1
