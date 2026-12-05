@@ -686,9 +686,14 @@ async fn a_mobile_relay_keeps_no_standby_while_idle_and_opens_one_for_a_call() {
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!standby_up());
 
-        // A call: the standby opens within a sample and a handshake.
-        let started = tokio::time::Instant::now();
+        // A track with a subscriber is no call yet; voice on it is: the
+        // standby opens within a handshake.
         let ongoing = call(&net, 1).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!standby_up());
+        let started = tokio::time::Instant::now();
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&ongoing.0, 1, stop.clone());
         until(standby_up).await;
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -697,6 +702,8 @@ async fn a_mobile_relay_keeps_no_standby_while_idle_and_opens_one_for_a_call() {
         );
 
         // The call ends: the standby goes after the linger.
+        stop.set(true);
+        within(speaking).await.unwrap();
         drop(ongoing);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(standby_up(), "still within the linger");

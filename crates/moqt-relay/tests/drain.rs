@@ -6,7 +6,10 @@
 use moqt::session::Role;
 use moqt::{KeyValue, Namespace, ObjectContent, ObjectDatagram, Parameters};
 use moqt_location::device_options;
-use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_quic::{
+    client_config, implementation_option, server_config, transport, Publication, Session,
+    Subscription,
+};
 use moqt_relay::{Drain, Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
@@ -288,6 +291,91 @@ async fn a_drained_relay_sends_idle_devices_away_and_lets_calls_finish() {
     .await;
 }
 
+/// A call: `caller` publishes `talk`, which `callee` waits for.
+async fn call(
+    caller: &Session,
+    callee: &Session,
+    at: &Named,
+    name: &str,
+) -> (Publication, Subscription) {
+    let held = {
+        let (callee, name) = (callee.clone(), name.to_string());
+        spawn_local(async move {
+            callee
+                .subscribe(ns(&name), b"talk".to_vec(), waiting())
+                .await
+        })
+    };
+    let waiting_before = at.relay.stats().waiting;
+    until(|| at.relay.stats().waiting > waiting_before).await;
+    let publication = within(caller.publish(
+        ns(name),
+        b"talk".to_vec(),
+        5,
+        Parameters::default(),
+        vec![KeyValue::Int(0x3800, 7)],
+    ))
+    .await
+    .unwrap();
+    (publication, within(held).await.unwrap().unwrap())
+}
+
+#[tokio::test]
+async fn a_watched_device_is_sent_away_and_a_call_is_its_voice() {
+    // A session is in a call while voice passes on one of its tracks,
+    // not while a track of it merely has a subscriber: a device whose
+    // signal track another session watches is idle, and so is that
+    // session.
+    run(async {
+        let pki = Rc::new(Pki::new());
+        let (r1, r2) = (relay(&pki, "r1"), relay(&pki, "r2"));
+        let watched = session(&pki, r1.address, "xx/acme/watched/b", 1).await;
+        let watcher = session(&pki, r1.address, "xx/acme/watcher/a", 1).await;
+        let _signals = call(&watched, &watcher, &r1, "xx/acme/watched/b").await;
+        let caller = session(&pki, r1.address, "xx/acme/call/b", 1).await;
+        let callee = session(&pki, r1.address, "xx/acme/call/a", 1).await;
+        let _voice = call(&caller, &callee, &r1, "xx/acme/call/b").await;
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&caller, 5, stop.clone());
+        let heard = listen(&callee);
+        until(|| !heard.borrow().is_empty()).await;
+
+        let draining = {
+            let (relay, plan) = (
+                r1.relay.clone(),
+                Drain {
+                    elsewhere: elsewhere(&r2),
+                    per_second: 1_000,
+                    within: WAIT,
+                },
+            );
+            spawn_local(async move { relay.drain(plan).await })
+        };
+        // The watched device and its watcher are told to go at once.
+        within(watched.goaway_received()).await.unwrap();
+        within(watcher.goaway_received()).await.unwrap();
+        watched.close(0, "moved");
+        watcher.close(0, "moved");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(caller.goaway().is_none() && callee.goaway().is_none());
+
+        // The voice stops and the track stays: the call is over once no
+        // voice has passed for the quiet time.
+        stop.set(true);
+        within(speaking).await.unwrap();
+        let stopped = tokio::time::Instant::now();
+        within(caller.goaway_received()).await.unwrap();
+        let quiet = stopped.elapsed();
+        assert!(quiet >= Duration::from_millis(2_900), "{quiet:?}");
+        within(callee.goaway_received()).await.unwrap();
+        caller.close(0, "moved");
+        callee.close(0, "moved");
+        let drained = within(draining).await.unwrap();
+        assert_eq!((drained.devices, drained.left), (4, 0), "{drained:?}");
+    })
+    .await;
+}
+
 /// Measurement, not run by default: `DEVICES` idle devices (2,000 unless
 /// set) and `CALLS` calls (20) at r1, which is drained towards r2 at
 /// `PER_SECOND` (1,000). Calls end at random within 3 s. Prints how long
@@ -458,28 +546,13 @@ async fn a_drain_ends_when_its_time_is_up() {
     run(async {
         let pki = Rc::new(Pki::new());
         let (r1, r2) = (relay(&pki, "r1"), relay(&pki, "r2"));
-        // A call at r1 that never ends.
+        // A call at r1 that never ends: its voice goes on.
         let caller = session(&pki, r1.address, "xx/acme/call/b", 1).await;
         let callee = session(&pki, r1.address, "xx/acme/call/a", 1).await;
-        let held = {
-            let callee = callee.clone();
-            spawn_local(async move {
-                callee
-                    .subscribe(ns("xx/acme/call/b"), b"talk".to_vec(), waiting())
-                    .await
-            })
-        };
-        until(|| r1.relay.stats().waiting == 1).await;
-        let _publication = within(caller.publish(
-            ns("xx/acme/call/b"),
-            b"talk".to_vec(),
-            5,
-            Parameters::default(),
-            vec![KeyValue::Int(0x3800, 7)],
-        ))
-        .await
-        .unwrap();
-        let _subscription = within(held).await.unwrap().unwrap();
+        let _call = call(&caller, &callee, &r1, "xx/acme/call/b").await;
+        let _speaking = speak(&caller, 5, Rc::new(Cell::new(false)));
+        let heard = listen(&callee);
+        until(|| !heard.borrow().is_empty()).await;
 
         let started = tokio::time::Instant::now();
         let drained = within(r1.relay.drain(Drain {

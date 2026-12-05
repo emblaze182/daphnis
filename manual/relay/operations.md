@@ -47,6 +47,13 @@ A relay takes a renewed certificate while it runs:
   closed once its call is over, at most `--longest-call` (4 hours)
   after.
 
+**What counts as a call,** here, in a drain and in the sessions in calls
+a relay reports to its directors: voice passing, that is object
+datagrams on one of the session's tracks, either way. A call is over 3 s
+after its last datagram. A session whose tracks only wait, or carry
+signals or pictures on streams, is idle, also when other sessions
+subscribe to them.
+
 With `--renew SECONDS`, the relay renews its own certificate over the
 relays once a third of its life has passed, and writes the new one to
 `--cert` and `--key`. A relay below renews through the relay above its
@@ -73,7 +80,7 @@ The location server works the same way with its own `--renew`,
   - new devices and idle ones are sent there by GOAWAY, to each relay
     named in turn, `--drain-pace` a second (1,000);
   - relays below move to another link if they have one;
-  - devices in a call go once the call is over;
+  - devices in a call (voice passing) go once the call is over;
   - after `--drain-within` (25 s, the director's answer included) the
     relay stops whatever is left.
 - **SIGTERM on a relay that does neither** stops it at once: every

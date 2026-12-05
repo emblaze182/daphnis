@@ -850,7 +850,30 @@ struct Track {
     /// How the track's uplink ended while the track was moving away from
     /// it: left to the move then, and acted on if the move is undone.
     left: Option<Left>,
+    /// While voice passes on the track: datagrams, not signals or
+    /// pictures on streams. A call is voice flowing, either way.
+    voice: Option<Voice>,
 }
+
+/// Voice on a track, as its datagrams are counted: the track carries a
+/// call until none has passed for `VOICE_QUIET`.
+struct Voice {
+    /// Datagrams passed on, wrapping.
+    heard: u32,
+    /// `heard` when last looked at, and when it was seen to change then.
+    seen: u32,
+    since: Instant,
+}
+
+/// How long a call lasts past its last voice datagram. Voice comes
+/// every 20 ms both ways for as long as a call runs, so a pause this long
+/// is no call, while a moment lost on a path or a track moved is still
+/// one.
+const VOICE_QUIET: Duration = Duration::from_secs(3);
+
+/// Tracks are looked at for voice that stopped at most this often, when
+/// somebody asks who is in a call.
+const VOICE_CHECK: Duration = Duration::from_millis(100);
 
 /// How a track's uplink ended while the track moved.
 enum Left {
@@ -1084,16 +1107,17 @@ impl Waiting {
 }
 
 /// What a session has on the tracks: the tracks it carries, as
-/// their source or a subscriber, and how many of them run live over it,
-/// either way: calls, as opposed to subscriptions that only wait.
+/// their source or a subscriber, and how many of them carry voice over
+/// it, either way: calls, as opposed to tracks that only wait or carry
+/// signals.
 #[derive(Default)]
 struct Load {
     tracks: HashSet<u64>,
     live: u32,
 }
 
-/// The sessions on one track: those it is carried over, and those it runs
-/// live over.
+/// The sessions on one track: those it is carried over, and those its
+/// voice passes over.
 #[derive(Default, PartialEq, Debug)]
 struct Footprint {
     carried: Vec<u64>,
@@ -1104,13 +1128,14 @@ impl Footprint {
     fn of(track: &Track) -> Footprint {
         let mut carried: Vec<u64> = track.source.into_iter().collect();
         let mut live = Vec::new();
-        if let Some((publisher, _)) = track.uplink {
+        let voice = track.voice.is_some();
+        if let Some((publisher, _)) = track.uplink.filter(|_| voice) {
             live.push(publisher);
             live.extend(track.source);
         }
         for subscriber in &track.subscribers {
             carried.push(subscriber.session_id);
-            if subscriber.live {
+            if subscriber.live && voice {
                 live.push(subscriber.session_id);
             }
         }
@@ -1127,7 +1152,7 @@ impl Footprint {
 #[derive(Default)]
 struct Ledger {
     sessions: HashMap<u64, Load>,
-    /// The sessions live tracks run over now: as many as the calls.
+    /// The sessions voice passes over now: as many as the calls.
     in_calls: HashSet<u64>,
 }
 
@@ -1204,6 +1229,10 @@ impl Ledger {
 struct Tracks {
     map: HashMap<u64, Track>,
     ledger: Ledger,
+    /// The tracks voice passes on, to find those it stopped on.
+    voiced: HashSet<u64>,
+    /// When they were last looked at.
+    voice_checked: Option<Instant>,
 }
 
 impl Tracks {
@@ -1229,6 +1258,7 @@ impl Tracks {
 
     fn remove(&mut self, id: &u64) -> Option<Track> {
         let track = self.map.remove(id)?;
+        self.voiced.remove(id);
         self.ledger
             .apply(*id, &Footprint::of(&track), &Footprint::default());
         self.verify();
@@ -1269,6 +1299,66 @@ impl Tracks {
             }
         }
         Some((track.take(uplink, at), track))
+    }
+
+    /// Voice began to pass on a track: it carries a call, over its
+    /// publisher, its source and its subscribers.
+    fn voice_began(&mut self, id: u64) {
+        let Some(track) = self.map.get_mut(&id) else {
+            return;
+        };
+        if track.voice.is_some() {
+            return;
+        }
+        let before = Footprint::of(track);
+        track.voice = Some(Voice {
+            heard: 0,
+            seen: 0,
+            since: Instant::now(),
+        });
+        let after = Footprint::of(track);
+        self.ledger.apply(id, &before, &after);
+        self.voiced.insert(id);
+        self.verify();
+    }
+
+    /// Ends the calls of the tracks no voice passed on for
+    /// `VOICE_QUIET`; looks at most every `VOICE_CHECK`, and only at the
+    /// tracks with voice.
+    fn voice_stopped(&mut self, now: Instant) {
+        if self
+            .voice_checked
+            .is_some_and(|at| now.saturating_duration_since(at) < VOICE_CHECK)
+        {
+            return;
+        }
+        self.voice_checked = Some(now);
+        let (map, ledger) = (&mut self.map, &mut self.ledger);
+        let mut ended = false;
+        self.voiced.retain(|id| {
+            let Some(track) = map.get_mut(id) else {
+                return false;
+            };
+            let Some(voice) = &mut track.voice else {
+                return false;
+            };
+            if voice.heard != voice.seen {
+                voice.seen = voice.heard;
+                voice.since = now;
+                return true;
+            }
+            if now.saturating_duration_since(voice.since) < VOICE_QUIET {
+                return true;
+            }
+            let before = Footprint::of(track);
+            track.voice = None;
+            ledger.apply(*id, &before, &Footprint::of(track));
+            ended = true;
+            false
+        });
+        if ended {
+            self.verify();
+        }
     }
 
     /// Raises the largest location the track has seen.
@@ -1409,6 +1499,7 @@ impl State {
                 moving: None,
                 retired: None,
                 left: None,
+                voice: None,
             },
         );
         id
@@ -2342,8 +2433,8 @@ impl Relay {
         let mut credit = 0.0;
         let mut sent = 0;
         // Devices in the order they are sent away, each taken once; one in
-        // a call waits aside until its call is over. A tick costs
-        // what it sends and the calls, not every device.
+        // a call, voice passing, waits aside until its call is over. A
+        // tick costs what it sends and the calls, not every device.
         let mut queue: std::collections::VecDeque<u64> =
             hub.devices.borrow().keys().copied().collect();
         let mut aside: Vec<u64> = Vec::new();
@@ -2498,6 +2589,14 @@ impl Hub {
         if track.largest < Some(at) {
             track.largest = Some(at);
         }
+        // Voice passes: one count, and the ledger only when it begins.
+        let began = match &mut track.voice {
+            Some(voice) => {
+                voice.heard = voice.heard.wrapping_add(1);
+                false
+            }
+            None => true,
+        };
         // Every subscriber knows the track by our ID, so one rewrite
         // serves them all.
         scratch.clear();
@@ -2513,6 +2612,22 @@ impl Hub {
                     Ok(()) => add(&self.datagrams_out, 1),
                     Err(_) => add(&self.datagrams_dropped, 1),
                 }
+            }
+        }
+        if began {
+            // A call began: a mobile relay wants its standby at once if
+            // it runs over its link.
+            let mut over: Vec<u64> = track
+                .subscribers
+                .iter()
+                .map(|subscriber| subscriber.session_id)
+                .collect();
+            over.push(session_id);
+            let id = found.expect("a track was found");
+            state.tracks.voice_began(id);
+            drop(state);
+            for session in over {
+                self.call_over(session);
             }
         }
         Ok(())
@@ -3403,8 +3518,8 @@ impl Hub {
         }
     }
 
-    /// A track went live over a session: if it is a mobile relay's active
-    /// link, its standby is wanted at once, not at the next sample.
+    /// Voice began to pass over a session: if it is a mobile relay's
+    /// active link, its standby is wanted at once, not at the next sample.
     fn call_over(&self, session_id: u64) {
         if self.hop_rules.borrow().on_demand.is_none() {
             return;
@@ -3417,8 +3532,9 @@ impl Hub {
         }
     }
 
-    /// Resolves once a session has carried no live track for a second
-    /// (`CALL_QUIET` checks), or at `until`.
+    /// Resolves once a session has carried no call for a second
+    /// (`CALL_QUIET` checks), no voice for `VOICE_QUIET` before that, or
+    /// at `until`.
     async fn call_ended(&self, session_id: u64, until: Instant) {
         let mut quiet = 0;
         while quiet < CALL_QUIET && Instant::now() < until {
@@ -3484,15 +3600,14 @@ impl Hub {
         first + span.mul_f64((x % 1_000_000) as f64 / 1_000_000.0)
     }
 
-    /// Whether live tracks run over a session, either way: calls, as
-    /// opposed to subscriptions that only wait.
+    /// Whether voice passes over a session, either way: calls, as
+    /// opposed to tracks that only wait or carry signals.
     fn calls_over(&self, session_id: u64) -> bool {
-        self.state.borrow().tracks.ledger.in_call(session_id)
+        let mut state = self.state.borrow_mut();
+        state.tracks.voice_stopped(Instant::now());
+        state.tracks.ledger.in_call(session_id)
     }
 
-    /// The sessions that live tracks run over now, either way: calls, as
-    /// opposed to subscriptions that only wait: from the ledger, as many
-    /// as the calls, whatever the number of tracks.
     /// The connections from below, grouped by network ([`Relay::network_times`]).
     fn network_times(
         &self,
@@ -3507,8 +3622,13 @@ impl Hub {
         director::times::group(connections, grouping)
     }
 
+    /// The sessions voice passes over now, either way: calls, as
+    /// opposed to tracks that only wait or carry signals: from the ledger,
+    /// as many as the calls, whatever the number of tracks.
     fn sessions_in_calls(&self) -> HashSet<u64> {
-        self.state.borrow().tracks.ledger.in_calls.clone()
+        let mut state = self.state.borrow_mut();
+        state.tracks.voice_stopped(Instant::now());
+        state.tracks.ledger.in_calls.clone()
     }
 
     /// A link was told GOAWAY by the relay above, which drains: if
@@ -3999,7 +4119,6 @@ impl Upstream {
         let uplink = (self.publisher_id, subscription.track_alias);
         self.hub
             .set_status(self.id, Status::Live(subscription.properties.clone()));
-        self.hub.call_over(self.publisher_id);
         tokio::select! {
             done = subscription.done() => {
                 let gone = went_away(&done, &publisher);
@@ -4681,9 +4800,10 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
 }
 
 /// How often a session waiting for its call to end, to be asked to
-/// reconnect, looks again; its call is over once it has had no live
-/// track for `CALL_QUIET` checks in a row (a second), not in a moment
-/// while the call's track is moved, as after a fault upstream.
+/// reconnect, looks again; its call is over once it has carried no call
+/// (no voice for `VOICE_QUIET`) for `CALL_QUIET` checks in a row (a
+/// second), not in a moment while the call's track is moved, as after a
+/// fault upstream.
 const CALL_CHECK: Duration = Duration::from_millis(200);
 const CALL_QUIET: u32 = 5;
 
@@ -4694,7 +4814,8 @@ const CALL_QUIET: u32 = 5;
 /// asked at random over the time the old one has left, so the sessions of
 /// a relay do not all come back at once. Each is asked no later than
 /// `expiry_margin` before the end. A device or server in a call is asked
-/// once the call is over, a second without a live track; a relay below at its time, as it moves its
+/// once the call is over, a second after its voice stopped for
+/// `VOICE_QUIET`; a relay below at its time, as it moves its
 /// tracks make before break. One that stays is closed: a device or server
 /// after the GOAWAY timeout, any session when the certificate ends.
 async fn wind_down(hub: Rc<Hub>, session_id: u64, session: Session, relay_below: bool) {
@@ -5276,7 +5397,6 @@ async fn subscribe(
         return;
     };
     hub.set_live(track_id, session_id);
-    hub.call_over(session_id);
 
     let end = tokio::select! {
         end = responder.ended() => Ending::Peer(end),
@@ -5582,7 +5702,6 @@ async fn offer(
     let Some(mut publication) = publication else {
         return;
     };
-    hub.call_over(target.session_id);
     // Gone here meanwhile, or the session gets it another way already:
     // not ended by its publisher, so not TRACK_ENDED.
     let Some(mut status) = joined else {
@@ -7187,7 +7306,7 @@ mod tests {
     /// Measurement, not run by default: the scans a drain and a hop make on
     /// timers, at a core relay where every idle device is a waiting
     /// track. `TRACKS` tracks, each with one device subscribed and waiting,
-    /// `IN_CALLS` of them live; every subscriber shares one real session, as
+    /// `IN_CALLS` of them live with voice; every subscriber shares one real session, as
     /// the scans look only at session numbers. Times one drain tick (the
     /// sessions in calls, then the pick of devices to send away, early in
     /// the drain and late), and one `carries` and `calls_over` of a session
@@ -7287,6 +7406,11 @@ mod tests {
                         streams: Rc::new(Cell::new(0)),
                         evicted: Rc::new(Notify::new()),
                     });
+                    drop(entry);
+                    // A call: voice passes on its track.
+                    if live {
+                        state.tracks.voice_began(id);
+                    }
                     devices.insert(device, session.clone());
                 }
             }

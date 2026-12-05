@@ -117,7 +117,8 @@
 //! devices and idle ones are sent there by GOAWAY, to each relay named in
 //! turn, `--drain-pace` a second (1,000
 //! by default), relays below hop to another link if they have one, and
-//! devices in a call go once it is over; after `--drain-within` seconds
+//! devices in a call (voice datagrams passing on one of their tracks,
+//! either way, within 3 s) go once it is over; after `--drain-within` seconds
 //! (25 by default, under Kubernetes' default grace period of 30) it stops
 //! whatever is left. Set the pod's grace period above it, as long as the
 //! longest call worth waiting for. Without either, SIGTERM stops the

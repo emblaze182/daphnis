@@ -78,7 +78,8 @@ pub struct State {
     pub cores: u8,
     /// Sessions on this core now.
     pub sessions: u64,
-    /// Of those, the sessions in a call.
+    /// Of those, the sessions in a call: voice datagrams passing on one
+    /// of their tracks, either way.
     pub in_calls: u64,
     /// The core's `--max-sessions`, if it has one.
     pub max_sessions: Option<u64>,
