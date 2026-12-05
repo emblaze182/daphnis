@@ -207,10 +207,13 @@ pub fn cores_of(options: &[SetupOption]) -> Option<u64> {
     })
 }
 
+/// How a relay's own line in the location table starts.
+pub(crate) const RELAY_ENTRY: &[u8] = b"relay:";
+
 /// The name under which a relay below another stands in the location
 /// table, apart from device names.
 pub fn relay_entry(relay: &[u8]) -> Vec<u8> {
-    let mut entry = b"relay:".to_vec();
+    let mut entry = RELAY_ENTRY.to_vec();
     entry.extend_from_slice(relay);
     entry
 }

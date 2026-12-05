@@ -133,6 +133,22 @@
 //!   later too, and subscribers below are given a grace before it is
 //!   looked for again. A track we get from a peer or the relay above,
 //!   published or announced below us now, moves there make before break.
+//!   A relay below that moves to another link asks there for each track
+//!   it gets, waiting where its subscribers wait.
+//!
+//! - **Sending after a device:** at a core relay with a locator, a track
+//!   published into the namespace of a device that is not its publisher
+//!   also goes to the core relay where the location service has the
+//!   device, and is offered there again until taken, as the device may
+//!   ask for it later. Then a lookup waits until the device is reached
+//!   elsewhere, as when it moves or its relay below moves to another
+//!   core relay, and the track is offered at the new place the same way;
+//!   the old place lets it go once the device's session there ends. A
+//!   device moving make before break so hears it on both sessions for a
+//!   moment. A refusal for any reason but that nobody listens settles it:
+//!   the place has the track already. Not followed: a device's own
+//!   tracks, and what comes over the link the device is reached through,
+//!   which the relay below delivers itself.
 //!
 //! - **Being found on the local network:** a named relay may
 //!   answer devices that ask for local relays by multicast
@@ -740,6 +756,10 @@ pub struct Stats {
     /// Tracks taken over from a peer core relay or the relay above by a
     /// PUBLISH below: the device moved here.
     pub taken_over: u64,
+    /// Tracks sent after a device offered again at its core relay: it
+    /// moved there, or had not asked for the track yet. One that keeps
+    /// rising is a track nobody there takes.
+    pub offered_after: u64,
     /// Questions of devices looking for local relays, and the
     /// answers sent; questions refused were too short, malformed, or over
     /// their sender's limit.
@@ -996,6 +1016,10 @@ struct Target {
     forward: bool,
     blocked: mpsc::Sender<TrackName>,
     grants: Option<GrantsWatch>,
+    /// For one that waits to know: told true if the session took the
+    /// track, or refused it for any reason but that nobody listens there
+    /// (as when it has the track already, from us over another link).
+    answered: Option<oneshot::Sender<bool>>,
 }
 
 /// A device's grants, as they change with the rules.
@@ -1568,6 +1592,7 @@ impl State {
                 forward: watcher.forward,
                 blocked: watcher.blocked.clone(),
                 grants: watcher.grants.clone(),
+                answered: None,
             })
             .collect()
     }
@@ -1829,6 +1854,7 @@ struct Hub {
     duplicates_dropped: Cell<u64>,
     rerouted: Cell<u64>,
     taken_over: Cell<u64>,
+    offered_after: Cell<u64>,
     /// Questions and answers of devices looking for local relays.
     discovery: Rc<discovery::Counters>,
     /// Set once the relay shuts down.
@@ -1892,6 +1918,9 @@ struct Hub {
     /// Verified devices' sessions, by session: a device that moves make
     /// before break has two for a moment, siblings as a relay's links are.
     device_names: RefCell<Names<Rc<Namespace>>>,
+    /// Every device session's own namespace, verified or only named:
+    /// what it publishes there is its own and follows no one.
+    own_names: RefCell<HashMap<u64, Namespace>>,
     /// Older sessions left behind by devices that moved.
     devices_moved: Cell<u64>,
 }
@@ -2604,6 +2633,7 @@ impl Relay {
             duplicates_dropped: hub.duplicates_dropped.get(),
             rerouted: hub.rerouted.get(),
             taken_over: hub.taken_over.get(),
+            offered_after: hub.offered_after.get(),
             discovery_questions: hub.discovery.questions.get(),
             discovery_answers: hub.discovery.answers.get(),
             discovery_refused: hub.discovery.refused.get(),
@@ -3806,7 +3836,7 @@ impl Hub {
             }
             let (done, receiver) = oneshot::channel();
             switched.push(receiver);
-            spawn_local(relink(self.clone(), id, to.clone(), done));
+            spawn_local(relink(self.clone(), id, to.clone(), track.wait, done));
         }
         switched
     }
@@ -3916,6 +3946,7 @@ impl Hub {
                 forward: true,
                 blocked: mpsc::channel(1).0,
                 grants: None,
+                answered: None,
             };
             self.offer(id, &properties, vec![target]);
         }
@@ -4049,18 +4080,31 @@ impl Move {
 
 /// Moves a live track to the session `to`: subscribes there, switches at
 /// the first object, then drops the old subscription.
-async fn relink(hub: Rc<Hub>, id: u64, to: (u64, Session), switched: oneshot::Sender<()>) {
+async fn relink(
+    hub: Rc<Hub>,
+    id: u64,
+    to: (u64, Session),
+    wait: Option<Duration>,
+    switched: oneshot::Sender<()>,
+) {
     hub.settled(id).await;
     let Some(moving) = hub.begin_move(id) else {
         return;
     };
+    // A track whose subscribers wait is asked to wait over the new link
+    // too, as over the old one: one sent after a device there is not
+    // there yet, while its sender follows. No longer than an answer is
+    // waited for: the old uplink carries meanwhile.
+    let parameters = Parameters {
+        rendezvous_timeout: wait.map(|wait| {
+            let wait = wait.min(UPSTREAM_TIMEOUT);
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+        }),
+        ..Parameters::default()
+    };
     let subscribing = tokio::time::timeout(
         UPSTREAM_TIMEOUT,
-        to.1.subscribe(
-            moving.name.0.clone(),
-            moving.name.1.clone(),
-            Parameters::default(),
-        ),
+        to.1.subscribe(moving.name.0.clone(), moving.name.1.clone(), parameters),
     );
     let answer = tokio::select! {
         answer = subscribing => answer,
@@ -5071,6 +5115,12 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
         Who::Device(device) => Some((device.name, device.connect_count)),
         _ => None,
     };
+    if let Some(own) = claimed
+        .as_ref()
+        .and_then(|(name, _)| moqt_location::device_namespace(name))
+    {
+        hub.own_names.borrow_mut().insert(session_id, own);
+    }
     let grants = scope
         .clone()
         .map(|name| {
@@ -5132,6 +5182,7 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
     hub.reach_below.borrow_mut().remove(&session_id);
     hub.devices.borrow_mut().remove(&session_id);
     hub.device_names.borrow_mut().remove(session_id);
+    hub.own_names.borrow_mut().remove(&session_id);
     hub.relays_below.borrow_mut().remove(&session_id);
     // Each request's task removes what it registered once it sees the
     // session end.
@@ -5809,6 +5860,238 @@ enum Ending {
 
 /// Resolves once the track is over for its subscribers: ended by its
 /// publisher, or gone with it.
+/// A device a track published here is sent after: its name, where it
+/// is reached, and the session to the peer core relay there, unless that
+/// is here.
+struct Following {
+    device: Vec<u8>,
+    place: Place,
+    peer: Option<(u64, Session)>,
+}
+
+/// Where a device is reached: the core relay at the top of its chain, and
+/// that relay's core on a server with a relay per core.
+type Place = (String, Option<u8>);
+
+/// How long a lookup that follows a device waits before it is asked
+/// again; a device that moves answers it at once.
+const FOLLOW_WAIT: Duration = Duration::from_secs(10);
+
+impl Hub {
+    /// This core relay as the location service names a place.
+    fn own_place(&self) -> Option<Place> {
+        let name = self.locations.as_ref()?.name.clone();
+        let core = self
+            .register
+            .borrow()
+            .as_ref()
+            .map(cores::CoreRegister::core);
+        Some((name, core))
+    }
+
+    /// Where a PUBLISH into `namespace` from `session_id` is sent besides
+    /// the sessions here, at a core relay that finds devices: after the
+    /// device of the namespace, from where it is reached now. None for the
+    /// device itself, for a device reached through the publisher's own
+    /// link (the relay below delivers there, and its devices' own tracks
+    /// come that way), for a device found nowhere, and for one at a relay
+    /// that is no peer.
+    async fn where_to_send(
+        self: &Rc<Self>,
+        session_id: u64,
+        namespace: &Namespace,
+    ) -> Option<Following> {
+        let locator = self.locator.borrow().clone()?;
+        let own = self.own_place()?;
+        let mine = self
+            .own_names
+            .borrow()
+            .get(&session_id)
+            .is_some_and(|name| name.is_prefix_of(namespace));
+        if mine {
+            return None;
+        }
+        let device = namespace.fields().join(&b'/');
+        let through = self
+            .locations
+            .as_ref()
+            .and_then(|locations| locations.feed.reached_through(&device));
+        if let Some(through) = through {
+            if through == session_id || self.siblings(session_id).contains(&through) {
+                return None;
+            }
+            return Some(Following {
+                device,
+                place: own,
+                peer: None,
+            });
+        }
+        let answer = locator.lookups.lookup(&device, Duration::ZERO).await;
+        let Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) = answer else {
+            return None;
+        };
+        let place = (relay, core);
+        if place == own {
+            return Some(Following {
+                device,
+                place,
+                peer: None,
+            });
+        }
+        if !locator.peers.contains_key(&place.0) {
+            return None;
+        }
+        let peer = self
+            .peer(&locator, &place.0, place.1, Some(own.0.clone()))
+            .await?;
+        Some(Following {
+            device,
+            place,
+            peer: Some(peer),
+        })
+    }
+
+    /// Offers a live track to the peer core relay at `place`, and waits
+    /// for its answer: whether it takes the track, or has it already.
+    async fn offer_to_peer(
+        self: &Rc<Self>,
+        locator: &Locator,
+        track_id: u64,
+        place: &Place,
+    ) -> bool {
+        if !locator.peers.contains_key(&place.0) {
+            return false;
+        }
+        let own = self
+            .locations
+            .as_ref()
+            .map(|locations| locations.name.clone());
+        let Some((peer_id, peer)) = self.peer(locator, &place.0, place.1, own).await else {
+            return false;
+        };
+        let properties = {
+            let state = self.state.borrow();
+            let Some(track) = state.tracks.get(&track_id) else {
+                return false;
+            };
+            if track.subscribers.iter().any(|s| s.session_id == peer_id) {
+                return true;
+            }
+            let live = match &*track.status.borrow() {
+                Status::Live(properties) => properties.clone(),
+                _ => return false,
+            };
+            live
+        };
+        let (answered, answer) = oneshot::channel();
+        let target = Target {
+            session_id: peer_id,
+            session: peer,
+            forward: true,
+            blocked: mpsc::channel(1).0,
+            grants: None,
+            answered: Some(answered),
+        };
+        self.offer(track_id, &properties, vec![target]);
+        answer.await.unwrap_or(false)
+    }
+
+    /// Whether a session subscribes to a track.
+    fn subscribes(&self, track_id: u64, session_id: u64) -> bool {
+        let state = self.state.borrow();
+        state.tracks.get(&track_id).is_some_and(|track| {
+            track
+                .subscribers
+                .iter()
+                .any(|subscriber| subscriber.session_id == session_id)
+        })
+    }
+}
+
+/// Sends a track published here into a device's namespace after the
+/// device, for as long as the track lasts. Where the device is reached,
+/// the track is offered until taken there, again after 50 ms doubling to
+/// 1 s while the device has not asked for it; `placed` is the answer to
+/// the first offer. Taken, a lookup waits for the device to be reached
+/// elsewhere, as when it moves or its relay below moves, and the track is
+/// offered there. The place before lets it go once the device's session
+/// there ends; a device that comes here takes it as any subscriber does.
+async fn follow_device(
+    hub: Rc<Hub>,
+    track_id: u64,
+    device: Vec<u8>,
+    mut place: Place,
+    placed: Option<oneshot::Receiver<bool>>,
+) {
+    let Some(locator) = hub.locator.borrow().clone() else {
+        return;
+    };
+    let status = hub
+        .state
+        .borrow()
+        .tracks
+        .get(&track_id)
+        .map(|track| track.status.subscribe());
+    let Some(mut status) = status else {
+        return;
+    };
+    let mut taken = match placed {
+        Some(answer) => tokio::select! {
+            taken = answer => taken.unwrap_or(true),
+            _ = track_over(&mut status) => return,
+        },
+        None => true,
+    };
+    let mut wait = ASK_AGAIN;
+    loop {
+        if !taken {
+            taken = hub.own_place().as_ref() == Some(&place) || {
+                add(&hub.offered_after, 1);
+                hub.offer_to_peer(&locator, track_id, &place).await
+            };
+        }
+        // Taken, the lookup waits long for a move; not yet, it looks
+        // again soon, and the track is offered again.
+        let lasting = if taken { FOLLOW_WAIT } else { wait };
+        let asking = locator
+            .lookups
+            .lookup_away(&device, lasting, (&place.0, place.1));
+        let answer = tokio::select! {
+            answer = asking => answer,
+            _ = track_over(&mut status) => return,
+        };
+        match answer {
+            Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) => {
+                let found = (relay, core);
+                if found != place {
+                    place = found;
+                    taken = false;
+                    wait = ASK_AGAIN;
+                } else if !taken {
+                    wait = (wait * 2).min(ASK_AGAIN_MAX);
+                }
+            }
+            // Nowhere, or no answer: asked again after a wait.
+            _ => {
+                if paused(&mut status, &mut wait).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Waits `wait`, then doubles it up to `ASK_AGAIN_MAX`. True if the track
+/// ended meanwhile.
+async fn paused(status: &mut watch::Receiver<Status>, wait: &mut Duration) -> bool {
+    let over = tokio::select! {
+        () = tokio::time::sleep(*wait) => false,
+        _ = track_over(status) => true,
+    };
+    *wait = (*wait * 2).min(ASK_AGAIN_MAX);
+    over
+}
+
 async fn track_over(status: &mut watch::Receiver<Status>) -> Ending {
     let over = status
         .wait_for(|status| matches!(status, Status::Ended | Status::Failed(_) | Status::Gone))
@@ -5888,9 +6171,19 @@ async fn publish(
         return take_over_publish(hub, id, uplink, session, request).await;
     }
 
+    // Into the namespace of a device other than the publisher: also to
+    // the core relay where the device is, and after it when it moves.
+    let following = if below {
+        hub.where_to_send(session_id, namespace).await
+    } else {
+        None
+    };
+
     // The track is ours to fill if subscribers wait for it, or if it is
     // new and somebody asked for the tracks of its namespace.
     let above = hub.upstream_for(session_id);
+    // The device's core relay's answer to our first offer there.
+    let mut placed = None;
     let started = {
         let mut state = hub.state.borrow_mut();
         let known = state.by_name.get(&key).copied();
@@ -5928,14 +6221,28 @@ async fn publish(
                 let mut track = state.tracks.get_mut(&id).expect("found or just added");
                 // The relay above is offered the track like a session that
                 // asked for tracks, unless it subscribes to it already.
-                if let Some((above_id, above)) = &above {
-                    if !track.subscribers.iter().any(|s| s.session_id == *above_id) {
+                // So is the device's core relay, for a track sent after
+                // a device.
+                let to_device = following
+                    .as_ref()
+                    .and_then(|following| following.peer.as_ref())
+                    .map(|route| {
+                        let (answered, answer) = oneshot::channel();
+                        placed = Some(answer);
+                        (route, Some(answered))
+                    });
+                let routes = above.iter().map(|route| (route, None)).chain(to_device);
+                for ((route_id, route), answered) in routes {
+                    // Already a subscriber: the answer dropped counts as
+                    // taken.
+                    if !track.subscribers.iter().any(|s| s.session_id == *route_id) {
                         targets.push(Target {
-                            session_id: *above_id,
-                            session: above.clone(),
+                            session_id: *route_id,
+                            session: route.clone(),
                             forward: true,
                             blocked: mpsc::channel(1).0,
                             grants: None,
+                            answered,
                         });
                     }
                 }
@@ -5998,6 +6305,15 @@ async fn publish(
         let gone = session.connection().close_reason().is_some();
         return hub.source_ended(track_id, uplink, gone);
     };
+    if let Some(following) = following {
+        spawn_local(follow_device(
+            hub.clone(),
+            track_id,
+            following.device,
+            following.place,
+            placed,
+        ));
+    }
     tokio::select! {
         done = subscription.done() => {
             let gone = went_away(&done, &session);
@@ -6039,9 +6355,16 @@ async fn offer(
         parameters,
         properties,
     );
+    let mut refused_settled = false;
     let publication = match tokio::time::timeout(UPSTREAM_TIMEOUT, publishing).await {
         Ok(Ok(publication)) => Some(publication),
-        Ok(Err(_)) => None,
+        Ok(Err(error)) => {
+            refused_settled = !matches!(
+                &error,
+                Error::Refused(refused) if refused.code == request_error::UNINTERESTED
+            );
+            None
+        }
         Err(_) => {
             // No stream to send it on, or no answer: the session can
             // subscribe by itself (6.1).
@@ -6060,6 +6383,12 @@ async fn offer(
         evicted: evicted.clone(),
     });
     let joined = hub.offer_answered(track_id, accepted);
+    if let Some(answered) = target.answered {
+        let took = joined.is_some()
+            || publication.is_some() && hub.subscribes(track_id, target.session_id)
+            || refused_settled;
+        let _ = answered.send(took);
+    }
     let Some(mut publication) = publication else {
         return;
     };
@@ -6197,6 +6526,7 @@ async fn watch_tracks(
             forward,
             blocked: blocked_tx.clone(),
             grants: guard.grants.clone(),
+            answered: None,
         };
         hub.offer(track_id, &properties, vec![target]);
     }

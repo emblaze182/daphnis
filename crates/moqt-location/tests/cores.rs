@@ -126,8 +126,8 @@ fn found(local: Option<&str>, connect_count: u64, core: u8) -> Answer {
 }
 
 #[test]
-fn the_lookup_protocol_is_the_second_version() {
-    assert!(lookup::alpn().ends_with(b"-lookup-2"));
+fn the_lookup_protocol_is_the_third_version() {
+    assert!(lookup::alpn().ends_with(b"-lookup-3"));
 }
 
 #[tokio::test]

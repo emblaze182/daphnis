@@ -13,8 +13,11 @@
   line per link up. With several cores, one line per core,
   `core N: Stats{…}`. The figures include sessions, tracks, waiting
   subscriptions, datagrams and streams in, out and dropped, sessions
-  sent elsewhere, devices verified, replaced and refused, and fetches.
-  Datagrams or streams dropped that keep rising are worth a look.
+  sent elsewhere, devices verified, replaced and refused, fetches, and
+  tracks offered again at a device's core relay (`offered_after`).
+  Datagrams or streams dropped that keep rising are worth a look; so is
+  `offered_after` rising by one a second: a track sent to a device that
+  does not ask for it.
 - When a file changes: the new count, or why the change was not taken
   (`rules not changed: …`).
 - At the end: `moqt-relay stopped`.
@@ -135,4 +138,5 @@ second. At 1,000 a second the relays that take the devices keep up; at
 | `--upstream: not yet with --cores above 1` | A relay below runs on one core |
 | A device below is not found from another core relay | The relay below does not serve that name in its certificate, or the core relay has no `--lookup` or no `--peer` for the relay the device is at |
 | A server that asks for tracks by prefix hears the devices of some core relays only | Its core relay has no `--peer` for the others |
+| No device is found elsewhere after an update | Core relays and location servers speak different versions of the lookup protocol (now `NETWORK-lookup-3`): update both |
 | Firmware fetches are slow while many devices update | Add `--cache fw/**` so the relay keeps the image, and check `--fetch-streams` |

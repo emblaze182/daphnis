@@ -9,7 +9,13 @@
 //! device appears, while others are answered at once.
 //!
 //! A lookup is its number, how long to wait in milliseconds (0: answer at
-//! once) and the device's name; numbers as QUIC variable-length integers.
+//! once), the device's name, and a place to be away from: a relay's name
+//! (empty for none) and its core one plus its number (0: none); numbers as
+//! QUIC variable-length integers. Without a place, a device found nowhere
+//! is waited for. With one, the lookup is answered once the device is
+//! reached somewhere else, as when it moves or its relay moves below
+//! another, and at the end of the wait with where it is then: an asker
+//! that sends a device's tracks there follows it so.
 //! An answer is the number, a status, and for a device found its connect
 //! count, the relay where others reach it (the top of its chain),
 //! its own relay when that is a different one (empty otherwise), and the
@@ -39,10 +45,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The protocol name of lookups (ALPN): `<network>-lookup-2`. The second
-/// version adds the device's core to an answer.
+/// The protocol name of lookups (ALPN): `<network>-lookup-3`. The second
+/// version added the device's core to an answer, the third the place to
+/// be away from to a lookup.
 pub fn alpn() -> Vec<u8> {
-    device_auth::alpn("lookup-2")
+    device_auth::alpn("lookup-3")
 }
 /// The longest device name looked up.
 pub const MAX_DEVICE: usize = 4096;
@@ -201,19 +208,35 @@ fn client_config_with(
     Ok(config)
 }
 
+/// A place a device is reached at: the relay at the top of its chain,
+/// and that relay's core on a relay server with a relay per core.
+pub type Place<'a> = (&'a str, Option<u8>);
+
 /// Appends one lookup.
-pub fn put_lookup(out: &mut Vec<u8>, id: u64, wait: Duration, device: &[u8]) {
+pub fn put_lookup(
+    out: &mut Vec<u8>,
+    id: u64,
+    wait: Duration,
+    device: &[u8],
+    away_from: Option<Place<'_>>,
+) {
     varint::put(out, id);
     varint::put(out, u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
     varint::put(out, device.len() as u64);
     out.extend_from_slice(device);
+    let (relay, core) = away_from.unwrap_or(("", None));
+    varint::put(out, relay.len() as u64);
+    out.extend_from_slice(relay.as_bytes());
+    varint::put(out, core.map_or(0, |core| u64::from(core) + 1));
 }
 
-/// One lookup read: its number, wait and device, and the bytes used.
+/// One lookup read: its number, wait, device and place to be away from,
+/// and the bytes used.
 struct Lookup<'a> {
     id: u64,
     wait: Duration,
     device: &'a [u8],
+    away_from: Option<Place<'a>>,
     length: usize,
 }
 
@@ -235,11 +258,34 @@ fn read_lookup(input: &[u8]) -> Result<Option<Lookup<'_>>, ()> {
     let Some(device) = input[at..].get(..length) else {
         return Ok(None);
     };
+    at += length;
+    let Some((relay_length, used)) = varint::get(&input[at..]) else {
+        return Ok(None);
+    };
+    at += used;
+    let relay_length = usize::try_from(relay_length).map_err(|_| ())?;
+    if relay_length > MAX_DEVICE {
+        return Err(());
+    }
+    let Some(relay) = input[at..].get(..relay_length) else {
+        return Ok(None);
+    };
+    at += relay_length;
+    let Some((core, used)) = varint::get(&input[at..]) else {
+        return Ok(None);
+    };
+    at += used;
+    let relay = std::str::from_utf8(relay).map_err(|_| ())?;
+    let core = match core {
+        0 => None,
+        plus_one => Some(u8::try_from(plus_one - 1).map_err(|_| ())?),
+    };
     Ok(Some(Lookup {
         id,
         wait: Duration::from_millis(wait),
         device,
-        length: at + length,
+        away_from: (!relay.is_empty()).then_some((relay, core)),
+        length: at,
     }))
 }
 
@@ -418,7 +464,13 @@ impl LocationServer {
                 };
                 used += lookup.length;
                 let located = self.locate(lookup.device);
-                if located.is_some() || lookup.wait.is_zero() {
+                let answered = match lookup.away_from {
+                    None => located.is_some(),
+                    Some(from) => located
+                        .as_ref()
+                        .is_some_and(|located| (&*located.relay, located.core) != from),
+                };
+                if answered || lookup.wait.is_zero() {
                     put_answer(&mut output, lookup.id, &answer_of(located));
                 } else if waiting.get() >= max_waiting {
                     put_answer(&mut output, lookup.id, &Answer::Busy);
@@ -427,14 +479,24 @@ impl LocationServer {
                     let (server, waiting, answers) =
                         (self.clone(), waiting.clone(), answers.clone());
                     let (id, wait, device) = (lookup.id, lookup.wait, lookup.device.to_vec());
+                    let away_from = lookup
+                        .away_from
+                        .map(|(relay, core)| (relay.to_string(), core));
                     if waits.len() >= 64 && waits.len().is_power_of_two() {
                         waits.retain(|wait| !wait.is_finished());
                     }
                     waits.push(tokio::task::spawn_local(async move {
                         // Counted down however it ends, answered or not.
                         let _counted = Countdown(waiting);
-                        let found = server.wait_for(&device, wait).await;
-                        let located = found.and_then(|_| server.locate(&device));
+                        let located = match &away_from {
+                            Some((relay, core)) => {
+                                server.wait_away(&device, (relay, *core), wait).await
+                            }
+                            None => {
+                                let found = server.wait_for(&device, wait).await;
+                                found.and_then(|_| server.locate(&device))
+                            }
+                        };
                         let mut answer = Vec::new();
                         put_answer(&mut answer, id, &answer_of(located));
                         let _ = answers.send(answer);
@@ -550,12 +612,37 @@ impl LookupClient {
     /// time limit ends as unavailable, and the link is given up, so the
     /// next lookup connects anew.
     pub async fn lookup(&self, device: &[u8], wait: Duration) -> Result<Answer, LookupError> {
-        if device.len() > MAX_DEVICE {
+        self.ask(device, wait, None).await
+    }
+
+    /// Where the device is reached once that is no longer `from`, waiting
+    /// up to `wait`; at its end, where it is reached then. As
+    /// [`LookupClient::lookup`] otherwise.
+    pub async fn lookup_away(
+        &self,
+        device: &[u8],
+        wait: Duration,
+        from: Place<'_>,
+    ) -> Result<Answer, LookupError> {
+        if from.0.is_empty() {
+            return self.lookup(device, Duration::ZERO).await;
+        }
+        self.ask(device, wait, Some(from)).await
+    }
+
+    async fn ask(
+        &self,
+        device: &[u8],
+        wait: Duration,
+        away_from: Option<Place<'_>>,
+    ) -> Result<Answer, LookupError> {
+        let too_long = |text: &[u8]| text.len() > MAX_DEVICE;
+        if too_long(device) || away_from.is_some_and(|(relay, _)| too_long(relay.as_bytes())) {
             return Err(LookupError::TooLong);
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut request = Vec::with_capacity(device.len() + 16);
-        put_lookup(&mut request, id, wait, device);
+        let mut request = Vec::with_capacity(device.len() + 32);
+        put_lookup(&mut request, id, wait, device, away_from);
         let link = self.link().await?;
         let (sender, answer) = oneshot::channel();
         link.waiters
@@ -717,15 +804,29 @@ mod tests {
     #[test]
     fn lookups_and_answers_read_back_in_pieces() {
         let mut bytes = Vec::new();
-        put_lookup(&mut bytes, 7, Duration::from_millis(1500), b"xx/acme/4711");
-        put_lookup(&mut bytes, 8, Duration::ZERO, b"x");
+        put_lookup(
+            &mut bytes,
+            7,
+            Duration::from_millis(1500),
+            b"xx/acme/4711",
+            Some(("c2", Some(3))),
+        );
+        put_lookup(&mut bytes, 8, Duration::ZERO, b"x", None);
         let first = read_lookup(&bytes).unwrap().unwrap();
         assert_eq!(
-            (first.id, first.wait, first.device),
-            (7, Duration::from_millis(1500), b"xx/acme/4711".as_slice())
+            (first.id, first.wait, first.device, first.away_from),
+            (
+                7,
+                Duration::from_millis(1500),
+                b"xx/acme/4711".as_slice(),
+                Some(("c2", Some(3)))
+            )
         );
         let second = read_lookup(&bytes[first.length..]).unwrap().unwrap();
-        assert_eq!((second.id, second.device), (8, b"x".as_slice()));
+        assert_eq!(
+            (second.id, second.device, second.away_from),
+            (8, b"x".as_slice(), None)
+        );
         for cut in 0..first.length {
             assert!(matches!(read_lookup(&bytes[..cut]), Ok(None)));
         }
@@ -754,7 +855,11 @@ mod tests {
     #[test]
     fn a_name_too_long_is_refused() {
         let mut bytes = Vec::new();
-        put_lookup(&mut bytes, 1, Duration::ZERO, &[b'a'; MAX_DEVICE + 1]);
+        put_lookup(&mut bytes, 1, Duration::ZERO, &[b'a'; MAX_DEVICE + 1], None);
+        assert!(read_lookup(&bytes).is_err());
+        let mut bytes = Vec::new();
+        let relay = "r".repeat(MAX_DEVICE + 1);
+        put_lookup(&mut bytes, 1, Duration::ZERO, b"x", Some((&relay, None)));
         assert!(read_lookup(&bytes).is_err());
     }
 }

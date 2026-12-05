@@ -130,6 +130,16 @@ impl Feed {
         self.state.borrow().devices.contains_key(device)
     }
 
+    /// The session a device here or below is reached through: its own
+    /// session here, or the link of the relay below that reported it.
+    pub fn reached_through(&self, device: &[u8]) -> Option<u64> {
+        let state = self.state.borrow();
+        Some(match &state.devices.get(device)?.source {
+            Source::Own(session) => *session,
+            Source::Below { child, .. } => *child,
+        })
+    }
+
     /// Calls `departure` with each device that leaves this relay and all
     /// below it: not for one that only moved from one relay below to
     /// another, nor for an older session of a device whose newer session

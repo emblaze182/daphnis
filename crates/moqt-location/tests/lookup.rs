@@ -163,6 +163,28 @@ async fn a_waiting_lookup_is_answered_when_the_device_arrives_or_gives_up() {
 }
 
 #[tokio::test]
+async fn a_lookup_away_from_where_the_device_is_waits_and_ends_with_it_there() {
+    run(async {
+        let setup = setup(100, Vec::new()).await;
+        setup.feed.arrived(b"xx/acme/4711", 3, 1);
+        until(|| setup.server.lookup(b"xx/acme/4711").is_some()).await;
+        // Away from another relay: answered at once.
+        let elsewhere = setup.asker.lookup_away(b"xx/acme/4711", WAIT, ("r0", None));
+        assert_eq!(within(elsewhere).await, Ok(found(3)));
+        // Away from where it is: it waits, then says where it is.
+        let asker = setup.asker.clone();
+        let waiting = spawn_local(async move {
+            let wait = Duration::from_millis(300);
+            asker.lookup_away(b"xx/acme/4711", wait, ("r1", None)).await
+        });
+        until(|| setup.server.waiting() == 1).await;
+        assert_eq!(within(waiting).await.unwrap(), Ok(found(3)));
+        assert_eq!(setup.server.waiting(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn waiting_lookups_beyond_the_limit_are_answered_busy() {
     run(async {
         let setup = setup(2, Vec::new()).await;

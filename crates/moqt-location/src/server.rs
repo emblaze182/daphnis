@@ -23,8 +23,13 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 struct Inner {
     directory: RefCell<Directory>,
-    /// Lookups waiting for a device to appear.
-    waiting: RefCell<crate::NameMap<Vec<u8>, Vec<oneshot::Sender<Found>>>>,
+    /// Lookups waiting for a device to appear, or to be reached away from
+    /// where it was: woken by any change of the device's line, and those
+    /// waiting for it elsewhere by any change of a relay's own line too,
+    /// as a relay that moves takes its devices along.
+    waiting: RefCell<crate::NameMap<Vec<u8>, Vec<Waiter>>>,
+    /// How many of them wait for a device elsewhere.
+    away: Cell<usize>,
     /// For each relay, the session whose track counts now. A relay that
     /// reconnects before its old session is seen to end must not lose its
     /// devices when the old one ends.
@@ -44,6 +49,13 @@ struct Inner {
     closed_at_expiry: Cell<u64>,
     /// Relays' pushes that moved when asked, in time.
     moved: Cell<u64>,
+}
+
+/// A lookup that waits: woken to look again.
+struct Waiter {
+    /// It waits for the device to be reached elsewhere.
+    away: bool,
+    wake: oneshot::Sender<()>,
 }
 
 /// How long a relay told GOAWAY may take to move before it is closed.
@@ -277,24 +289,60 @@ impl LocationServer {
     /// Where the device is, waiting up to `timeout` for it to appear if it
     /// is nowhere now. No polling: the device's arrival answers.
     pub async fn wait_for(&self, device: &[u8], timeout: Duration) -> Option<Found> {
-        if let Some(found) = self.lookup(device) {
-            return Some(found);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(found) = self.lookup(device) {
+                return Some(found);
+            }
+            if !self.woken(device, false, deadline).await {
+                return None;
+            }
         }
-        let (sender, receiver) = oneshot::channel();
+    }
+
+    /// Where the device is reached once that is somewhere other than
+    /// `from`, the relay at the top of its chain and that relay's core,
+    /// waiting up to `timeout`; when the wait ends first, where it is
+    /// reached now. A device that moves, and one whose relay moves below
+    /// another relay, answers.
+    pub async fn wait_away(
+        &self,
+        device: &[u8],
+        from: (&str, Option<u8>),
+        timeout: Duration,
+    ) -> Option<Located> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let located = self.locate(device);
+            let away = located
+                .as_ref()
+                .is_some_and(|located| (&*located.relay, located.core) != from);
+            if away || !self.woken(device, true, deadline).await {
+                return located;
+            }
+        }
+    }
+
+    /// Waits until a change wakes this lookup, or until `deadline`.
+    async fn woken(&self, device: &[u8], away: bool, deadline: tokio::time::Instant) -> bool {
+        let (wake, woken) = oneshot::channel();
         self.inner
             .waiting
             .borrow_mut()
             .entry(device.to_vec())
             .or_default()
-            .push(sender);
-        // However this lookup ends, answered, timed out or given up with
-        // its asker, it and any others that gave up are forgotten.
+            .push(Waiter { away, wake });
+        if away {
+            self.inner.away.set(self.inner.away.get() + 1);
+        }
+        // However this lookup ends, woken, timed out or given up with its
+        // asker, it and any others that gave up are forgotten.
         let _forget = Forget {
             server: self,
             device,
+            away,
         };
-        let found = tokio::time::timeout(timeout, receiver).await;
-        found.ok().and_then(Result::ok)
+        tokio::time::timeout_at(deadline, woken).await.is_ok()
     }
 
     pub fn stats(&self) -> DirectoryStats {
@@ -306,25 +354,34 @@ impl LocationServer {
         self.inner.waiting.borrow().values().map(Vec::len).sum()
     }
 
+    /// Wakes the lookups waiting on `device`, and for a relay's own line
+    /// every lookup waiting for a device elsewhere.
+    fn wake(&self, device: &[u8]) {
+        let mut waiting = self.inner.waiting.borrow_mut();
+        if waiting.is_empty() {
+            return;
+        }
+        if let Some(waiters) = waiting.remove(device) {
+            for waiter in waiters {
+                let _ = waiter.wake.send(());
+            }
+        }
+        if self.inner.away.get() == 0 || !device.starts_with(crate::RELAY_ENTRY) {
+            return;
+        }
+        waiting.retain(|_, waiters| {
+            // Dropped, its wake is told.
+            waiters.retain(|waiter| !waiter.away);
+            !waiters.is_empty()
+        });
+    }
+
     fn apply(&self, relay: u32, changes: &[Change]) {
         let mut directory = self.inner.directory.borrow_mut();
         directory.set_count_limit(crate::count_limit(crate::COUNT_AHEAD_MAX));
         for change in changes {
-            if !directory.apply(relay, change) {
-                continue;
-            }
-            let waiters = {
-                let mut waiting = self.inner.waiting.borrow_mut();
-                if waiting.is_empty() {
-                    continue;
-                }
-                waiting.remove(change.device.as_slice())
-            };
-            if let Some(waiters) = waiters {
-                let found = directory.lookup(&change.device).expect("just applied");
-                for waiter in waiters {
-                    let _ = waiter.send(found.clone());
-                }
+            if directory.apply(relay, change) {
+                self.wake(&change.device);
             }
         }
     }
@@ -533,14 +590,19 @@ fn core_of(field: &[u8]) -> Option<u8> {
 struct Forget<'a> {
     server: &'a LocationServer,
     device: &'a [u8],
+    away: bool,
 }
 
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
+        if self.away {
+            let away = &self.server.inner.away;
+            away.set(away.get() - 1);
+        }
         let mut waiting = self.server.inner.waiting.borrow_mut();
-        if let Some(senders) = waiting.get_mut(self.device) {
-            senders.retain(|sender| !sender.is_closed());
-            if senders.is_empty() {
+        if let Some(waiters) = waiting.get_mut(self.device) {
+            waiters.retain(|waiter| !waiter.wake.is_closed());
+            if waiters.is_empty() {
                 waiting.remove(self.device);
             }
         }
@@ -591,6 +653,97 @@ mod tests {
     fn a_chain_beyond_the_bound_is_nowhere_rather_than_short_of_the_top() {
         assert!(chain(MAX_CHAIN + 1).locate(b"xx/acme/e").is_none());
         assert!(chain(MAX_CHAIN + 1).lookup(b"xx/acme/e").is_some());
+    }
+
+    /// Reports `line` from core relay `top`: at `at`, a relay below it,
+    /// or at `top` itself; arrived, or left.
+    fn line(
+        server: &LocationServer,
+        top: &str,
+        line: &[u8],
+        at: Option<&str>,
+        count: u64,
+        here: bool,
+    ) {
+        let source = server.inner.directory.borrow_mut().relay(top);
+        let change = Change {
+            device: line.to_vec(),
+            connect_count: count,
+            here,
+            at: at.map(|at| at.as_bytes().to_vec()),
+        };
+        server.apply(source, &[change]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_away_is_answered_once_the_device_is_elsewhere() {
+        let server = LocationServer::new();
+        line(&server, "c1", b"xx/acme/d", None, 1, true);
+        let waiting = server.wait_away(b"xx/acme/d", ("c1", None), Duration::from_secs(5));
+        let moving = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // At c1 again, gone for a moment, another device elsewhere:
+            // not yet.
+            line(&server, "c1", b"xx/acme/d", None, 2, true);
+            line(&server, "c1", b"xx/acme/d", None, 2, false);
+            line(&server, "c2", b"xx/acme/other", None, 1, true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(server.waiting(), 1);
+            line(&server, "c2", b"xx/acme/d", None, 3, true);
+        };
+        let (located, ()) = tokio::join!(waiting, moving);
+        let located = located.unwrap();
+        assert_eq!((&*located.relay, located.connect_count), ("c2", 3));
+        assert_eq!(server.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_away_is_answered_once_the_relay_below_moves() {
+        let server = LocationServer::new();
+        line(
+            &server,
+            "c1",
+            &crate::relay_entry(b"l5"),
+            Some("c1"),
+            1,
+            true,
+        );
+        line(&server, "c1", b"xx/acme/d", Some("l5"), 1, true);
+        let waiting = server.wait_away(b"xx/acme/d", ("c1", None), Duration::from_secs(5));
+        let moving = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(server.waiting(), 1);
+            line(
+                &server,
+                "c2",
+                &crate::relay_entry(b"l5"),
+                Some("c2"),
+                2,
+                true,
+            );
+        };
+        let (located, ()) = tokio::join!(waiting, moving);
+        let located = located.unwrap();
+        assert_eq!(&*located.relay, "c2");
+        assert_eq!(located.local.as_deref(), Some("l5"));
+        assert_eq!(server.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_away_ends_with_where_the_device_is_then() {
+        let server = LocationServer::new();
+        line(&server, "c1", b"xx/acme/d", None, 1, true);
+        let wait = Duration::from_millis(30);
+        let located = server.wait_away(b"xx/acme/d", ("c1", None), wait).await;
+        assert_eq!(&*located.unwrap().relay, "c1");
+        let located = server.wait_away(b"xx/acme/d", ("c1", Some(2)), wait).await;
+        assert_eq!(&*located.unwrap().relay, "c1");
+        assert!(server
+            .wait_away(b"xx/acme/none", ("c1", None), wait)
+            .await
+            .is_none());
+        assert_eq!(server.waiting(), 0);
+        assert_eq!(server.inner.away.get(), 0);
     }
 
     #[test]
