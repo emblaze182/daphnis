@@ -22,7 +22,7 @@
 # One relay core on a small server, pinned to its second CPU, the first
 # left to the kernel:
 #
-#   RELAY_TYPE=r8g.large LOAD_TYPE=r8g.4xlarge CORES=1 RELAY_CPUS=1 \
+#   RELAY_TYPE=r8g.large LOAD_TYPE=r8g.4xlarge CORES=1 RELAY_CPUS=1 KERNEL_CPUS=0 \
 #   DEVICES=100000 RATE=1000 CALLS=200,400,600 CALL_SECONDS=600,60 \
 #   RESTART=kill,term MAX_MINUTES=120 PROFILE=myprofile scripts/aws-idle-bench.sh
 #
@@ -42,6 +42,8 @@
 #   CALL_SECONDS  how long the calls are measured, each step (default: 30)
 #   AUTH          devices with certificates, 1 or 0 (default: 1)
 #   RELAY_CPUS    the CPUs the relay runs on, for taskset (default: all)
+#   KERNEL_CPUS   the CPUs the network card's interrupts go to on the relay
+#                 server, irqbalance stopped (default: as the system has them)
 #   RESTART       kill, term or both, comma separated (default: none)
 #   RECONNECT_START_MS, RECONNECT_MAX_MS  the devices' reconnect window,
 #                 first and widest (default: 5000 and 60000)
@@ -66,6 +68,7 @@ CALLS=${CALLS:-100}
 CALL_SECONDS=${CALL_SECONDS:-30}
 AUTH=${AUTH:-1}
 RELAY_CPUS=${RELAY_CPUS:-}
+KERNEL_CPUS=${KERNEL_CPUS:-}
 RESTART=${RESTART:-}
 RECONNECT_START_MS=${RECONNECT_START_MS:-5000}
 RECONNECT_MAX_MS=${RECONNECT_MAX_MS:-60000}
@@ -79,6 +82,13 @@ restart=""
 . scripts/aws-bench-common.sh
 
 { prologue; cat <<EOF
+if [ -n "$KERNEL_CPUS" ]; then
+  systemctl stop irqbalance 2>/dev/null
+  for irq in \$(grep -E 'Tx-Rx' /proc/interrupts | cut -d: -f1); do
+    echo $KERNEL_CPUS > /proc/irq/\$irq/smp_affinity_list || fail "interrupt \$irq to CPUs $KERNEL_CPUS"
+  done
+  step "network interrupts on CPUs $KERNEL_CPUS"
+fi
 relay_counters
 BIN=/bench/target/release/moqt-idle-load
 $pin \$BIN --part relay-host --control $RELAY_IP:$CONTROL_PORT --listen $RELAY_IP:17443 &
@@ -101,7 +111,7 @@ for attempt in \$(seq 480); do
 done
 step "relay-host reached"
 {
-  echo "RELAY TYPE: $RELAY_TYPE, relay on CPUs: ${RELAY_CPUS:-all}"
+  echo "RELAY TYPE: $RELAY_TYPE, relay on CPUs: ${RELAY_CPUS:-all}, network interrupts on: ${KERNEL_CPUS:-as the system has them}"
   echo "LOAD TYPE: $LOAD_TYPE"
   echo "KERNEL: \$(uname -r)"
   lscpu | grep -E 'Model name|^CPU\\(s\\)|Thread\\(s\\) per core'

@@ -32,7 +32,10 @@
 //! Every device connects again when its session ends, by the devices'
 //! reconnect rule: after a random wait spread evenly over a window that
 //! starts at `--reconnect-start-ms` (5,000) and doubles on each failed try
-//! up to `--reconnect-max-ms` (60,000). `--restart kill,term` then stops the
+//! up to `--reconnect-max-ms` (60,000), also while the devices first
+//! connect: the RESULT says how many held their subscription by the
+//! deadline (`subscribed`) and how many lost their session and came back
+//! meanwhile (`connect_reconnected`). `--restart kill,term` then stops the
 //! relay that many times, by SIGKILL (the devices notice when their idle
 //! time runs out) or by SIGTERM (the relay closes every session at once),
 //! starts it again at once, and measures how the devices come back: when
@@ -1287,7 +1290,10 @@ async fn measure(
         ));
     }
     progress.abort();
-    // Every device's SUBSCRIBE waits at the relay.
+    // Every device's SUBSCRIBE waits at the relay. A device that loses its
+    // session meanwhile connects again by its rule; one that is not back
+    // by the deadline is left out, and the RESULT says how many held
+    // their subscription.
     let deadline = SUBSCRIBED_WITHIN
         + Duration::from_secs_f64(options.devices as f64 / options.rate.max(1) as f64);
     let mut last_said = Instant::now();
@@ -1296,29 +1302,26 @@ async fn measure(
         if sample.waiting >= options.devices as u64 {
             break;
         }
-        let lost = options.devices - fleet.open();
-        if started.elapsed() > deadline || lost > 0 {
-            return Err(format!(
-                "{} of {} devices subscribed after {:.0} s; {lost} lost their session; \
-                 relay_drops={}",
-                sample.waiting,
-                options.devices,
-                started.elapsed().as_secs_f64(),
-                sample.drops - before.drops,
-            )
-            .into());
+        let progress = format!(
+            "{} of {} subscriptions waiting after {:.0} s; {} sessions lost and back; \
+             relay_drops={}",
+            sample.waiting,
+            options.devices,
+            started.elapsed().as_secs_f64(),
+            fleet.back.load(Ordering::Relaxed),
+            sample.drops - before.drops,
+        );
+        if started.elapsed() > deadline {
+            eprintln!("progress: not all subscribed by the deadline: {progress}");
+            break;
         }
         if last_said.elapsed() >= PROGRESS_EVERY {
-            eprintln!(
-                "progress: {} of {} subscriptions waiting after {:.0} s",
-                sample.waiting,
-                options.devices,
-                started.elapsed().as_secs_f64()
-            );
+            eprintln!("progress: {progress}");
             last_said = Instant::now();
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    let reconnected_connecting = fleet.back.load(Ordering::Relaxed);
     let connect_seconds = started.elapsed().as_secs_f64();
     let after_connect = host.sample()?;
     eprintln!(
@@ -1394,7 +1397,8 @@ async fn measure(
          idle_cpu={idle_cpu:.4} idle_us_per_device_s={:.3} \
          reached={reach} rounds={} down_p50_ms={:.2} down_p99_ms={:.2} down_cpu_us={:.0} \
          up_p50_ms={:.2} up_p99_ms={:.2} up_cpu_us={:.0} \
-         relay_kb_per_device_after={:.2} connect_{} idle_{}",
+         relay_kb_per_device_after={:.2} subscribed={} connect_reconnected={} \
+         connect_{} idle_{}",
         options.devices,
         options.cores,
         options.sockets,
@@ -1417,6 +1421,8 @@ async fn measure(
         percentile(&up, 0.99),
         up_cpu * 1e6,
         reached_sample.memory.saturating_sub(before.memory) as f64 / devices / 1024.0,
+        after_connect.waiting,
+        reconnected_connecting,
         after_connect.cpu_split(&before, connect_seconds),
         quiet.cpu_split(&settled, options.window.max(1) as f64),
     );
