@@ -170,9 +170,19 @@ fn locator(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Name
 
 /// A device's session at a relay, with its connect count.
 async fn device(pki: &Pki, at: &Named, name: &str, count: u64) -> Session {
+    device_with(pki.client(), at.address, name, count).await
+}
+
+/// `device`, from what a task can own.
+async fn device_with(
+    config: quinn::ClientConfig,
+    address: SocketAddr,
+    name: &str,
+    count: u64,
+) -> Session {
     let connection = Endpoint::client(loopback())
         .unwrap()
-        .connect_with(pki.client(), at.address, "localhost")
+        .connect_with(config, address, "localhost")
         .unwrap()
         .await
         .unwrap();
@@ -1295,6 +1305,191 @@ async fn take_any(watcher: &Session) -> moqt_quic::Subscription {
         .unwrap()
 }
 
+/// A device's voice offered as a device does it: `audio-out.<connect
+/// count in hex>` in its own namespace, asked again a second after a
+/// refusal, until somebody takes it.
+async fn offer_voice(
+    device: &Session,
+    namespace: &str,
+    count: u64,
+    track_alias: u64,
+) -> moqt_quic::Publication {
+    let name = format!("audio-out.{count:x}").into_bytes();
+    within(async {
+        loop {
+            let offered = device
+                .publish(
+                    ns(namespace),
+                    name.clone(),
+                    track_alias,
+                    Parameters::default(),
+                    properties(),
+                )
+                .await;
+            match offered {
+                Ok(publication) => return publication,
+                Err(moqt_quic::Error::Refused(error))
+                    if error.code == moqt::request_error::UNINTERESTED =>
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => panic!("refused: {error:?}"),
+            }
+        }
+    })
+    .await
+}
+
+/// Sends voice as `speak` does, one datagram `every`, each on the session
+/// and alias `via` holds at the time.
+fn speak_via(
+    via: Rc<RefCell<(Session, u64)>>,
+    every: Duration,
+    stop: Rc<Cell<bool>>,
+) -> tokio::task::JoinHandle<u64> {
+    spawn_local(async move {
+        let mut sent = 0;
+        let mut ticks = tokio::time::interval(every);
+        while !stop.get() {
+            ticks.tick().await;
+            let (session, track_alias) = via.borrow().clone();
+            let mut out = Vec::new();
+            ObjectDatagram {
+                track_alias,
+                group: sent,
+                object: 0,
+                priority: None,
+                properties: None,
+                end_of_group: false,
+                content: ObjectContent::Payload(b"voice"),
+            }
+            .encode(&mut out)
+            .unwrap();
+            if session.send_datagram(out.into()).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    })
+}
+
+/// Groups heard more than once by one listener.
+fn twice(heard: &RefCell<BTreeMap<u64, u32>>) -> Vec<u64> {
+    heard
+        .borrow()
+        .iter()
+        .filter(|(_, count)| **count > 1)
+        .map(|(group, _)| *group)
+        .collect()
+}
+
+/// A call while the device moves, voice both ways, as the device and a
+/// server hold one. The server, at `server_at`, asks for every track under
+/// `xx/acme` and takes the device's voice; it sends its own into the
+/// device's namespace. The device, at `from`, moves to c3 make before
+/// break: a second session waits for the server's voice there and offers
+/// its own; once that is taken the device speaks there, and its first
+/// session closes a second later. Nothing may be lost either way, nor
+/// heard twice on one session.
+async fn a_call_moves(net: &Network, server_at: &Named, from: &Named) {
+    let server = server(&net.pki, server_at).await;
+    let _watch = within(server.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+        .await
+        .unwrap();
+    let count = moqt_location::next_connect_count(0);
+    let old = device(&net.pki, from, TARGET, count).await;
+    until(|| net.at(TARGET, "c2")).await;
+    let held = waiting_for(&old, TARGET, b"audio-in");
+    let (_old_voice, _from_old) =
+        tokio::join!(offer_voice(&old, TARGET, count, 6), take_any(&server));
+    let mut publication = within(server.publish(
+        ns(TARGET),
+        b"audio-in".to_vec(),
+        9,
+        Parameters::default(),
+        properties(),
+    ))
+    .await
+    .unwrap();
+    let _old_in = within(held).await.unwrap().unwrap();
+    let heard_by_server = listen(&server);
+    let heard_old = listen(&old);
+    let stop = Rc::new(Cell::new(false));
+    let via = Rc::new(RefCell::new((old.clone(), 6)));
+    let device_speaking = speak_via(via.clone(), Duration::from_millis(5), stop.clone());
+    let server_speaking = speak(&server, 9, stop.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let new = device(&net.pki, &net.c3, TARGET, count + 1).await;
+    let held = waiting_for(&new, TARGET, b"audio-in");
+    let heard_new = listen(&new);
+    let (_new_voice, _from_new) =
+        tokio::join!(offer_voice(&new, TARGET, count + 1, 6), take_any(&server));
+    *via.borrow_mut() = (new.clone(), 6);
+    let _new_in = within(held).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    old.close(0, "moved");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.set(true);
+    let device_sent = within(device_speaking).await.unwrap();
+    let server_sent = within(server_speaking).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    heard_all(&heard_by_server, device_sent).expect("the device's voice");
+    assert_eq!(
+        missing(&[&heard_old, &heard_new], server_sent),
+        Vec::<u64>::new(),
+        "the server's voice, of {server_sent}"
+    );
+    assert_eq!((twice(&heard_old), twice(&heard_new)), (vec![], vec![]));
+    let ended = tokio::time::timeout(Duration::from_millis(10), publication.ended()).await;
+    assert!(ended.is_err(), "the server's track ended");
+}
+
+#[tokio::test]
+async fn a_call_moves_to_another_core_relay_and_loses_no_voice_either_way() {
+    run(async {
+        let net = network().await;
+        a_call_moves(&net, &net.c1, &net.c2).await;
+        // c2 lets everything go.
+        until(|| net.c2.relay.stats().tracks == 0).await;
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_call_moves_away_from_its_servers_core_relay_and_loses_no_voice() {
+    run(async {
+        let net = network().await;
+        a_call_moves(&net, &net.c2, &net.c2).await;
+        let _ = (&net.c1, &net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_call_moves_to_its_servers_core_relay_and_loses_no_voice() {
+    run(async {
+        let net = network().await;
+        a_call_moves(&net, &net.c3, &net.c2).await;
+        until(|| net.c2.relay.stats().tracks == 0).await;
+        let _ = (&net.c1, &net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_call_moves_from_below_a_core_relay_and_loses_no_voice() {
+    run(async {
+        let net = network().await;
+        a_call_moves(&net, &net.c1, &net.l3).await;
+        until(|| net.l3.relay.stats().tracks == 0).await;
+        let _ = (&net.l2, &net.l4);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_track_sent_after_a_device_reaches_it_when_it_asks_later() {
     run(async {
@@ -1536,6 +1731,281 @@ async fn measure_sending_after_devices() {
                 us(&mut followed, devices - 1),
             );
         }
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// Counts each group received, by track alias.
+fn listen_tracks(session: &Session) -> Rc<RefCell<HashMap<(u64, u64), u32>>> {
+    let heard = Rc::new(RefCell::new(HashMap::new()));
+    let (session, counting) = (session.clone(), heard.clone());
+    spawn_local(async move {
+        while let Ok(datagram) = session.read_datagram().await {
+            let object = ObjectDatagram::decode(&datagram).unwrap();
+            *counting
+                .borrow_mut()
+                .entry((object.track_alias, object.group))
+                .or_insert(0) += 1;
+        }
+    });
+    heard
+}
+
+/// One call of `measure_call_moves`, as it stands before the move.
+struct Call {
+    name: String,
+    count: u64,
+    old: Session,
+    heard_old: Rc<RefCell<BTreeMap<u64, u32>>>,
+    via: Rc<RefCell<(Session, u64)>>,
+    device_speaking: tokio::task::JoinHandle<u64>,
+    server_speaking: tokio::task::JoinHandle<u64>,
+    kept: (
+        moqt_quic::Publication,
+        moqt_quic::Publication,
+        moqt_quic::Subscription,
+    ),
+}
+
+/// Measurement, not run by default: `CALLS` calls (200 unless set), each
+/// a device at c2 with one server at c1, voice both ways every 20 ms. The
+/// devices move to c3 make before break as in `a_call_moves`, `PACE` a
+/// second (1,000, a drain's pace). Everything runs on one thread, so the
+/// times include the other moves' handshakes. Prints, from each new session's start,
+/// the time until the server took its voice and until the server's voice
+/// reached it there; and the voice lost and heard twice each way.
+/// `cargo test --release -p moqt-relay --all-features --test moves
+/// measure_call_moves -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn measure_call_moves() {
+    run(async {
+        let calls: usize = std::env::var("CALLS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200);
+        let pace: u32 = std::env::var("PACE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1_000);
+        const EVERY: Duration = Duration::from_millis(20);
+        let net = network().await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = within(server.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        // The server takes every voice offered: its aliases by namespace.
+        let aliases: Rc<RefCell<HashMap<Namespace, Vec<u64>>>> = Rc::default();
+        {
+            let (server, aliases) = (server.clone(), aliases.clone());
+            spawn_local(async move {
+                let mut kept = Vec::new();
+                while let Ok(incoming) = server.accept_request().await {
+                    let Ok(Some(request)) = incoming.request().await else {
+                        continue;
+                    };
+                    let Message::Publish { namespace, .. } = &request.message else {
+                        continue;
+                    };
+                    let namespace = namespace.clone();
+                    if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                        aliases
+                            .borrow_mut()
+                            .entry(namespace)
+                            .or_default()
+                            .push(subscription.track_alias);
+                        kept.push(subscription);
+                    }
+                }
+            });
+        }
+        let heard_by_server = listen_tracks(&server);
+        let stop = Rc::new(Cell::new(false));
+        let mut set_up = Vec::new();
+        for number in 0..calls {
+            let name = format!("xx/acme/m{number}");
+            let count = moqt_location::next_connect_count(0);
+            let old = device(&net.pki, &net.c2, &name, count).await;
+            until(|| net.at(&name, "c2")).await;
+            let held = waiting_for(&old, &name, b"audio-in");
+            until(|| net.c2.relay.stats().waiting == 1).await;
+            let voice = offer_voice(&old, &name, count, 6).await;
+            let alias = 100 + number as u64;
+            let publication = within(server.publish(
+                ns(&name),
+                b"audio-in".to_vec(),
+                alias,
+                Parameters::default(),
+                properties(),
+            ))
+            .await
+            .unwrap();
+            let subscription = within(held).await.unwrap().unwrap();
+            let via = Rc::new(RefCell::new((old.clone(), 6)));
+            set_up.push(Call {
+                heard_old: listen(&old),
+                device_speaking: speak_via(via.clone(), EVERY, stop.clone()),
+                server_speaking: speak_via(
+                    Rc::new(RefCell::new((server.clone(), alias))),
+                    EVERY,
+                    stop.clone(),
+                ),
+                name,
+                count,
+                old,
+                via,
+                kept: (voice, publication, subscription),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut moving = Vec::new();
+        for call in &set_up {
+            let (config, address) = (net.pki.client(), net.c3.address);
+            let (name, count) = (call.name.clone(), call.count + 1);
+            let (old, via) = (call.old.clone(), call.via.clone());
+            moving.push(spawn_local(async move {
+                let new = device_with(config, address, &name, count).await;
+                let up = std::time::Instant::now();
+                let held = waiting_for(&new, &name, b"audio-in");
+                let reaching = spawn_local(async move {
+                    let subscription = held.await;
+                    (subscription, up.elapsed())
+                });
+                let heard_new = listen(&new);
+                let voice = offer_voice(&new, &name, count, 6).await;
+                let taken = up.elapsed();
+                *via.borrow_mut() = (new.clone(), 6);
+                let (subscription, reached) = within(reaching).await.unwrap();
+                let subscription = subscription.unwrap().unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                old.close(0, "moved");
+                (taken, reached, heard_new, (new, voice, subscription))
+            }));
+            tokio::time::sleep(Duration::from_secs(1) / pace).await;
+        }
+        let mut moved = Vec::new();
+        for task in moving {
+            moved.push(within(task).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.set(true);
+        let (mut lost_up, mut twice_up, mut lost_down, mut twice_down) = (0, 0, 0, 0);
+        let (mut sent_up, mut sent_down) = (0, 0);
+        let mut ends = Vec::new();
+        for call in set_up {
+            let device_sent = within(call.device_speaking).await.unwrap();
+            let server_sent = within(call.server_speaking).await.unwrap();
+            ends.push((
+                call.name,
+                call.heard_old,
+                device_sent,
+                server_sent,
+                call.kept,
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let heard_by_server = heard_by_server.borrow();
+        let aliases = aliases.borrow();
+        for ((name, heard_old, device_sent, server_sent, _), (_, _, heard_new, _)) in
+            ends.iter().zip(&moved)
+        {
+            let tracks = &aliases[&ns(name)];
+            for group in 0..*device_sent {
+                let heard: u32 = tracks
+                    .iter()
+                    .map(|alias| heard_by_server.get(&(*alias, group)).copied().unwrap_or(0))
+                    .sum();
+                lost_up += u64::from(heard == 0);
+                twice_up += u64::from(heard > 1);
+            }
+            lost_down += missing(&[heard_old, heard_new], *server_sent).len() as u64;
+            twice_down += (twice(heard_old).len() + twice(heard_new).len()) as u64;
+            sent_up += device_sent;
+            sent_down += server_sent;
+        }
+        let us = |mut times: Vec<Duration>, at: usize| {
+            times.sort();
+            times[at].as_secs_f64() * 1e6
+        };
+        let taken: Vec<Duration> = moved.iter().map(|one| one.0).collect();
+        let reached: Vec<Duration> = moved.iter().map(|one| one.1).collect();
+        println!(
+            "RESULT calls={calls} pace={pace} taken_p50_us={:.0} taken_p99_us={:.0} taken_max_us={:.0} \
+             reached_p50_us={:.0} reached_p99_us={:.0} reached_max_us={:.0} \
+             sent_up={sent_up} lost_up={lost_up} twice_up={twice_up} \
+             sent_down={sent_down} lost_down={lost_down} twice_down={twice_down}",
+            us(taken.clone(), calls / 2),
+            us(taken.clone(), calls * 99 / 100),
+            us(taken, calls - 1),
+            us(reached.clone(), calls / 2),
+            us(reached.clone(), calls * 99 / 100),
+            us(reached, calls - 1),
+        );
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// A server's PUBLISH of `audio-in` into the target device.
+async fn send_in(server: &Session) -> Result<moqt_quic::Publication, moqt_quic::Error> {
+    server
+        .publish(
+            ns(TARGET),
+            b"audio-in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_server_that_moves_during_a_call_is_taken_once_its_old_track_ends() {
+    // The server in a call moves from c1 to c3: its track from c3 is
+    // refused while the one from c1 lasts, and taken at once after; the
+    // device's subscription stays, and hears the new one.
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let target = device(&net.pki, &net.c2, TARGET, count).await;
+        until(|| net.at(TARGET, "c2")).await;
+        let held = waiting_for(&target, TARGET, b"audio-in");
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let old = server(&net.pki, &net.c1).await;
+        let _old_publication = within(send_in(&old)).await.unwrap();
+        let mut subscription = within(held).await.unwrap().unwrap();
+        signal(&old, 9, 0, b"from c1").await;
+        assert_eq!(received(&target).await, b"from c1");
+
+        let new = server(&net.pki, &net.c3).await;
+        match within(send_in(&new)).await {
+            Err(moqt_quic::Error::Refused(error)) => {
+                assert_eq!(error.code, moqt::request_error::UNINTERESTED)
+            }
+            other => panic!("not refused: {:?}", other.map(|_| ())),
+        }
+        old.close(0, "moved");
+        let closed = tokio::time::Instant::now();
+        let _new_publication = within(async {
+            loop {
+                match send_in(&new).await {
+                    Ok(publication) => return publication,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            closed.elapsed()
+        );
+        signal(&new, 9, 1, b"from c3").await;
+        assert_eq!(received(&target).await, b"from c3");
+        let ended = tokio::time::timeout(Duration::from_millis(10), subscription.done()).await;
+        assert!(ended.is_err(), "the device's subscription ended");
         let _ = (&net.l2, &net.l3, &net.l4);
     })
     .await;

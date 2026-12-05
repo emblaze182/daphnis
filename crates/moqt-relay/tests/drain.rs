@@ -229,6 +229,9 @@ async fn a_drained_relay_sends_idle_devices_away_and_lets_calls_finish() {
         let heard = listen(&callee);
         let stop = Rc::new(Cell::new(false));
         let speaking = speak(&caller, 5, stop.clone());
+        // In a call once voice has passed: drained before, the first tick
+        // could send the caller or the callee away.
+        until(|| !heard.borrow().is_empty()).await;
         let callers_goaway = {
             let caller = caller.clone();
             spawn_local(async move {
