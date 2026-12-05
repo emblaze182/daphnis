@@ -8,6 +8,7 @@
 //!                   [--idle SECONDS] [--stats SECONDS] [--wait SECONDS]
 //!                   [--max-sessions N --elsewhere URI]
 //!                   [--handshakes N] [--handshake-within SECONDS]
+//!                   [--probes N]
 //!                   --network NAME
 //!                   [--goaway-timeout SECONDS] [--name NAME]
 //!                   [--device-issuer FILE]
@@ -64,9 +65,19 @@
 //! service watches every one. Not yet with more than one core:
 //! `--upstream` and `--discovery`.
 //!
-//! `--idle SECONDS` is the idle time the relay offers each session, 75 s
-//! by default: three of a device's keep-alives every 25 s, so one lost
-//! keep-alive ends no session; QUIC takes the shorter of both ends'.
+//! `--idle SECONDS` is the idle time the relay offers each session, 6 min
+//! by default. QUIC takes the shorter of both ends', so each client
+//! sets its own: a device about three of its keep-alives, so one lost
+//! keep-alive ends no session, and a NAT probe longer than the longest
+//! delay it asks. A device that dies is dropped after its own idle time.
+//!
+//! On the same port the relay answers NAT probes (`moqt_quic::probe`,
+//! ALPN `nat-probe/1`): a device on a second, silent connection asks for a
+//! pong after a delay, up to 5 min, to learn how long its NAT keeps a
+//! mapping. Where `--device-issuer` is given, a probe must show a
+//! device's certificate. A probe is no session and no device: it is not
+//! located and holds no tracks. `--probes N` (10,000) are held at once,
+//! on each core with `--cores`; one more is refused.
 //!
 //! `--handshakes N` (1,024) is how many handshakes may be in progress at
 //! once, on each core with `--cores`, from a connection's first packet to its
@@ -313,7 +324,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use moqt_quic::{say, server_config_from, transport};
+use moqt_quic::{relay_server_config_from, say, transport};
 use moqt_relay::rules::{RelayScopes, Rules};
 use moqt_relay::{Drain, Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -375,9 +386,9 @@ fn survives(thread: Option<&str>) -> bool {
 const MOBILE_KEEP_ALIVE: Duration = Duration::from_secs(25);
 /// ...and stays up through two lost keep-alives.
 const MOBILE_IDLE: Duration = Duration::from_secs(75);
-/// The idle time offered each session (`--idle`): three of a device's
-/// keep-alives.
-const DEVICE_IDLE: Duration = Duration::from_secs(75);
+/// The idle time offered each session (`--idle`): long, so each client
+/// sets its own, and above a NAT probe's longest delay.
+const DEVICE_IDLE: Duration = Duration::from_secs(360);
 
 fn main() -> Result<(), Failure> {
     moqt_quic::panics::install(survives);
@@ -448,6 +459,7 @@ fn main() -> Result<(), Failure> {
             "--wait" => limits.wait_max = Duration::from_secs(value.parse()?),
             "--max-sessions" => limits.sessions_max = value.parse()?,
             "--handshakes" => limits.handshakes_max = value.parse()?,
+            "--probes" => limits.probes_max = value.parse()?,
             "--handshake-within" => {
                 limits.handshake_within = Duration::from_secs(value.parse::<u64>()?.max(1))
             }
@@ -983,7 +995,7 @@ fn main() -> Result<(), Failure> {
         Some(issuer) => Some(CertificateDer::from(std::fs::read(issuer)?)),
         None => None,
     };
-    let config = server_config_from(&credentials, starting, issuer_certificate)?;
+    let config = relay_server_config_from(&credentials, starting, issuer_certificate)?;
 
     // A relay that reports asks a director where to drain to; `--drain-to`
     // is for when none answers.

@@ -7,8 +7,8 @@ use moqt::{
     ObjectContent, ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
 };
 use moqt_quic::{
-    client_config, implementation_option, refusal, server_config, transport, Error, NamespaceEvent,
-    Request, RequestEnd, Responder, Session,
+    client_config, implementation_option, probe, probe_client_config, refusal, relay_server_config,
+    transport, Error, NamespaceEvent, Request, RequestEnd, Responder, Session,
 };
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -63,7 +63,8 @@ impl Fixture {
         // The relay starts every session at 8 requests and 8 subgroup
         // streams, as its program does, and raises them with use.
         let relay_start = transport(8, 8, Duration::from_secs(10), None).unwrap();
-        let config = server_config(vec![certificate.clone()], key, relay_start).unwrap();
+        let config =
+            relay_server_config(vec![certificate.clone()], key, relay_start, None).unwrap();
         let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
         let server = Endpoint::server(config, loopback).unwrap();
         let address = server.local_addr().unwrap();
@@ -80,6 +81,18 @@ impl Fixture {
 
     async fn client(&self) -> Session {
         self.client_with(limits()).await
+    }
+
+    /// A NAT probe's connection to the relay.
+    async fn probe(&self) -> quinn::Connection {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        let config = probe_client_config(roots, limits(), None).unwrap();
+        self.endpoint
+            .connect_with(config, self.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap()
     }
 
     /// A QUIC connection to the relay that has sent no SETUP yet.
@@ -213,6 +226,72 @@ async fn a_connection_beyond_the_handshakes_in_progress_is_refused_at_once() {
         let _second = within(fixture.client()).await;
         until(&fixture.relay, |stats| stats.sessions == 2).await;
         assert_eq!(fixture.relay.stats().handshakes_refused, 1);
+    })
+    .await
+}
+
+/// A NAT probe asks for a pong after a delay and hears it then, on its
+/// connection; it is no session and no device.
+#[tokio::test]
+async fn a_probe_hears_its_pong_after_the_delay_it_asked() {
+    run(async {
+        let fixture = Fixture::start();
+        let prober = within(fixture.probe()).await;
+        let delay = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        prober
+            .send_datagram(probe::encode(7, delay).into())
+            .unwrap();
+        let pong = within(prober.read_datagram()).await.unwrap();
+        assert!(started.elapsed() >= delay, "{:?}", started.elapsed());
+        assert_eq!(probe::decode(&pong), Some((7, delay)));
+        until(&fixture.relay, |stats| stats.pongs == 1).await;
+        let stats = fixture.relay.stats();
+        assert_eq!((stats.probes, stats.sessions, stats.devices), (1, 0, 0));
+        drop(prober);
+        until(&fixture.relay, |stats| stats.probes == 0).await;
+    })
+    .await
+}
+
+/// A probe that asks a delay over the longest, keeps more pongs pending
+/// than the relay holds, or sends anything but pings is closed.
+#[tokio::test]
+async fn a_probe_that_asks_too_much_or_sends_anything_else_is_closed() {
+    run(async {
+        let fixture = Fixture::start_with(Limits {
+            probe_delay_max: Duration::from_secs(1),
+            probe_pending_max: 2,
+            ..Limits::default()
+        });
+        let broken = |error: quinn::ConnectionError| {
+            matches!(&error, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == VarInt::from_u32(probe::BROKEN))
+        };
+        let prober = within(fixture.probe()).await;
+        prober
+            .send_datagram(probe::encode(1, Duration::from_secs(2)).into())
+            .unwrap();
+        assert!(broken(within(prober.closed()).await), "delay");
+
+        let prober = within(fixture.probe()).await;
+        for sequence in 0..3 {
+            prober
+                .send_datagram(probe::encode(sequence, Duration::from_millis(900)).into())
+                .unwrap();
+        }
+        assert!(broken(within(prober.closed()).await), "pending");
+
+        let prober = within(fixture.probe()).await;
+        prober.send_datagram(vec![0x40].into()).unwrap();
+        assert!(broken(within(prober.closed()).await), "no ping");
+
+        let prober = within(fixture.probe()).await;
+        let mut stream = prober.open_uni().await.unwrap();
+        stream.write_all(b"x").await.unwrap();
+        assert!(broken(within(prober.closed()).await), "a stream");
+        until(&fixture.relay, |stats| stats.probes == 0).await;
+        assert_eq!(fixture.relay.stats().pongs, 0);
     })
     .await
 }

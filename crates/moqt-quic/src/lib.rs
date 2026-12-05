@@ -28,6 +28,7 @@ mod fetch;
 pub mod gate;
 pub mod options;
 pub mod panics;
+pub mod probe;
 mod receive_buffer;
 mod request;
 mod say;
@@ -36,8 +37,8 @@ mod stream;
 
 pub use config::{
     client_config, client_config_for_any, client_config_from, device_client_config,
-    device_server_config, server_client_config, server_config, server_config_from, transport,
-    ConfigError,
+    device_server_config, probe_client_config, relay_server_config, relay_server_config_from,
+    server_client_config, server_config, server_config_from, transport, ConfigError,
 };
 pub use credentials::{instant_of, time_to_go, Credentials, Going};
 pub use fetch::{Fetch, FetchWriter};

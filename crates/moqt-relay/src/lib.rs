@@ -188,6 +188,7 @@ pub mod cores;
 pub mod discovery;
 mod fetch;
 pub mod links;
+mod probe;
 pub mod renewal;
 pub mod rules;
 
@@ -258,6 +259,13 @@ pub struct Limits {
     /// A handshake not done within this is closed and gives its place
     /// back: a device gives up its try after about this long.
     pub handshake_within: Duration,
+    /// NAT probes ([`moqt_quic::probe`]) held at once; one more is
+    /// refused.
+    pub probes_max: u64,
+    /// The longest delay a probe may ask for its pong, and the most pongs
+    /// it may have pending; asking more closes it.
+    pub probe_delay_max: Duration,
+    pub probe_pending_max: u32,
     /// The soft limit: a new session beyond this many is sent to
     /// `elsewhere`.
     pub sessions_max: u64,
@@ -312,6 +320,9 @@ impl Default for Limits {
             wait_max: Duration::MAX,
             handshakes_max: 1024,
             handshake_within: Duration::from_secs(10),
+            probes_max: 10_000,
+            probe_delay_max: Duration::from_secs(300),
+            probe_pending_max: 4,
             sessions_max: u64::MAX,
             elsewhere: Vec::new(),
             goaway_timeout: Duration::from_secs(10),
@@ -743,6 +754,11 @@ pub struct Stats {
     pub handshakes: u64,
     pub handshakes_refused: u64,
     pub handshakes_late: u64,
+    /// NAT probes held now, pongs sent, and probes refused for having no
+    /// device's certificate where one is needed or for being one too many.
+    pub probes: u64,
+    pub pongs: u64,
+    pub probes_refused: u64,
     /// Devices on the location-update track now.
     pub located: u64,
     /// Devices that showed a valid certificate.
@@ -1873,6 +1889,9 @@ struct Hub {
     handshakes: Cell<u64>,
     handshakes_refused: Cell<u64>,
     handshakes_late: Cell<u64>,
+    probes: Cell<u64>,
+    pongs: Cell<u64>,
+    probes_refused: Cell<u64>,
     devices_verified: Cell<u64>,
     devices_replaced: Cell<u64>,
     devices_older: Cell<u64>,
@@ -2709,6 +2728,9 @@ impl Relay {
             handshakes: hub.handshakes.get(),
             handshakes_refused: hub.handshakes_refused.get(),
             handshakes_late: hub.handshakes_late.get(),
+            probes: hub.probes.get(),
+            pongs: hub.pongs.get(),
+            probes_refused: hub.probes_refused.get(),
             devices_verified: hub.devices_verified.get(),
             devices_replaced: hub.devices_replaced.get(),
             devices_older: hub.devices_older.get(),
@@ -5034,6 +5056,11 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming, place: Handshake) {
                 return;
             }
         };
+    // A NAT probe on the same port, told apart by its ALPN: no session.
+    if moqt_quic::probe::is_probe(&connection) {
+        drop(place);
+        return probe::serve(hub, connection).await;
+    }
     let mut options = vec![implementation_option()];
     // On a server with a relay per core, how many.
     if let Some(register) = hub.register.borrow().as_ref() {

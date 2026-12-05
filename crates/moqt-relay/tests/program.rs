@@ -207,6 +207,36 @@ async fn device_on(program: &Program, name: &str, core: Option<usize>) -> Sessio
     session
 }
 
+/// The program answers a NAT probe on its own port.
+#[tokio::test]
+async fn the_program_answers_a_probe_on_its_port() {
+    run(async {
+        let program = start(&[]).await;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(program.certificate.clone()))
+            .unwrap();
+        let config =
+            moqt_quic::probe_client_config(roots, transport(8, 8, WAIT, None).unwrap(), None)
+                .unwrap();
+        let probe = within(
+            Endpoint::client(([127, 0, 0, 1], 0).into())
+                .unwrap()
+                .connect_with(config, program.address, "localhost")
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let delay = Duration::from_millis(100);
+        probe
+            .send_datagram(moqt_quic::probe::encode(3, delay).into())
+            .unwrap();
+        let pong = within(probe.read_datagram()).await.unwrap();
+        assert_eq!(moqt_quic::probe::decode(&pong), Some((3, delay)));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sigterm_drains_the_relay_then_stops_it() {
     run(async {

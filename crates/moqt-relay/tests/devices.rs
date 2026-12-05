@@ -8,8 +8,8 @@ use moqt::session::Role;
 use moqt::{request_error, session_error, Namespace, Parameters};
 use moqt_location::{device_options, LocationServer};
 use moqt_quic::{
-    client_config, device_client_config, device_server_config, implementation_option,
-    server_client_config, server_config, transport, Session,
+    client_config, device_client_config, implementation_option, server_client_config,
+    server_config, transport, Session,
 };
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -62,9 +62,13 @@ impl CheckingRelay {
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
         let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
-        let config =
-            device_server_config(vec![certificate.clone()], key, limits, issuer.certificate())
-                .unwrap();
+        let config = moqt_quic::relay_server_config(
+            vec![certificate.clone()],
+            key,
+            limits,
+            Some(issuer.certificate()),
+        )
+        .unwrap();
         let server = Endpoint::server(config, loopback()).unwrap();
         let address = server.local_addr().unwrap();
         let relay = Relay::with_device_certificates(Limits::default(), "r1");
@@ -177,6 +181,57 @@ async fn until(check: impl Fn() -> bool) {
         }
     })
     .await
+}
+
+/// Where the relay checks certificates, a NAT probe shows a device's or
+/// is refused; a server's is no device's.
+#[tokio::test]
+async fn a_probe_needs_a_device_certificate_where_the_relay_checks_them() {
+    run(async {
+        let relay = checking_relay();
+        let limits = || transport(8, 8, Duration::from_secs(10), None).unwrap();
+        let probe = |identity| async {
+            let config = moqt_quic::probe_client_config(relay.roots(), limits(), identity).unwrap();
+            relay
+                .endpoint
+                .connect_with(config, relay.address, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        };
+        let refused = |error: ConnectionError| {
+            matches!(&error, ConnectionError::ApplicationClosed(close)
+                if close.error_code == quinn::VarInt::from_u32(moqt_quic::probe::REFUSED))
+        };
+        let delay = Duration::from_millis(50);
+        let ping = moqt_quic::probe::encode(1, delay);
+
+        let stranger = within(probe(None)).await;
+        assert!(refused(within(stranger.closed()).await), "no certificate");
+
+        let server = relay
+            .issuer
+            .server_role(ServerRole::CoreRelay, "c1", "localhost")
+            .unwrap();
+        let server = within(probe(Some((
+            server.certificate.clone(),
+            server.private_key(),
+        ))))
+        .await;
+        assert!(refused(within(server.closed()).await), "a server's");
+
+        let leaf = relay.issuer.client("xx/acme/4711").unwrap();
+        let device = within(probe(Some((leaf.certificate.clone(), leaf.private_key())))).await;
+        device.send_datagram(ping.clone().into()).unwrap();
+        let pong = within(device.read_datagram()).await.unwrap();
+        assert_eq!(moqt_quic::probe::decode(&pong), Some((1, delay)));
+        let stats = relay.relay.stats();
+        assert_eq!(
+            (stats.probes_refused, stats.pongs, stats.devices),
+            (2, 1, 0)
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

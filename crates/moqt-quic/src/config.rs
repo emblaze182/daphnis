@@ -75,7 +75,34 @@ pub fn server_config_from(
     let builder = server_builder(device_issuer)?;
     let mut tls = builder.with_cert_resolver(credentials.resolver());
     tls.ticketer = credentials.ticketer();
-    finish_server(tls, transport)
+    finish_server(tls, transport, &[moqt::ALPN])
+}
+
+/// A relay's server configuration, as [`server_config_from`], that also
+/// takes the NAT probe's ALPN ([`crate::probe`]) on the same port.
+pub fn relay_server_config_from(
+    credentials: &Credentials,
+    transport: TransportConfig,
+    device_issuer: Option<CertificateDer<'static>>,
+) -> Result<ServerConfig, ConfigError> {
+    let builder = server_builder(device_issuer)?;
+    let mut tls = builder.with_cert_resolver(credentials.resolver());
+    tls.ticketer = credentials.ticketer();
+    finish_server(tls, transport, &[moqt::ALPN, crate::probe::ALPN])
+}
+
+/// A relay's server configuration with one certificate, as
+/// [`server_config`] or [`device_server_config`], that also takes the NAT
+/// probe's ALPN.
+pub fn relay_server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    transport: TransportConfig,
+    device_issuer: Option<CertificateDer<'static>>,
+) -> Result<ServerConfig, ConfigError> {
+    let mut tls = server_builder(device_issuer)?.with_single_cert(certificates, key)?;
+    tls.ticketer = rustls::crypto::ring::Ticketer::new()?;
+    finish_server(tls, transport, &[moqt::ALPN, crate::probe::ALPN])
 }
 
 type ServerBuilder = rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>;
@@ -109,14 +136,15 @@ fn server_config_with(
     // Stateless: the ticket key stays in this process, rotated every 6
     // hours with the previous one kept, and nothing is stored per client.
     tls.ticketer = rustls::crypto::ring::Ticketer::new()?;
-    finish_server(tls, transport)
+    finish_server(tls, transport, &[moqt::ALPN])
 }
 
 fn finish_server(
     mut tls: rustls::ServerConfig,
     transport: TransportConfig,
+    alpns: &[&[u8]],
 ) -> Result<ServerConfig, ConfigError> {
-    tls.alpn_protocols = vec![moqt::ALPN.to_vec()];
+    tls.alpn_protocols = alpns.iter().map(|alpn| alpn.to_vec()).collect();
     // Reconnects to this server are resumed with TLS 1.3 tickets.
     tls.send_tls13_tickets = 1;
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
@@ -190,10 +218,29 @@ pub fn client_config_for_any(
     Ok(config)
 }
 
+/// A NAT probe's client configuration ([`crate::probe`]): the probe's ALPN,
+/// and the device's certificate where the relay checks them.
+pub fn probe_client_config(
+    roots: RootCertStore,
+    transport: TransportConfig,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> Result<ClientConfig, ConfigError> {
+    client_config_alpn(roots, transport, identity, crate::probe::ALPN)
+}
+
 fn client_config_with(
     roots: RootCertStore,
     transport: TransportConfig,
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+) -> Result<ClientConfig, ConfigError> {
+    client_config_alpn(roots, transport, identity, moqt::ALPN)
+}
+
+fn client_config_alpn(
+    roots: RootCertStore,
+    transport: TransportConfig,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+    alpn: &[u8],
 ) -> Result<ClientConfig, ConfigError> {
     let builder = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -202,7 +249,7 @@ fn client_config_with(
         None => builder.with_no_client_auth(),
         Some((certificate, key)) => builder.with_client_auth_cert(vec![certificate], key)?,
     };
-    tls.alpn_protocols = vec![moqt::ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.transport_config(Arc::new(transport));
     Ok(config)
