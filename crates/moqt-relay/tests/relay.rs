@@ -82,6 +82,17 @@ impl Fixture {
         self.client_with(limits()).await
     }
 
+    /// A QUIC connection to the relay that has sent no SETUP yet.
+    async fn quic(&self) -> Result<quinn::Connection, quinn::ConnectionError> {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.certificate.clone()).unwrap();
+        let config = client_config(roots, limits()).unwrap();
+        self.endpoint
+            .connect_with(config, self.address, "localhost")
+            .unwrap()
+            .await
+    }
+
     async fn client_with(&self, transport: TransportConfig) -> Session {
         let mut roots = RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
@@ -166,6 +177,71 @@ fn payload(object: u64, bytes: &[u8]) -> SubgroupObject<'_> {
 
 async fn run<F: Future>(test: F) -> F::Output {
     LocalSet::new().run_until(test).await
+}
+
+/// A connection beyond the handshakes in progress is refused before any
+/// handshake work, and its device tries again by its own rule; once a
+/// handshake is done, its place is free for the next.
+#[tokio::test]
+async fn a_connection_beyond_the_handshakes_in_progress_is_refused_at_once() {
+    run(async {
+        let fixture = Fixture::start_with(Limits {
+            handshakes_max: 1,
+            ..Limits::default()
+        });
+        // A connection that sends no SETUP keeps its handshake in progress.
+        let waiting = within(fixture.quic()).await.expect("the first is taken");
+        until(&fixture.relay, |stats| stats.handshakes == 1).await;
+        let refused = within(fixture.quic())
+            .await
+            .expect_err("the second is refused");
+        assert!(
+            matches!(&refused, quinn::ConnectionError::ConnectionClosed(close)
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED),
+            "{refused:?}"
+        );
+        until(&fixture.relay, |stats| stats.handshakes_refused == 1).await;
+
+        let _first = within(Session::start(
+            waiting,
+            Role::Client,
+            vec![implementation_option()],
+        ))
+        .await
+        .unwrap();
+        until(&fixture.relay, |stats| stats.handshakes == 0).await;
+        let _second = within(fixture.client()).await;
+        until(&fixture.relay, |stats| stats.sessions == 2).await;
+        assert_eq!(fixture.relay.stats().handshakes_refused, 1);
+    })
+    .await
+}
+
+/// A handshake not done within `handshake_within` is closed and gives
+/// its place back: a device that gave up holds nothing.
+#[tokio::test]
+async fn a_handshake_not_done_in_time_is_closed_and_gives_its_place_back() {
+    run(async {
+        let fixture = Fixture::start_with(Limits {
+            handshakes_max: 1,
+            handshake_within: Duration::from_millis(300),
+            ..Limits::default()
+        });
+        let waiting = within(fixture.quic()).await.expect("taken");
+        let closed = within(waiting.closed()).await;
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == VarInt::from_u64(session_error::CONTROL_MESSAGE_TIMEOUT).unwrap()),
+            "{closed:?}"
+        );
+        until(&fixture.relay, |stats| {
+            stats.handshakes == 0 && stats.handshakes_late == 1
+        })
+        .await;
+        let _next = within(fixture.client()).await;
+        until(&fixture.relay, |stats| stats.sessions == 1).await;
+    })
+    .await
 }
 
 #[tokio::test]

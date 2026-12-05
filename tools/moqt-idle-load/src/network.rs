@@ -1206,6 +1206,9 @@ pub async fn load(
     if let Some(bytes) = options.relay_buffer {
         arguments.push(format!("--receive-buffer {bytes}"));
     }
+    if options.relay_handshakes > 0 {
+        arguments.push(format!("--handshakes {}", options.relay_handshakes));
+    }
     let start = arguments.join(" ");
     let ready = host.ask(&start)?;
     let listening: SocketAddr = ready

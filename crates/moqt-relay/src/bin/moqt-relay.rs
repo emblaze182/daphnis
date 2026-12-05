@@ -7,6 +7,7 @@
 //!                   [--device-requests N] [--device-streams N]
 //!                   [--idle SECONDS] [--stats SECONDS] [--wait SECONDS]
 //!                   [--max-sessions N --elsewhere URI]
+//!                   [--handshakes N] [--handshake-within SECONDS]
 //!                   --network NAME
 //!                   [--goaway-timeout SECONDS] [--name NAME]
 //!                   [--device-issuer FILE]
@@ -62,6 +63,14 @@
 //! it tells those who connect how many cores it has, and the issuer
 //! service watches every one. Not yet with more than one core:
 //! `--upstream` and `--discovery`.
+//!
+//! `--handshakes N` is how many handshakes may be in progress at once,
+//! on each core with `--cores`, from a connection's first packet to its
+//! session set up; a connection beyond them is refused before any
+//! handshake work, so in a storm the relay finishes what it takes and the
+//! rest go back to their wait at once. `--handshake-within SECONDS` (10)
+//! closes a handshake not done by then, so a device that gave up its try
+//! holds no place.
 //!
 //! `--receive-buffer BYTES` is the UDP receive buffer asked for on the
 //! relay's socket, on each core's with `--cores`: 8 MiB by default, so
@@ -421,6 +430,10 @@ fn main() -> Result<(), Failure> {
             "--stats" => stats = value.parse()?,
             "--wait" => limits.wait_max = Duration::from_secs(value.parse()?),
             "--max-sessions" => limits.sessions_max = value.parse()?,
+            "--handshakes" => limits.handshakes_max = value.parse()?,
+            "--handshake-within" => {
+                limits.handshake_within = Duration::from_secs(value.parse::<u64>()?.max(1))
+            }
             "--elsewhere" => limits.elsewhere = value.clone().into_bytes(),
             "--goaway-timeout" => limits.goaway_timeout = Duration::from_secs(value.parse()?),
             "--name" => name = Some(value.clone()),

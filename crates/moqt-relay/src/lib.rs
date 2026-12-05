@@ -248,6 +248,14 @@ pub struct Limits {
     /// The longest a SUBSCRIBE is held for a publisher, whatever it asks
     /// (10.2.6).
     pub wait_max: Duration,
+    /// Handshakes in progress at once, from a connection's first packet to
+    /// its session set up; a connection beyond these is refused before any
+    /// handshake work (`Incoming::refuse`), and its device tries again by
+    /// its own rule.
+    pub handshakes_max: u64,
+    /// A handshake not done within this is closed and gives its place
+    /// back: a device gives up its try after about this long.
+    pub handshake_within: Duration,
     /// The soft limit: a new session beyond this many is sent to
     /// `elsewhere`.
     pub sessions_max: u64,
@@ -300,6 +308,8 @@ impl Default for Limits {
             device_requests_max: 64,
             device_streams_max: 64,
             wait_max: Duration::MAX,
+            handshakes_max: u64::MAX,
+            handshake_within: Duration::from_secs(10),
             sessions_max: u64::MAX,
             elsewhere: Vec::new(),
             goaway_timeout: Duration::from_secs(10),
@@ -723,6 +733,12 @@ pub struct Stats {
     pub streams_dropped: u64,
     /// New sessions sent elsewhere by the soft limit.
     pub redirected: u64,
+    /// Handshakes in progress now; connections refused because as many
+    /// were in progress as `Limits::handshakes_max` allows; handshakes
+    /// closed for not being done within `Limits::handshake_within`.
+    pub handshakes: u64,
+    pub handshakes_refused: u64,
+    pub handshakes_late: u64,
     /// Devices on the location-update track now.
     pub located: u64,
     /// Devices that showed a valid certificate.
@@ -1850,6 +1866,9 @@ struct Hub {
     streams_out: Cell<u64>,
     streams_dropped: Cell<u64>,
     redirected: Cell<u64>,
+    handshakes: Cell<u64>,
+    handshakes_refused: Cell<u64>,
+    handshakes_late: Cell<u64>,
     devices_verified: Cell<u64>,
     devices_replaced: Cell<u64>,
     devices_older: Cell<u64>,
@@ -2424,8 +2443,17 @@ impl Relay {
         loop {
             tokio::select! {
                 incoming = endpoint.accept() => match incoming {
+                    // Past the handshakes in progress, a connection is
+                    // refused before any handshake work: in a storm the
+                    // relay finishes what it takes, and the rest go back
+                    // to their wait at once.
+                    Some(incoming) if self.hub.handshakes.get() >= self.hub.limits.handshakes_max => {
+                        add(&self.hub.handshakes_refused, 1);
+                        incoming.refuse();
+                    }
                     Some(incoming) => {
-                        spawn_local(session(self.hub.clone(), incoming));
+                        let place = Handshake::begin(&self.hub);
+                        spawn_local(session(self.hub.clone(), incoming, place));
                     }
                     None => return,
                 },
@@ -2671,6 +2699,9 @@ impl Relay {
             streams_out: hub.streams_out.get(),
             streams_dropped: hub.streams_dropped.get(),
             redirected: hub.redirected.get(),
+            handshakes: hub.handshakes.get(),
+            handshakes_refused: hub.handshakes_refused.get(),
+            handshakes_late: hub.handshakes_late.get(),
             devices_verified: hub.devices_verified.get(),
             devices_replaced: hub.devices_replaced.get(),
             devices_older: hub.devices_older.get(),
@@ -4964,11 +4995,38 @@ impl Allowance {
     }
 }
 
+/// A place among the handshakes in progress, given back when dropped.
+struct Handshake(Rc<Hub>);
+
+impl Handshake {
+    fn begin(hub: &Rc<Hub>) -> Handshake {
+        add(&hub.handshakes, 1);
+        Handshake(hub.clone())
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.0.handshakes.set(self.0.handshakes.get() - 1);
+    }
+}
+
 /// One session, from its handshake to its end.
-async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
-    let Ok(connection) = incoming.await else {
-        return;
-    };
+async fn session(hub: Rc<Hub>, incoming: quinn::Incoming, place: Handshake) {
+    // The QUIC handshake and the SETUP within one time: a device that
+    // gave up its try holds no place.
+    let deadline = tokio::time::Instant::now() + hub.limits.handshake_within;
+    let connection =
+        match tokio::time::timeout_at(deadline, std::future::IntoFuture::into_future(incoming))
+            .await
+        {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                add(&hub.handshakes_late, 1);
+                return;
+            }
+        };
     let mut options = vec![implementation_option()];
     // On a server with a relay per core, how many.
     if let Some(register) = hub.register.borrow().as_ref() {
@@ -4982,9 +5040,20 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming) {
             moqt_location::now_ms(),
         ));
     }
-    let Ok(session) = Session::start(connection, Role::Server, options).await else {
-        return;
+    let starting = Session::start(connection.clone(), Role::Server, options);
+    let session = match tokio::time::timeout_at(deadline, starting).await {
+        Ok(Ok(session)) => session,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            add(&hub.handshakes_late, 1);
+            connection.close(
+                quinn::VarInt::from_u32(session_error::CONTROL_MESSAGE_TIMEOUT as u32),
+                b"no session in time",
+            );
+            return;
+        }
     };
+    drop(place);
     let who = match identify(&hub, &session) {
         Ok(who) => who,
         Err(why) => {

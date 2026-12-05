@@ -16,6 +16,7 @@
 //!                       [--keepalive S] [--concurrency N] [--reach N]
 //!                       [--rounds N] [--only down|up] [--buffer BYTES]
 //!                       [--relay-requests N] [--relay-streams N]
+//!                       [--relay-handshakes N]
 //!                       [--relay-buffer BYTES]
 //!                       [--located 0|1] [--auth 0|1]
 //!                       [--drain PACE [--drain-window S]]
@@ -98,6 +99,9 @@ struct Options {
     /// The relay's limits per session: requests it starts with, and
     /// subgroup streams. Zero keeps the relay's own.
     relay_requests: u32,
+    /// The relay's handshakes in progress at once (`--handshakes`); zero
+    /// leaves the relay's own.
+    relay_handshakes: u64,
     relay_streams: u32,
     /// The relay's receive buffer; `None` keeps the relay's own.
     relay_buffer: Option<usize>,
@@ -359,6 +363,7 @@ fn main() -> Result<(), Failure> {
         down: true,
         up: true,
         relay_requests: 0,
+        relay_handshakes: 0,
         relay_streams: 0,
         relay_buffer: None,
         buffer: 8 * 1024 * 1024,
@@ -423,6 +428,7 @@ fn main() -> Result<(), Failure> {
             "--reach" => options.reach = value.parse()?,
             "--rounds" => options.rounds = value.parse()?,
             "--relay-requests" => options.relay_requests = value.parse()?,
+            "--relay-handshakes" => options.relay_handshakes = value.parse()?,
             "--relay-streams" => options.relay_streams = value.parse()?,
             "--relay-buffer" => options.relay_buffer = Some(value.parse()?),
             "--only" => {
