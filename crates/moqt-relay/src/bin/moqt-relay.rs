@@ -118,10 +118,12 @@
 //! turn, `--drain-pace` a second (1,000
 //! by default), relays below hop to another link if they have one, and
 //! devices in a call (voice datagrams passing on one of their tracks,
-//! either way, within 3 s) go once it is over; after `--drain-within` seconds
-//! (25 by default, under Kubernetes' default grace period of 30) it stops
-//! whatever is left. Set the pod's grace period above it, as long as the
-//! longest call worth waiting for. Without either, SIGTERM stops the
+//! either way, within 3 s) go once it is over. After `--drain-within`
+//! seconds (25 by default) the devices still in calls are sent away too,
+//! at the same pace, and move their calls make before break; the relay
+//! stops once they have gone, at most `--goaway-timeout` (10 s) after the
+//! last was told, with whatever else is left. Set the pod's grace period
+//! above the two together (35 s by default). Without either, SIGTERM stops the
 //! relay at once: every session is closed and devices reconnect by their
 //! own rule. A second SIGTERM, or SIGINT, stops it at once too. The
 //! program exits once its sessions are closed.
@@ -1298,8 +1300,8 @@ async fn stop_on_signal(
         drained = relay.drain(plan) => {
             say_drained_to(&drained.to, drained.named);
             say!(
-                "drained: {} devices sent away, {} left, {} relays below with no other link; stopping",
-                drained.devices, drained.left, drained.relays_below
+                "drained: {} devices sent away, {} left, {} relays below with no other link, {} devices sent away in calls; stopping",
+                drained.devices, drained.left, drained.relays_below, drained.in_calls
             );
         }
         _ = terminate.recv() => say!("SIGTERM again: stopping now"),
@@ -1640,7 +1642,7 @@ async fn stop_cores_on_signal(
     for (orders, _) in orders.iter().zip(&draining).filter(|(_, on)| **on) {
         orders.send_replace(Order::Drain(share.clone()));
     }
-    let (mut devices, mut left, mut relays_below) = (0, 0, 0);
+    let (mut devices, mut left, mut relays_below, mut in_calls) = (0, 0, 0, 0);
     // Where the cores sent devices, each place once.
     let (mut to, mut named): (Vec<Vec<u8>>, bool) = (Vec::new(), false);
     while draining.contains(&true) {
@@ -1648,6 +1650,7 @@ async fn stop_cores_on_signal(
             report = reports.recv() => match report {
                 Some(Report::Drained(core, drained)) => {
                     devices += drained.devices;
+                    in_calls += drained.in_calls;
                     left += drained.left;
                     relays_below += drained.relays_below;
                     named |= drained.named;
@@ -1677,7 +1680,7 @@ async fn stop_cores_on_signal(
     }
     say_drained_to(&to, named);
     say!(
-        "drained: {devices} devices sent away, {left} left, {relays_below} relays below with no other link; stopping"
+        "drained: {devices} devices sent away, {left} left, {relays_below} relays below with no other link, {in_calls} devices sent away in calls; stopping"
     );
     ended(panicked)
 }

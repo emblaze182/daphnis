@@ -1377,6 +1377,7 @@ async fn fault(net: &Network, devices: &[Device], draw: &mut Draw) -> String {
             let draining = spawn_local(async move {
                 let mut drained = moqt_relay::Drained {
                     devices: 0,
+                    in_calls: 0,
                     left: 0,
                     relays_below: 0,
                     to: Vec::new(),
@@ -1392,6 +1393,7 @@ async fn fault(net: &Network, devices: &[Device], draw: &mut Draw) -> String {
                 for drain in drains {
                     let one = drain.await.unwrap();
                     drained.devices += one.devices;
+                    drained.in_calls += one.in_calls;
                     drained.left += one.left;
                     drained.relays_below += one.relays_below;
                 }

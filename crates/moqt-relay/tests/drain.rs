@@ -78,9 +78,13 @@ struct Named {
 }
 
 fn relay(pki: &Pki, name: &str) -> Named {
+    relay_with(pki, name, Limits::default())
+}
+
+fn relay_with(pki: &Pki, name: &str, limits: Limits) -> Named {
     let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
     let address = endpoint.local_addr().unwrap();
-    let relay = Relay::with_locations(Limits::default(), name);
+    let relay = Relay::with_locations(limits, name);
     let serving = relay.clone();
     spawn_local(async move { serving.serve(endpoint).await });
     Named { relay, address }
@@ -541,14 +545,20 @@ async fn a_relay_below_does_not_ask_a_draining_relay_again_and_again() {
     .await;
 }
 
-/// A drain ends when its time is up, even with a call still running: it
-/// says how many devices are left, and the relay can then shut down, as
-/// a pod must before its grace period ends.
+/// When the drain's time is up, the devices still in calls are sent away
+/// too, as a device moves its call make before break. The drain ends once
+/// they have gone, or once their GOAWAY time is up: these two stay, as a
+/// device that cannot move does, and are closed then. The relay can then
+/// shut down, as a pod must before its grace period ends.
 #[tokio::test]
-async fn a_drain_ends_when_its_time_is_up() {
+async fn a_call_still_running_when_the_drain_time_is_up_is_sent_away() {
     run(async {
         let pki = Rc::new(Pki::new());
-        let (r1, r2) = (relay(&pki, "r1"), relay(&pki, "r2"));
+        let limits = Limits {
+            goaway_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let (r1, r2) = (relay_with(&pki, "r1", limits), relay(&pki, "r2"));
         // A call at r1 that never ends: its voice goes on.
         let caller = session(&pki, r1.address, "xx/acme/call/b", 1).await;
         let callee = session(&pki, r1.address, "xx/acme/call/a", 1).await;
@@ -558,20 +568,35 @@ async fn a_drain_ends_when_its_time_is_up() {
         until(|| !heard.borrow().is_empty()).await;
 
         let started = tokio::time::Instant::now();
-        let drained = within(r1.relay.drain(Drain {
-            elsewhere: elsewhere(&r2),
-            per_second: 1_000,
-            within: Duration::from_secs(1),
-        }))
-        .await;
+        let draining = {
+            let (relay, plan) = (
+                r1.relay.clone(),
+                Drain {
+                    elsewhere: elsewhere(&r2),
+                    per_second: 1_000,
+                    within: Duration::from_secs(1),
+                },
+            );
+            spawn_local(async move { relay.drain(plan).await })
+        };
+        // Told when the time is up, not before.
+        let goaway = within(caller.goaway_received()).await.unwrap();
+        let told = started.elapsed();
+        assert!(
+            told >= Duration::from_secs(1) && told < Duration::from_millis(1500),
+            "{told:?}"
+        );
+        assert_eq!(goaway.uri, elsewhere(&r2));
+        within(callee.goaway_received()).await.unwrap();
+        let drained = within(draining).await.unwrap();
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_secs(1) && took < Duration::from_millis(1500),
+            took >= Duration::from_secs(2) && took < Duration::from_millis(2600),
             "{took:?}"
         );
-        assert_eq!((drained.devices, drained.left), (0, 2));
-        // The call ran on.
-        assert!(caller.goaway().is_none() && callee.goaway().is_none());
+        assert_eq!((drained.devices, drained.in_calls), (2, 2), "{drained:?}");
+        within(caller.closed()).await;
+        within(callee.closed()).await;
     })
     .await;
 }

@@ -103,7 +103,7 @@ sequenceDiagram
 - **Failover without losing a call.** A relay below with several links up moves to a better one before the current one fails. A device can move to another relay "make before break": its new session takes over while the old one still carries the call, and what others send it follows it there, at any core relay. In the tests a call moving loses no voice either way.
 - **Local discovery.** A relay answers devices on its local network that look for a relay nearby.
 - **One relay per core.** A relay server runs one relay on each core, all on the one port. The cores share only the register of verified devices.
-- **Draining.** A relay being stopped sends its devices elsewhere at a set pace, so a restart is not a storm.
+- **Draining.** A relay being stopped sends its devices elsewhere at a set pace, so a restart is not a storm. Calls are left a set time to end; those still running then move with their devices, make before break.
 - **Limits before the handshake.** Connections beyond the limits per address and per second are refused before any cryptography is done.
 
 ## Certificates
@@ -217,7 +217,7 @@ On Graviton4 every case delivered 99.98 % or more with a p99 under 1.2 ms. On In
 
 ## How it is checked
 
-- **522 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
+- **524 saved tests,** most of them over real QUIC on loopback: whole networks of core relays, relays below, location servers, an issuer and devices in one test.
 - **A chaos test for a whole relay network** over real QUIC: paths are cut and slowed, relays shut down, die without a word and renew their certificates, and devices move and drop off, all while a call runs and firmware is fetched. Afterwards every device must be where the location service says, the call must carry voice again without a datagram carried twice, and no relay may hold anything left over.
 - **Coverage-guided fuzzing** (libFuzzer) of what a relay reads from others: device certificates, MoQT messages, datagrams and streams, and the director's tracks and answers. What a reader takes must be written back by its writer and read again the same. It runs in an image of its own with a nightly compiler, apart from the build.
 - **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
@@ -226,7 +226,7 @@ On Graviton4 every case delivered 99.98 % or more with a p99 under 1.2 ms. On In
 
 - With more than one core, a relay cannot yet link up to a relay above or answer local discovery.
 - Priorities, delivery timeouts and authorization tokens of MoQT are not handled.
-- A draining relay keeps devices in calls until their calls end, within `--drain-within`, though such a call could now move. A server in a call that moves to another relay is not followed without a gap: the track it sends from the new relay is refused while the old one lasts, and taken a few milliseconds after the old one ends.
+- A server in a call that moves to another relay is not followed without a gap: the track it sends from the new relay is refused while the old one lasts, and taken a few milliseconds after the old one ends.
 - A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side of the connection is not built.
 
 ## Building and testing

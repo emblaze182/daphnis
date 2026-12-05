@@ -326,9 +326,13 @@ pub struct Drain {
     /// The most devices sent away in a second: below what the relays they
     /// go to can take, as each arrives with a handshake.
     pub per_second: u32,
-    /// How long the drain may take: devices in calls that have not ended
-    /// by then are left, and counted, for the shutdown that follows; as a
-    /// pod's grace period, after which it is killed anyway.
+    /// How long devices in calls are left to end their calls. Those still
+    /// in calls then are sent away too, to move their calls make before
+    /// break, and the drain ends once they have gone, at most the GOAWAY
+    /// timeout ([`Limits::goaway_timeout`]) after the last was told. Idle
+    /// devices not yet sent by then are left for the shutdown that
+    /// follows. Under a pod's grace period, after which it is killed
+    /// anyway, `within` and the GOAWAY timeout together.
     pub within: Duration,
 }
 
@@ -680,11 +684,13 @@ pub struct Drained {
     /// Devices sent away that were connected when it started or came
     /// back while it ran.
     pub devices: u64,
+    /// Of those, the devices sent away in calls once `within` was up.
+    pub in_calls: u64,
     /// Relays below still carrying tracks through the relay: they had no
     /// other link to go to. A standby link of a relay below carries none.
     pub relays_below: usize,
-    /// Devices still here when the time was up: in calls that had not
-    /// ended, or told to go and not gone yet.
+    /// Devices still here when it ended: told to go and not gone yet, or
+    /// idle ones not yet told when `within` was up.
     pub left: u64,
     /// The session URIs devices were sent to, in turn; none when there was
     /// nowhere to send them, and none were sent.
@@ -2493,12 +2499,16 @@ impl Relay {
     /// told GOAWAY too, and one with another link hops there, make before
     /// break; idle devices are sent away, at most `plan.per_second` a
     /// second, so they do not arrive elsewhere as a storm; a device in a
-    /// call is left alone until the call is over, then sent away.
-    /// A device still here past the GOAWAY timeout is closed. Returns once
-    /// no device is left, and relays below that hop have had the time to,
-    /// or once `plan.within` is up, the asking included; the relay can
-    /// then be shut down. Relays below that had no other link to go to
-    /// still route through it, and devices still here, are counted.
+    /// call is left alone until the call is over, then sent away. Once
+    /// `plan.within` is up, the asking included, the devices still in
+    /// calls are sent away too, at the same pace: they move their calls
+    /// make before break. A device still here past the GOAWAY timeout is
+    /// closed. Returns once no device is left, and relays below that hop
+    /// have had the time to; or once `plan.within` is up with no device in
+    /// a call; or, with some, once they have gone or the GOAWAY timeout
+    /// has passed since the last was told. The relay can then be shut
+    /// down. Relays below that had no other link to go to still route
+    /// through it, and devices still here, are counted.
     pub async fn drain(&self, plan: Drain) -> Drained {
         let hub = &self.hub;
         let deadline = tokio::time::Instant::now() + plan.within;
@@ -2519,6 +2529,7 @@ impl Relay {
         if to.is_empty() {
             return Drained {
                 devices: 0,
+                in_calls: 0,
                 relays_below: routing(),
                 left: hub.devices.borrow().len() as u64,
                 to: Vec::new(),
@@ -2539,18 +2550,47 @@ impl Relay {
         let per_tick = f64::from(plan.per_second.max(1)) * TICK.as_secs_f64();
         let mut credit = 0.0;
         let mut sent = 0;
+        let mut in_calls_sent = 0;
         // Devices in the order they are sent away, each taken once; one in
         // a call, voice passing, waits aside until its call is over. A
         // tick costs what it sends and the calls, not every device.
         let mut queue: std::collections::VecDeque<u64> =
             hub.devices.borrow().keys().copied().collect();
         let mut aside: Vec<u64> = Vec::new();
+        // Once `plan.within` is up: the devices sent away in calls, and
+        // when the last was told.
+        let mut evacuated: Option<Vec<u64>> = None;
+        let mut last_told = None;
         loop {
-            if hub.devices.borrow().is_empty() || tokio::time::Instant::now() >= deadline {
+            if hub.devices.borrow().is_empty() {
                 break;
             }
-            credit = (credit + per_tick).min(per_tick.max(1.0) * 2.0);
+            let now = tokio::time::Instant::now();
             let in_calls = hub.sessions_in_calls();
+            if now >= deadline && evacuated.is_none() {
+                // Only the calls go now; idle devices not yet told are
+                // left for the shutdown, as the time is up.
+                let devices = hub.devices.borrow();
+                queue = aside
+                    .drain(..)
+                    .chain(queue.drain(..).filter(|id| in_calls.contains(id)))
+                    .filter(|id| devices.contains_key(id))
+                    .collect();
+                evacuated = Some(queue.iter().copied().collect());
+                // At the pace from their first tick: the credit saved up
+                // while the calls ran would send twice as many at once.
+                credit = 0.0;
+            }
+            if let Some(evacuated) = &evacuated {
+                if queue.is_empty() {
+                    let devices = hub.devices.borrow();
+                    let gone = evacuated.iter().all(|id| !devices.contains_key(id));
+                    if gone || last_told.is_none_or(|told| now >= told + timeout) {
+                        break;
+                    }
+                }
+            }
+            credit = (credit + per_tick).min(per_tick.max(1.0) * 2.0);
             aside.retain(|id| {
                 let calling = in_calls.contains(id);
                 if !calling {
@@ -2566,18 +2606,28 @@ impl Relay {
                 let Some(session) = hub.devices.borrow().get(&id).cloned() else {
                     continue;
                 };
-                if in_calls.contains(&id) {
+                if evacuated.is_none() && in_calls.contains(&id) {
                     aside.push(id);
                     continue;
                 }
                 picked.push((id, session));
             }
-            for (_, session) in picked {
+            if evacuated.is_some() && !picked.is_empty() {
+                last_told = Some(now + TICK);
+                in_calls_sent += picked.len() as u64;
+            }
+            // Told one after another over the tick, so the relays named
+            // take their handshakes as a stream: a tick's devices told at
+            // once came as a burst, which cost calls voice in the tests.
+            let count = picked.len() as u32;
+            for (at, (_, session)) in picked.into_iter().enumerate() {
                 credit -= 1.0;
                 sent += 1;
                 add(&hub.drained, 1);
                 let elsewhere = hub.next_elsewhere(&session).unwrap_or_default();
+                let after = TICK * at as u32 / count;
                 hub.keep(spawn_local(async move {
+                    tokio::time::sleep(after).await;
                     if session.send_goaway(&elsewhere, timeout_ms).await.is_err() {
                         return;
                     }
@@ -2598,6 +2648,7 @@ impl Relay {
         }
         Drained {
             devices: sent,
+            in_calls: in_calls_sent,
             relays_below: routing(),
             left: hub.devices.borrow().len() as u64,
             to: to.all(),

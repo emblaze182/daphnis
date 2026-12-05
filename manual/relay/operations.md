@@ -85,7 +85,11 @@ The location server works the same way with its own `--renew`,
   - relays below move to another link if they have one;
   - devices in a call (voice passing) go once the call is over;
   - after `--drain-within` (25 s, the director's answer included) the
-    relay stops whatever is left.
+    devices still in calls are sent away too, at the same pace. A device
+    that moves its call make before break loses no voice, either way;
+  - the relay then stops once they have gone, at most `--goaway-timeout`
+    (10 s) after the last was told, with whatever else is left: a device
+    that stayed, and idle ones not yet sent away.
 - **SIGTERM on a relay that does neither** stops it at once: every
   session is closed, and devices reconnect by their own rule.
 - **A second SIGTERM, or SIGINT,** stops it at once.
@@ -117,9 +121,13 @@ A second fault during the drain stops it at once. With one core, or
 with nowhere to drain to, it stops at once. The location server and the
 issuer always stop at once on such a fault.
 
-Under Kubernetes, set the pod's grace period above `--drain-within`,
-and as long as the longest call worth waiting for. The default 25 s
-fits under Kubernetes' default grace period of 30 s.
+Under Kubernetes, set the pod's grace period above `--drain-within` and
+`--goaway-timeout` together: 35 s with the defaults, more than
+Kubernetes' default of 30 s. Calls shorter than `--drain-within` end on
+their own. Those still running then move, and a drain usually ends soon
+after: in the tests, 200 calls sent away at 1,000 a second were gone
+1.3 s after `--drain-within`, with no voice lost. `--goaway-timeout`
+bounds it for a device that does not move.
 
 The pace matters: a relay core takes about 4,600 new connections a
 second. At 1,000 a second the relays that take the devices keep up; at

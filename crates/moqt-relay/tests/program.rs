@@ -673,6 +673,89 @@ async fn sigterm_drains_every_core_then_stops_the_relay() {
     .await;
 }
 
+/// A call still running when `--drain-within` is up: its devices are
+/// sent away too, then, and the program says so.
+#[tokio::test]
+async fn sigterm_sends_a_call_still_running_away_when_the_drain_time_is_up() {
+    run(async {
+        let mut program = start(&[
+            "--cores",
+            "2",
+            "--drain-to",
+            "127.0.0.1:9",
+            "--drain-within",
+            "1",
+        ])
+        .await;
+        let caller = device_on(&program, "xx/acme/1", Some(0)).await;
+        let callee = device_on(&program, "xx/acme/2", Some(0)).await;
+        let held = wait_for_caller(&callee, "xx/acme/1");
+        // Refused while the callee's subscription is still on its way.
+        let _publication = within(async {
+            loop {
+                let published = caller
+                    .publish(
+                        ns("xx/acme/1"),
+                        b"to-a".to_vec(),
+                        5,
+                        Parameters::default(),
+                        vec![moqt::KeyValue::Int(0x3800, 7)],
+                    )
+                    .await;
+                match published {
+                    Ok(publication) => return publication,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        // Voice, a datagram every 20 ms, until the end.
+        let speaking = caller.clone();
+        let _voice = spawn_local(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(20));
+            for group in 0.. {
+                ticks.tick().await;
+                let mut out = Vec::new();
+                moqt::ObjectDatagram {
+                    track_alias: 5,
+                    group,
+                    object: 0,
+                    priority: None,
+                    properties: None,
+                    end_of_group: false,
+                    content: moqt::ObjectContent::Payload(b"voice"),
+                }
+                .encode(&mut out)
+                .unwrap();
+                if speaking.send_datagram(out.into()).is_err() {
+                    return;
+                }
+            }
+        });
+        within(callee.read_datagram()).await.unwrap();
+        signal(&program, "TERM");
+        let signalled = tokio::time::Instant::now();
+        for device in [&caller, &callee] {
+            let goaway = within(device.goaway_received()).await.unwrap();
+            assert_eq!(goaway.uri, b"127.0.0.1:9");
+        }
+        let told = signalled.elapsed();
+        assert!(told >= Duration::from_secs(1), "{told:?}");
+        caller.close(0, "moved");
+        callee.close(0, "moved");
+        line_with(
+            &mut program,
+            "drained: 2 devices sent away, 0 left, 0 relays below with no other link, \
+             2 devices sent away in calls",
+        )
+        .await;
+        line_with(&mut program, "moqt-relay stopped").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sigterm_without_a_drain_stops_every_core_at_once() {
     run(async {

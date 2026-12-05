@@ -1392,6 +1392,17 @@ fn twice(heard: &RefCell<BTreeMap<u64, u32>>) -> Vec<u64> {
 /// session closes a second later. Nothing may be lost either way, nor
 /// heard twice on one session.
 async fn a_call_moves(net: &Network, server_at: &Named, from: &Named) {
+    a_call_moves_once(net, server_at, from, |_| async {}).await;
+}
+
+/// `a_call_moves`, the device moving once `told` is done, given its first
+/// session while the call runs on it.
+async fn a_call_moves_once<F: Future<Output = ()>>(
+    net: &Network,
+    server_at: &Named,
+    from: &Named,
+    told: impl FnOnce(Session) -> F,
+) {
     let server = server(&net.pki, server_at).await;
     let _watch = within(server.subscribe_tracks(ns("xx/acme"), Parameters::default()))
         .await
@@ -1419,6 +1430,7 @@ async fn a_call_moves(net: &Network, server_at: &Named, from: &Named) {
     let device_speaking = speak_via(via.clone(), Duration::from_millis(5), stop.clone());
     let server_speaking = speak(&server, 9, stop.clone());
     tokio::time::sleep(Duration::from_millis(200)).await;
+    told(old.clone()).await;
 
     let new = device(&net.pki, &net.c3, TARGET, count + 1).await;
     let held = waiting_for(&new, TARGET, b"audio-in");
@@ -1444,6 +1456,69 @@ async fn a_call_moves(net: &Network, server_at: &Named, from: &Named) {
     assert_eq!((twice(&heard_old), twice(&heard_new)), (vec![], vec![]));
     let ended = tokio::time::timeout(Duration::from_millis(10), publication.ended()).await;
     assert!(ended.is_err(), "the server's track ended");
+}
+
+/// A draining relay sends a device away when the drain's time is up, in a
+/// call: it moves its call make before break, as `a_call_moves`, and loses
+/// no voice either way. An idle device there is sent away at once.
+#[tokio::test]
+async fn a_call_at_a_draining_relay_moves_when_the_drain_time_is_up_and_loses_no_voice() {
+    run(async {
+        let net = network().await;
+        let idle = device(
+            &net.pki,
+            &net.c2,
+            "xx/acme/site9/e",
+            moqt_location::next_connect_count(0),
+        )
+        .await;
+        let idle_told = {
+            let idle = idle.clone();
+            spawn_local(async move {
+                let _ = idle.goaway_received().await;
+                let told = tokio::time::Instant::now();
+                idle.close(0, "moved");
+                told
+            })
+        };
+        let to = net.c3.address.to_string().into_bytes();
+        let draining = Rc::new(RefCell::new(None));
+        let started = Rc::new(Cell::new(None));
+        let (relay, holding, starting) = (net.c2.relay.clone(), draining.clone(), started.clone());
+        a_call_moves_once(&net, &net.c1, &net.c2, move |old| async move {
+            let plan = Drain {
+                elsewhere: to.clone(),
+                per_second: 1_000,
+                within: Duration::from_secs(1),
+            };
+            starting.set(Some(tokio::time::Instant::now()));
+            *holding.borrow_mut() = Some(spawn_local(async move { relay.drain(plan).await }));
+            let goaway = within(old.goaway_received()).await.unwrap();
+            let told = starting.get().unwrap().elapsed();
+            assert!(
+                told >= Duration::from_secs(1) && told < Duration::from_millis(1500),
+                "{told:?}"
+            );
+            assert_eq!(goaway.uri, to);
+        })
+        .await;
+        let started = started.get().unwrap();
+        let idle_told = within(idle_told).await.unwrap() - started;
+        assert!(idle_told < Duration::from_millis(200), "{idle_told:?}");
+        let draining = draining.borrow_mut().take().unwrap();
+        let drained = within(draining).await.unwrap();
+        assert_eq!(
+            (drained.devices, drained.in_calls, drained.left),
+            (2, 1, 0),
+            "{drained:?}"
+        );
+        // It ended when the device's first session closed, a second or so
+        // after it was told, not at its GOAWAY time.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1774,7 +1849,13 @@ struct Call {
 /// second (1,000, a drain's pace). Everything runs on one thread, so the
 /// times include the other moves' handshakes. Prints, from each new session's start,
 /// the time until the server took its voice and until the server's voice
-/// reached it there; and the voice lost and heard twice each way.
+/// reached it there; and the voice lost and heard twice each way. With
+/// `DRAIN` set, c2 drains towards c3 instead, at `PACE`, and the calls run
+/// on past its `--drain-within` (`WITHIN` seconds, 1): each device moves
+/// when told; it prints too when they were told and when the drain ended,
+/// both from when `WITHIN` was up. Without it, `BURST` moves (1) start at
+/// once, then the next after the time the pace gives them, as a drain
+/// sends each tick's devices at once.
 /// `cargo test --release -p moqt-relay --all-features --test moves
 /// measure_call_moves -- --ignored --nocapture`
 #[tokio::test]
@@ -1789,6 +1870,17 @@ async fn measure_call_moves() {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1_000);
+        let drain = std::env::var("DRAIN").is_ok();
+        let burst: u32 = std::env::var("BURST")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        let drain_within = Duration::from_secs(
+            std::env::var("WITHIN")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1),
+        );
         const EVERY: Duration = Duration::from_millis(20);
         let net = network().await;
         let server = server(&net.pki, &net.c1).await;
@@ -1860,12 +1952,33 @@ async fn measure_call_moves() {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
 
+        let started = std::time::Instant::now();
+        let draining = drain.then(|| {
+            let relay = net.c2.relay.clone();
+            let plan = Drain {
+                elsewhere: net.c3.address.to_string().into_bytes(),
+                per_second: pace,
+                within: drain_within,
+            };
+            spawn_local(async move {
+                let drained = relay.drain(plan).await;
+                (drained, started.elapsed())
+            })
+        });
         let mut moving = Vec::new();
+        let mut told = Vec::new();
         for call in &set_up {
             let (config, address) = (net.pki.client(), net.c3.address);
             let (name, count) = (call.name.clone(), call.count + 1);
             let (old, via) = (call.old.clone(), call.via.clone());
+            let telling = Rc::new(Cell::new(None));
+            told.push(telling.clone());
             moving.push(spawn_local(async move {
+                if drain {
+                    let goaway = tokio::time::timeout(Duration::from_secs(120), old.goaway_received());
+                    goaway.await.expect("told").unwrap();
+                    telling.set(Some(started.elapsed()));
+                }
                 let new = device_with(config, address, &name, count).await;
                 let up = std::time::Instant::now();
                 let held = waiting_for(&new, &name, b"audio-in");
@@ -1883,11 +1996,32 @@ async fn measure_call_moves() {
                 old.close(0, "moved");
                 (taken, reached, heard_new, (new, voice, subscription))
             }));
-            tokio::time::sleep(Duration::from_secs(1) / pace).await;
+            if !drain && (moving.len() as u32).is_multiple_of(burst.max(1)) {
+                tokio::time::sleep(Duration::from_secs(1) * burst.max(1) / pace).await;
+            }
         }
         let mut moved = Vec::new();
         for task in moving {
-            moved.push(within(task).await.unwrap());
+            let task = tokio::time::timeout(drain_within + WAIT, task);
+            moved.push(task.await.expect("moved").unwrap());
+        }
+        if let Some(draining) = draining {
+            let (drained, ended) = within(draining).await.unwrap();
+            let after = |at: Duration| at.saturating_sub(drain_within).as_secs_f64() * 1e3;
+            let mut told: Vec<f64> = told.iter().map(|one| after(one.get().unwrap())).collect();
+            told.sort_by(f64::total_cmp);
+            println!(
+                "DRAIN within_s={} told_first_ms={:.0} told_p50_ms={:.0} told_last_ms={:.0} \
+                 ended_ms={:.0} devices={} in_calls={} left={}",
+                drain_within.as_secs(),
+                told[0],
+                told[told.len() / 2],
+                told[told.len() - 1],
+                after(ended),
+                drained.devices,
+                drained.in_calls,
+                drained.left,
+            );
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         stop.set(true);
