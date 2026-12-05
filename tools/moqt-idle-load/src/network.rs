@@ -31,11 +31,16 @@
 //!
 //! Every device connects again when its session ends, by the devices'
 //! reconnect rule: after a random wait spread evenly over a window that
-//! starts at `--reconnect-start-ms` (5,000) and doubles on each failed try
-//! up to `--reconnect-max-ms` (60,000), also while the devices first
-//! connect: the RESULT says how many held their subscription by the
-//! deadline (`subscribed`) and how many lost their session and came back
-//! meanwhile (`connect_reconnected`). `--restart kill,term` then stops the
+//! starts at `--reconnect-start-ms` (5,000) and doubles after every wait
+//! up to `--reconnect-max-ms` (60,000); it starts again only after a
+//! session that lasted longer than `--window-reset-after` seconds (60),
+//! and a try with no session after `--handshake-limit-ms` (10,000) has
+//! failed. `--idle` sets the idle time of both ends apart from
+//! `--keepalive` (three keep-alives by default). This holds also while
+//! the devices first connect: the RESULT says how many held their
+//! subscription by the deadline (`subscribed`) and how many lost their
+//! session and came back meanwhile (`connect_reconnected`).
+//! `--restart kill,term` then stops the
 //! relay that many times, by SIGKILL (the devices notice when their idle
 //! time runs out) or by SIGTERM (the relay closes every session at once),
 //! starts it again at once, and measures how the devices come back: when
@@ -610,7 +615,7 @@ fn device_config(
     roots: &RootCertStore,
     issuer: &device_auth::pki::Issuer,
 ) -> Result<ClientConfig, Failure> {
-    let idle = Duration::from_secs(options.keepalive * 3);
+    let idle = Duration::from_secs(options.idle_seconds());
     let keepalive = Some(Duration::from_secs(options.keepalive));
     let mut config = if options.auth {
         let leaf = issuer
@@ -639,10 +644,15 @@ pub struct Plan {
     /// How the relay is stopped each time before it starts again.
     pub restarts: Vec<Restart>,
     /// The devices' reconnect rule: a random wait spread
-    /// evenly over a window that starts here and doubles on each failed
-    /// try up to `window_max`.
+    /// evenly over a window that starts here and doubles after every wait
+    /// up to `window_max`.
     pub window_start: Duration,
     pub window_max: Duration,
+    /// The window starts again only after a session that lasted longer
+    /// than this; otherwise it keeps doubling.
+    pub window_reset_after: Duration,
+    /// A try that has no session after this has failed.
+    pub handshake_limit: Duration,
     /// How long the devices may take to come back after a stop.
     pub back_within: Duration,
     /// How long the first step's calls run after each restart.
@@ -656,6 +666,8 @@ impl Default for Plan {
             restarts: Vec::new(),
             window_start: Duration::from_secs(5),
             window_max: Duration::from_secs(60),
+            window_reset_after: Duration::from_secs(60),
+            handshake_limit: Duration::from_secs(10),
             back_within: Duration::from_secs(900),
             after_seconds: 60,
         }
@@ -777,6 +789,8 @@ struct Way {
     options: Options,
     window_start: Duration,
     window_max: Duration,
+    window_reset_after: Duration,
+    handshake_limit: Duration,
 }
 
 /// One device for the whole run: holds its signal SUBSCRIBE (`device`),
@@ -789,23 +803,34 @@ async fn device_life(
     epoch: Instant,
     reached: mpsc::Sender<u64>,
 ) {
+    let mut window = way.window_start;
     loop {
+        let connected = Instant::now();
         device(number, session.clone(), epoch, reached.clone()).await;
         session.connection().closed().await;
-        let mut window = way.window_start;
+        let mut lasted = connected.elapsed();
         session = loop {
+            // The window starts again only after a session that lasted
+            // long enough; a try that fails or a session that ends soon
+            // after keeps it, and it doubles after every wait.
+            if lasted > way.window_reset_after {
+                window = way.window_start;
+            }
             let salt = epoch.elapsed().as_nanos() as u64;
-            tokio::time::sleep(spread(number, salt, window)).await;
+            let wait = spread(number, salt, window);
+            window = (window * 2).min(way.window_max);
+            fleet
+                .widest_ms
+                .fetch_max(window.as_millis() as u64, Ordering::Relaxed);
+            tokio::time::sleep(wait).await;
             fleet.attempts.fetch_add(1, Ordering::Relaxed);
             let config = way.config.clone();
-            match connect_device(number, &way.endpoint, config, way.relay, way.options).await {
-                Ok(session) => break session,
-                Err(_) => {
+            let connecting = connect_device(number, &way.endpoint, config, way.relay, way.options);
+            match tokio::time::timeout(way.handshake_limit, connecting).await {
+                Ok(Ok(session)) => break session,
+                _ => {
                     fleet.failed.fetch_add(1, Ordering::Relaxed);
-                    window = (window * 2).min(way.window_max);
-                    fleet
-                        .widest_ms
-                        .fetch_max(window.as_millis() as u64, Ordering::Relaxed);
+                    lasted = Duration::ZERO;
                 }
             }
         };
@@ -1163,7 +1188,7 @@ pub async fn load(
     let mut arguments = vec![
         "start".to_string(),
         format!("--cores {}", options.cores),
-        format!("--idle {}", options.keepalive * 3),
+        format!("--idle {}", options.idle_seconds()),
         "--cert {dir}/relay.der --key {dir}/relay.key".to_string(),
     ];
     if options.located {
@@ -1203,7 +1228,7 @@ async fn measure(
 ) -> Result<(), Failure> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(issuer.certificate().to_vec()))?;
-    let idle = Duration::from_secs(options.keepalive * 3);
+    let idle = Duration::from_secs(options.idle_seconds());
     let keepalive = Some(Duration::from_secs(options.keepalive));
     let shared = client_config(roots.clone(), transport(8, 8, idle, keepalive)?)?;
     let endpoints = (0..options.sockets.max(1))
@@ -1279,6 +1304,8 @@ async fn measure(
             options,
             window_start: plan.window_start,
             window_max: plan.window_max,
+            window_reset_after: plan.window_reset_after,
+            handshake_limit: plan.handshake_limit,
         };
         tokio::spawn(device_life(
             number,

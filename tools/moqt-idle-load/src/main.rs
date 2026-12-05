@@ -45,7 +45,8 @@
 //!                    [--cores N] [--sockets N] [--rate N] [--threads N]
 //!                    [--calls N,N,...] [--call-seconds S,S,...]
 //!                    [--restart kill|term,...] [--reconnect-start-ms MS]
-//!                    [--reconnect-max-ms MS] [--back-within S]
+//!                    [--reconnect-max-ms MS] [--window-reset-after S]
+//!                    [--handshake-limit-ms MS] [--idle S] [--back-within S]
 //!                    [--after-seconds S] and the options above
 //!
 //! The relay program then runs on the relay host with `--cores`, and the
@@ -114,6 +115,18 @@ struct Options {
     sockets: usize,
     rate: u64,
     threads: usize,
+    /// The idle time of both ends, in seconds; zero for three keep-alives.
+    idle: u64,
+}
+
+impl Options {
+    fn idle_seconds(&self) -> u64 {
+        if self.idle > 0 {
+            self.idle
+        } else {
+            self.keepalive * 3
+        }
+    }
 }
 
 /// What this run of the program is.
@@ -357,6 +370,7 @@ fn main() -> Result<(), Failure> {
         sockets: 64,
         rate: 0,
         threads: 0,
+        idle: 0,
     };
     let mut plan = network::Plan::default();
     let (mut calls, mut call_seconds) = ("0".to_string(), "20".to_string());
@@ -400,6 +414,11 @@ fn main() -> Result<(), Failure> {
             "--subscribe" => options.subscribe = value.parse::<u8>()? != 0,
             "--window" => options.window = value.parse()?,
             "--keepalive" => options.keepalive = value.parse()?,
+            "--idle" => options.idle = value.parse()?,
+            "--window-reset-after" => plan.window_reset_after = Duration::from_secs(value.parse()?),
+            "--handshake-limit-ms" => {
+                plan.handshake_limit = Duration::from_millis(value.parse::<u64>()?.max(1))
+            }
             "--concurrency" => options.concurrency = value.parse()?,
             "--reach" => options.reach = value.parse()?,
             "--rounds" => options.rounds = value.parse()?,
@@ -518,7 +537,7 @@ async fn measure(options: Options) -> Result<(), Failure> {
         .args(["--listen", "127.0.0.1:0", "--stats", "1"])
         .args(relay_limits)
         .args(identity)
-        .args(["--idle", &(options.keepalive * 3).to_string()])
+        .args(["--idle", &options.idle_seconds().to_string()])
         .stdout(Stdio::piped())
         .spawn()?;
     let relay_pid = child.id();
@@ -583,7 +602,7 @@ async fn run(
     let certificate = CertificateDer::from(std::fs::read(certificate_file)?);
     let mut roots = RootCertStore::empty();
     roots.add(certificate)?;
-    let idle = Duration::from_secs(options.keepalive * 3);
+    let idle = Duration::from_secs(options.idle_seconds());
     // The device sends the keep-alives: only its packets keep a NAT open.
     let keepalive = Some(Duration::from_secs(options.keepalive));
     let device_config = client_config(roots.clone(), transport(4, 4, idle, keepalive)?)?;
