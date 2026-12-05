@@ -200,9 +200,12 @@ ulimit -n 200000
 DEV=\$(ip route show default | awk '{print \$5; exit}')
 # The network card's drop counters: allowances exceeded and queue drops.
 counters() { ethtool -S "\$DEV" | grep -E 'allowance_exceeded|queue_[0-9]+_rx_drops' | grep -v ': 0\$'; }
-# The relay server's counters, every two minutes, for the result.
+# The relay server's counters, every two minutes, for the result, with
+# where the network card's interrupts land, CPU by CPU.
 relay_counters() {
-  ( while sleep 120; do { echo RELAY-COUNTERS-BEGIN; counters; echo RELAY-COUNTERS-END; } > /dev/console; done ) &
+  ( while sleep 120; do
+      { echo RELAY-COUNTERS-BEGIN; counters; grep -E 'CPU|Tx-Rx' /proc/interrupts; echo RELAY-COUNTERS-END; } > /dev/console
+    done ) &
 }
 # The load server's result, compressed, to the console.
 print_result() {

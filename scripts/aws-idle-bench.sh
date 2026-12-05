@@ -12,8 +12,19 @@
 # and hold their waiting SUBSCRIBE; then the relay's memory a device, its
 # CPU over a quiet WINDOW, the time to reach REACH devices each way, and
 # CALLS calls (two voice legs each, a datagram every 20 ms each way) for
-# CALL_SECONDS. The infrastructure, its cleanup and the reading of the
-# servers' consoles are in aws-bench-common.sh.
+# CALL_SECONDS; both may be lists, steps of calls one after another, the
+# last time kept for the steps after it. RESTART then stops the relay and
+# starts it again (kill, term or both in turn), and measures how the
+# devices come back by their reconnect rule, then runs the first
+# step's calls again. The infrastructure, its cleanup and the reading of
+# the servers' consoles are in aws-bench-common.sh.
+#
+# One relay core on a small server, pinned to its second CPU, the first
+# left to the kernel:
+#
+#   RELAY_TYPE=r8g.large LOAD_TYPE=r8g.4xlarge CORES=1 RELAY_CPUS=1 \
+#   DEVICES=100000 RATE=1000 CALLS=200,400,600 CALL_SECONDS=600,60 \
+#   RESTART=kill,term MAX_MINUTES=120 PROFILE=myprofile scripts/aws-idle-bench.sh
 #
 # Cost: two r8g.4xlarge for about 20 minutes, about 1 USD. They count 32
 # vCPUs against the quota for standard instances.
@@ -27,9 +38,15 @@
 #   KEEPALIVE     seconds between a device's keep-alives (default: 10)
 #   WINDOW        the quiet window, in seconds (default: 60)
 #   REACH         devices reached each way (default: 1000)
-#   CALLS         calls, two voice legs each (default: 100)
-#   CALL_SECONDS  how long the calls are measured (default: 30)
+#   CALLS         calls, two voice legs each, or steps of them (default: 100)
+#   CALL_SECONDS  how long the calls are measured, each step (default: 30)
 #   AUTH          devices with certificates, 1 or 0 (default: 1)
+#   RELAY_CPUS    the CPUs the relay runs on, for taskset (default: all)
+#   RESTART       kill, term or both, comma separated (default: none)
+#   RECONNECT_START_MS, RECONNECT_MAX_MS  the devices' reconnect window,
+#                 first and widest (default: 5000 and 60000)
+#   BACK_WITHIN   seconds the devices may take to come back (default: 900)
+#   AFTER_SECONDS how long the calls run after a restart (default: 60)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,13 +65,23 @@ REACH=${REACH:-1000}
 CALLS=${CALLS:-100}
 CALL_SECONDS=${CALL_SECONDS:-30}
 AUTH=${AUTH:-1}
+RELAY_CPUS=${RELAY_CPUS:-}
+RESTART=${RESTART:-}
+RECONNECT_START_MS=${RECONNECT_START_MS:-5000}
+RECONNECT_MAX_MS=${RECONNECT_MAX_MS:-60000}
+BACK_WITHIN=${BACK_WITHIN:-900}
+AFTER_SECONDS=${AFTER_SECONDS:-60}
+pin=""
+[ -n "$RELAY_CPUS" ] && pin="taskset -c $RELAY_CPUS"
+restart=""
+[ -n "$RESTART" ] && restart="--restart $RESTART"
 # shellcheck source=scripts/aws-bench-common.sh
 . scripts/aws-bench-common.sh
 
 { prologue; cat <<EOF
 relay_counters
 BIN=/bench/target/release/moqt-idle-load
-\$BIN --part relay-host --control $RELAY_IP:$CONTROL_PORT --listen $RELAY_IP:17443 &
+$pin \$BIN --part relay-host --control $RELAY_IP:$CONTROL_PORT --listen $RELAY_IP:17443 &
 host=\$!
 sleep 2
 kill -0 \$host && step "relay-host listening"
@@ -66,14 +93,15 @@ EOF
 { prologue; cat <<EOF
 set +x
 BIN=/bench/target/release/moqt-idle-load
-for attempt in \$(seq 240); do
+# A small relay server builds for longer than this one.
+for attempt in \$(seq 480); do
   timeout 1 bash -c '</dev/tcp/$RELAY_IP/$CONTROL_PORT' 2>/dev/null && break
-  [ \$attempt = 240 ] && fail "no relay-host on $RELAY_IP:$CONTROL_PORT within 20 minutes"
+  [ \$attempt = 480 ] && fail "no relay-host on $RELAY_IP:$CONTROL_PORT within 40 minutes"
   sleep 5
 done
 step "relay-host reached"
 {
-  echo "RELAY TYPE: $RELAY_TYPE"
+  echo "RELAY TYPE: $RELAY_TYPE, relay on CPUs: ${RELAY_CPUS:-all}"
   echo "LOAD TYPE: $LOAD_TYPE"
   echo "KERNEL: \$(uname -r)"
   lscpu | grep -E 'Model name|^CPU\\(s\\)|Thread\\(s\\) per core'
@@ -86,7 +114,9 @@ step "relay-host reached"
 timeout $(( (MAX_MINUTES - 10) * 60 )) \$BIN --part load --control $RELAY_IP:$CONTROL_PORT --relay-ip $RELAY_IP \\
   --devices $DEVICES --cores $CORES --rate $RATE --concurrency $CONCURRENCY \\
   --sockets $SOCKETS --keepalive $KEEPALIVE --window $WINDOW --reach $REACH \\
-  --calls $CALLS --call-seconds $CALL_SECONDS --auth $AUTH \\
+  --calls $CALLS --call-seconds $CALL_SECONDS --auth $AUTH $restart \\
+  --reconnect-start-ms $RECONNECT_START_MS --reconnect-max-ms $RECONNECT_MAX_MS \\
+  --back-within $BACK_WITHIN --after-seconds $AFTER_SECONDS \\
   >> /bench/result.txt 2> >(while read -r line; do step "\$line"; echo "\$line" >> /bench/result.txt; done)
 status=\$?
 sleep 1

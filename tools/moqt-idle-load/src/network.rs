@@ -10,7 +10,11 @@
 //! `READY ADDRESS`; `sample` answers `SAMPLE` with the relay's resident
 //! memory, the CPU seconds of all its threads, the datagrams the kernel
 //! dropped at its port and the subscriptions waiting on all its cores;
-//! `stop` ends it, as does the end of the control connection.
+//! `stop` ends it with SIGKILL, as a crash would, as does the end of the
+//! control connection; `term` with SIGTERM, a clean stop that closes every
+//! session. A sample also gives each CPU's busy and interrupt time on the
+//! relay's server (`/proc/stat`), so a relay pinned to one CPU shows what
+//! the kernel took on the others.
 //!
 //! The load makes an issuer and the relay's certificate, starts the relay
 //! with `--cores`, and connects the devices from `--sockets` sockets, at
@@ -20,7 +24,23 @@
 //! server. After the idle window and the reaching, `--calls N` runs N
 //! calls as 2N voice legs on the first 2N devices: each leg sends a
 //! datagram every 20 ms to the server and gets one every 20 ms from it,
-//! for `--call-seconds`.
+//! for `--call-seconds`. `--calls` and `--call-seconds` may be lists
+//! (`300,600,900` and `600,60`, the last time kept for the steps after):
+//! each step runs on devices of its own and prints its RESULT line, with
+//! the relay's memory and CPU every minute meanwhile.
+//!
+//! Every device connects again when its session ends, by the devices'
+//! reconnect rule: after a random wait spread evenly over a window that
+//! starts at `--reconnect-start-ms` (5,000) and doubles on each failed try
+//! up to `--reconnect-max-ms` (60,000). `--restart kill,term` then stops the
+//! relay that many times, by SIGKILL (the devices notice when their idle
+//! time runs out) or by SIGTERM (the relay closes every session at once),
+//! starts it again at once, and measures how the devices come back: when
+//! the first, half, 90 %, 99 % and all of them hold their subscription
+//! again, the tries and failed tries, the relay's CPU and the kernel's
+//! drops, within `--back-within` seconds (900). Then the server sessions
+//! connect again and the first step's calls run for `--after-seconds`
+//! (60).
 
 use crate::{
     device, device_name, device_namespace, device_setup, percentile, send_signal, server_inbox,
@@ -28,7 +48,7 @@ use crate::{
 };
 use moqt::session::Role;
 use moqt::{Namespace, ObjectContent, ObjectDatagram, Parameters};
-use moqt_quic::{client_config, shared_port, transport, Session};
+use moqt_quic::{client_config, shared_port, transport, Session, TrackWatch};
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::RootCertStore;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
@@ -40,6 +60,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
+
+/// A step of calls that delivers less than this share of the voice either
+/// way is the last one: the relay is past what it carries.
+const OVERLOADED: f64 = 0.99;
 
 /// A voice frame every 20 ms.
 const PACKET_INTERVAL: Duration = Duration::from_millis(20);
@@ -88,6 +112,57 @@ impl Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// SIGTERM, then waits for the relay to end, at most 30 s before
+    /// SIGKILL.
+    fn terminate(mut self) {
+        // SAFETY: a signal to our own child, which has not been waited for.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.stop();
+    }
+}
+
+/// The most CPUs a sample reports.
+const CPUS: usize = 4;
+
+/// Each CPU's busy and interrupt seconds since boot, from `/proc/stat`:
+/// busy is everything but idle and I/O wait, interrupt the hard and soft
+/// interrupts, where the kernel does its network work.
+fn cpu_times() -> Vec<(f64, f64)> {
+    let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
+        return Vec::new();
+    };
+    cpu_times_of(&stat)
+}
+
+fn cpu_times_of(stat: &str) -> Vec<(f64, f64)> {
+    // USER_HZ, 100 on Linux.
+    const TICKS: f64 = 100.0;
+    stat.lines()
+        .filter(|line| {
+            line.strip_prefix("cpu")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .take(CPUS)
+        .map(|line| {
+            let ticks: Vec<f64> = line
+                .split_whitespace()
+                .skip(1)
+                .map(|word| word.parse().unwrap_or(0.0))
+                .collect();
+            let at = |index: usize| ticks.get(index).copied().unwrap_or(0.0);
+            // user nice system idle iowait irq softirq steal
+            let busy = at(0) + at(1) + at(2) + at(5) + at(6) + at(7);
+            (busy / TICKS, (at(5) + at(6)) / TICKS)
+        })
+        .collect()
 }
 
 /// The relay server's side: runs the relay program for one load at a time.
@@ -139,17 +214,32 @@ fn serve(stream: TcpStream, listen: SocketAddr, files: &std::path::Path) -> Resu
                         .lock()
                         .map(|cores| cores.values().sum())
                         .unwrap_or(0);
+                    let cpus: Vec<String> = cpu_times()
+                        .iter()
+                        .map(|(busy, interrupts)| format!("{busy:.2}/{interrupts:.2}"))
+                        .collect();
                     writeln!(
                         reply,
-                        "SAMPLE {} {:.6} {} {waiting}",
+                        "SAMPLE {} {:.6} {} {waiting} {}",
                         crate::resident_bytes(pid),
                         all_threads_cpu(pid),
                         crate::relay_drops(relay.port),
+                        if cpus.is_empty() {
+                            "-".to_string()
+                        } else {
+                            cpus.join(",")
+                        },
                     )?;
                 }
                 Some("stop") => {
                     if let Some(old) = running.take() {
                         old.stop();
+                    }
+                    writeln!(reply, "STOPPED")?;
+                }
+                Some("term") => {
+                    if let Some(old) = running.take() {
+                        old.terminate();
                     }
                     writeln!(reply, "STOPPED")?;
                 }
@@ -243,6 +333,32 @@ struct Sample {
     cpu: f64,
     drops: u64,
     waiting: u64,
+    /// The relay server's first CPUs: busy and interrupt seconds since
+    /// boot.
+    cpus: [(f64, f64); CPUS],
+    count: usize,
+}
+
+impl Sample {
+    /// Each CPU's busy and interrupt share between `earlier` and this
+    /// sample, `seconds` apart, as `busy=0.12,0.97 interrupts=0.10,0.01`.
+    fn cpu_split(&self, earlier: &Sample, seconds: f64) -> String {
+        let seconds = seconds.max(0.001);
+        let share = |pick: fn(&(f64, f64)) -> f64| {
+            (0..self.count.min(earlier.count))
+                .map(|cpu| {
+                    let used = pick(&self.cpus[cpu]) - pick(&earlier.cpus[cpu]);
+                    format!("{:.3}", used / seconds)
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "cpus_busy={} cpus_interrupts={}",
+            share(|cpu| cpu.0),
+            share(|cpu| cpu.1)
+        )
+    }
 }
 
 impl Host {
@@ -273,15 +389,24 @@ impl Host {
             .ok_or_else(|| format!("the relay host answered {line:?}"))?
             .split_whitespace()
             .collect();
-        let [memory, cpu, drops, waiting] = numbers[..] else {
+        let [memory, cpu, drops, waiting, cpus] = numbers[..] else {
             return Err(format!("a sample of {} numbers", numbers.len()).into());
         };
-        Ok(Sample {
+        let mut sample = Sample {
             memory: memory.parse()?,
             cpu: cpu.parse()?,
             drops: drops.parse()?,
             waiting: waiting.parse()?,
-        })
+            ..Sample::default()
+        };
+        for (at, times) in cpus.split(',').filter(|times| *times != "-").enumerate() {
+            let (busy, interrupts) = times.split_once('/').ok_or("a CPU without its times")?;
+            if at < CPUS {
+                sample.cpus[at] = (busy.parse()?, interrupts.parse()?);
+                sample.count = at + 1;
+            }
+        }
+        Ok(sample)
     }
 }
 
@@ -503,7 +628,524 @@ fn device_config(
     Ok(config)
 }
 
-pub async fn load(options: Options, control: SocketAddr, relay_ip: IpAddr) -> Result<(), Failure> {
+/// What a load does after the idle window and the reaching.
+pub struct Plan {
+    /// The calls in steps: each step's calls and how long they run, in
+    /// seconds.
+    pub steps: Vec<(usize, u64)>,
+    /// How the relay is stopped each time before it starts again.
+    pub restarts: Vec<Restart>,
+    /// The devices' reconnect rule: a random wait spread
+    /// evenly over a window that starts here and doubles on each failed
+    /// try up to `window_max`.
+    pub window_start: Duration,
+    pub window_max: Duration,
+    /// How long the devices may take to come back after a stop.
+    pub back_within: Duration,
+    /// How long the first step's calls run after each restart.
+    pub after_seconds: u64,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            restarts: Vec::new(),
+            window_start: Duration::from_secs(5),
+            window_max: Duration::from_secs(60),
+            back_within: Duration::from_secs(900),
+            after_seconds: 60,
+        }
+    }
+}
+
+/// How the relay is stopped before it starts again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Restart {
+    /// SIGKILL, as a crash: the devices notice when their idle time runs
+    /// out.
+    Kill,
+    /// SIGTERM: the relay closes every session as it stops.
+    Term,
+}
+
+impl Restart {
+    pub fn parse(word: &str) -> Result<Self, Failure> {
+        match word {
+            "kill" => Ok(Self::Kill),
+            "term" => Ok(Self::Term),
+            other => Err(format!("unknown restart {other:?}: kill or term").into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Term => "term",
+        }
+    }
+
+    /// The relay host's command.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Kill => "stop",
+            Self::Term => "term",
+        }
+    }
+}
+
+/// The calls and how long they run, from `--calls` and `--call-seconds`
+/// as lists: the last time is kept for the steps after it.
+pub fn steps_of(calls: &str, seconds: &str) -> Result<Vec<(usize, u64)>, Failure> {
+    let seconds = seconds
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<u64>, _>>()?;
+    calls
+        .split(',')
+        .enumerate()
+        .map(|(at, count)| {
+            let time = seconds.get(at).or(seconds.last()).copied().unwrap_or(20);
+            Ok((count.parse()?, time))
+        })
+        .filter(|step: &Result<(usize, u64), Failure>| !matches!(step, Ok((0, _))))
+        .collect()
+}
+
+/// A wait spread evenly over `window`, different for each device and try.
+fn spread(number: usize, salt: u64, window: Duration) -> Duration {
+    // splitmix64 over the device and the salt.
+    let mut z = ((number as u64) << 32 ^ salt).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let micros = window.as_micros().max(1) as u64;
+    Duration::from_micros(z % micros)
+}
+
+/// The devices as they stand: each one's session now, and how their
+/// reconnects went.
+struct Fleet {
+    sessions: Vec<Mutex<Option<Session>>>,
+    attempts: AtomicU64,
+    failed: AtomicU64,
+    back: AtomicU64,
+    /// The widest reconnect window any device reached, in milliseconds.
+    widest_ms: AtomicU64,
+}
+
+impl Fleet {
+    fn session(&self, number: usize) -> Option<Session> {
+        self.sessions.get(number)?.lock().ok()?.clone()
+    }
+
+    fn open(&self) -> usize {
+        (0..self.sessions.len())
+            .filter(|number| {
+                self.session(*number)
+                    .is_some_and(|session| session.connection().close_reason().is_none())
+            })
+            .count()
+    }
+}
+
+/// Connects device `number` and opens its MoQT session.
+async fn connect_device(
+    number: usize,
+    endpoint: &Endpoint,
+    config: ClientConfig,
+    relay: SocketAddr,
+    options: Options,
+) -> Result<Session, Failure> {
+    let connection = endpoint.connect_with(config, relay, "localhost")?.await?;
+    let setup = if options.located {
+        device_setup(number, options.auth)
+    } else {
+        Vec::new()
+    };
+    Ok(Session::start(connection, Role::Client, setup).await?)
+}
+
+/// What a device needs to connect again.
+struct Way {
+    endpoint: Endpoint,
+    config: ClientConfig,
+    relay: SocketAddr,
+    options: Options,
+    window_start: Duration,
+    window_max: Duration,
+}
+
+/// One device for the whole run: holds its signal SUBSCRIBE (`device`),
+/// and when its session ends connects again by the reconnect rule.
+async fn device_life(
+    number: usize,
+    mut session: Session,
+    way: Way,
+    fleet: Arc<Fleet>,
+    epoch: Instant,
+    reached: mpsc::Sender<u64>,
+) {
+    loop {
+        device(number, session.clone(), epoch, reached.clone()).await;
+        session.connection().closed().await;
+        let mut window = way.window_start;
+        session = loop {
+            let salt = epoch.elapsed().as_nanos() as u64;
+            tokio::time::sleep(spread(number, salt, window)).await;
+            fleet.attempts.fetch_add(1, Ordering::Relaxed);
+            let config = way.config.clone();
+            match connect_device(number, &way.endpoint, config, way.relay, way.options).await {
+                Ok(session) => break session,
+                Err(_) => {
+                    fleet.failed.fetch_add(1, Ordering::Relaxed);
+                    window = (window * 2).min(way.window_max);
+                    fleet
+                        .widest_ms
+                        .fetch_max(window.as_millis() as u64, Ordering::Relaxed);
+                }
+            }
+        };
+        if let Ok(mut slot) = fleet.sessions[number].lock() {
+            *slot = Some(session.clone());
+        }
+        fleet.back.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The server sessions, one on every core, as the call server holds; once
+/// they `watch`, each asks for the devices' tracks by prefix, and the
+/// requests are kept while the sessions last.
+struct Servers {
+    sessions: Vec<Session>,
+    tracks: Vec<TrackWatch>,
+    /// Device voices the servers took.
+    voices: Arc<AtomicU64>,
+}
+
+impl Servers {
+    /// Asks for the devices' tracks on every server session, and takes
+    /// what they publish; signals are reported to `reached`.
+    async fn watch(&mut self, epoch: Instant, reached: mpsc::Sender<u64>) -> Result<(), Failure> {
+        for server in &self.sessions {
+            let prefix = Namespace::new(["rs", "idle"]);
+            self.tracks.push(
+                server
+                    .subscribe_tracks(prefix, Parameters::default())
+                    .await?,
+            );
+            tokio::spawn(server_inbox(
+                server.clone(),
+                epoch,
+                reached.clone(),
+                self.voices.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn servers_up(
+    options: Options,
+    endpoints: &[Endpoint],
+    relay: SocketAddr,
+    config: &ClientConfig,
+) -> Result<Servers, Failure> {
+    let mut sessions = Vec::with_capacity(options.cores);
+    for core in 0..options.cores {
+        let mut config = config.clone();
+        if options.cores > 1 {
+            shared_port::to_core(&mut config, core);
+        }
+        let endpoint = &endpoints[core % endpoints.len()];
+        let connection = endpoint.connect_with(config, relay, "localhost")?.await?;
+        sessions.push(Session::start(connection, Role::Client, vec![]).await?);
+    }
+    Ok(Servers {
+        sessions,
+        tracks: Vec::new(),
+        voices: Arc::new(AtomicU64::new(0)),
+    })
+}
+
+/// Where a run is, for the steps of calls and the restarts.
+struct Run<'a> {
+    options: Options,
+    host: &'a mut Host,
+    fleet: Arc<Fleet>,
+    epoch: Instant,
+    idle_cpu: f64,
+    /// The next device a step of calls takes.
+    next: usize,
+}
+
+impl Run<'_> {
+    /// `count` calls, two voice legs each, on devices of their own, for
+    /// `seconds`: their RESULT line, and the share of the voice delivered
+    /// in the direction that lost most.
+    async fn calls(
+        &mut self,
+        label: &str,
+        count: usize,
+        seconds: u64,
+        servers: &Servers,
+    ) -> Result<(String, f64), Failure> {
+        let options = self.options;
+        let back_before = self.fleet.back.load(Ordering::Relaxed);
+        let legs = (2 * count).min(options.devices);
+        if self.next + legs > options.devices {
+            self.next = 0;
+        }
+        let first = self.next;
+        self.next += legs;
+        let calls = Arc::new(Calls {
+            epoch: self.epoch,
+            go: AtomicBool::new(false),
+            measuring: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            up_ready: AtomicU64::new(0),
+            down_ready: AtomicU64::new(0),
+            up_sent: AtomicU64::new(0),
+            up_received: AtomicU64::new(0),
+            down_sent: AtomicU64::new(0),
+            down_received: AtomicU64::new(0),
+            up_latency: Histogram::new(),
+            down_latency: Histogram::new(),
+        });
+        let waiting_before = self.host.sample()?.waiting;
+        let voices_before = servers.voices.load(Ordering::Relaxed);
+        let phase = |at: usize| PACKET_INTERVAL.mul_f64(at as f64 / legs as f64);
+        for at in 0..legs {
+            let number = first + at;
+            let session = self
+                .fleet
+                .session(number)
+                .ok_or_else(|| format!("device {number} has no session"))?;
+            tokio::spawn(device_leg(number, session, calls.clone(), phase(at)));
+        }
+        for server in &servers.sessions {
+            tokio::spawn(hear_voice(server.clone(), calls.clone(), true));
+        }
+        // The devices' SUBSCRIBEs for the voice wait at the relay, and the
+        // server has taken their voice.
+        let setup_started = Instant::now();
+        loop {
+            let waiting = self.host.sample()?.waiting;
+            let taken = servers.voices.load(Ordering::Relaxed) - voices_before;
+            if waiting >= waiting_before + legs as u64 && taken >= legs as u64 {
+                break;
+            }
+            if setup_started.elapsed() > SUBSCRIBED_WITHIN {
+                calls.stop.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "{label}: calls not set up: {} of {legs} voice subscriptions waiting, \
+                     {taken} of {legs} voices taken",
+                    waiting.saturating_sub(waiting_before)
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        calls.up_ready.store(legs as u64, Ordering::Relaxed);
+        for at in 0..legs {
+            let number = first + at;
+            let server = servers.sessions[number % options.cores].clone();
+            tokio::spawn(server_leg(number, server, calls.clone(), phase(at)));
+        }
+        while calls.down_ready.load(Ordering::Relaxed) < legs as u64 {
+            if setup_started.elapsed() > SUBSCRIBED_WITHIN {
+                calls.stop.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "{label}: calls not set up: {} of {legs} voices to the devices taken",
+                    calls.down_ready.load(Ordering::Relaxed)
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let setup_seconds = setup_started.elapsed().as_secs_f64();
+        eprintln!("progress: {label}: {legs} voice legs set up in {setup_seconds:.1} s");
+        calls.go.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let voice_before = self.host.sample()?;
+        let measured = Instant::now();
+        calls.measuring.store(true, Ordering::Relaxed);
+        // A line a minute: the relay's memory, CPU and how the voice fares.
+        let mut last = voice_before;
+        let mut left = seconds;
+        while left > 0 {
+            let chunk = left.min(60);
+            tokio::time::sleep(Duration::from_secs(chunk)).await;
+            left -= chunk;
+            if left > 0 {
+                let now = self.host.sample()?;
+                let ratio = |received: &AtomicU64, sent: &AtomicU64| {
+                    received.load(Ordering::Relaxed) as f64
+                        / sent.load(Ordering::Relaxed).max(1) as f64
+                };
+                eprintln!(
+                    "progress: {label}: {:.0} s, relay {:.0} MiB, cpu {:.3}, {}, \
+                     up {:.4} down {:.4}, drops {}",
+                    measured.elapsed().as_secs_f64(),
+                    now.memory as f64 / 1048576.0,
+                    (now.cpu - last.cpu) / chunk as f64,
+                    now.cpu_split(&last, chunk as f64),
+                    ratio(&calls.up_received, &calls.up_sent),
+                    ratio(&calls.down_received, &calls.down_sent),
+                    now.drops - voice_before.drops,
+                );
+                last = now;
+            }
+        }
+        calls.measuring.store(false, Ordering::Relaxed);
+        let voice_after = self.host.sample()?;
+        let elapsed = measured.elapsed().as_secs_f64();
+        // Let the last frames arrive before counting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        calls.stop.store(true, Ordering::Relaxed);
+        let seconds = seconds.max(1) as f64;
+        let voice_cpu = (voice_after.cpu - voice_before.cpu) / elapsed;
+        let up_sent = calls.up_sent.load(Ordering::Relaxed);
+        let down_sent = calls.down_sent.load(Ordering::Relaxed);
+        let ratio = |received: &AtomicU64, sent: u64| {
+            received.load(Ordering::Relaxed) as f64 / sent.max(1) as f64
+        };
+        // The calls end before the next step: their tracks go.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let delivered =
+            ratio(&calls.up_received, up_sent).min(ratio(&calls.down_received, down_sent));
+        // Devices that lost their session during the step and came back.
+        let reconnected = self.fleet.back.load(Ordering::Relaxed) - back_before;
+        let line = format!(
+            "RESULT calls step={label} calls={count} legs={legs} call_seconds={seconds:.0} \
+             call_setup_s={setup_seconds:.1} voice_in_per_s={:.0} voice_cpu={voice_cpu:.4} \
+             voice_us_per_datagram={:.2} \
+             up_delivered={:.4} up_p50_ms={:.2} up_p99_ms={:.2} up_max_ms={:.2} \
+             down_delivered={:.4} down_p50_ms={:.2} down_p99_ms={:.2} down_max_ms={:.2} \
+             voice_drops={} relay_kb_per_device={:.2} reconnected={reconnected} {}",
+            (up_sent + down_sent) as f64 / seconds,
+            (voice_cpu - self.idle_cpu) * seconds / (up_sent + down_sent).max(1) as f64 * 1e6,
+            ratio(&calls.up_received, up_sent),
+            calls.up_latency.percentile(0.50),
+            calls.up_latency.percentile(0.99),
+            calls.up_latency.percentile(1.0),
+            ratio(&calls.down_received, down_sent),
+            calls.down_latency.percentile(0.50),
+            calls.down_latency.percentile(0.99),
+            calls.down_latency.percentile(1.0),
+            voice_after.drops - voice_before.drops,
+            voice_after.memory as f64 / options.devices as f64 / 1024.0,
+            voice_after.cpu_split(&voice_before, elapsed),
+        );
+        Ok((line, delivered))
+    }
+
+    /// Stops the relay as `restart` says, starts it again with `start`,
+    /// and waits for the devices to come back: its RESULT line.
+    async fn restart(
+        &mut self,
+        restart: Restart,
+        start: &str,
+        back_within: Duration,
+    ) -> Result<String, Failure> {
+        let devices = self.options.devices as u64;
+        let (attempts, failed, back) = (
+            self.fleet.attempts.load(Ordering::Relaxed),
+            self.fleet.failed.load(Ordering::Relaxed),
+            self.fleet.back.load(Ordering::Relaxed),
+        );
+        eprintln!("progress: restart {}: stopping the relay", restart.name());
+        let asked = Instant::now();
+        let stopped = self.host.ask(restart.command())?;
+        if stopped != "STOPPED" {
+            return Err(format!("the relay host answered {stopped:?}").into());
+        }
+        let stop_seconds = asked.elapsed().as_secs_f64();
+        let stopped_at = Instant::now();
+        let ready = self.host.ask(start)?;
+        if !ready.starts_with("READY ") {
+            return Err(format!("the relay host answered {ready:?}").into());
+        }
+        let started = self.host.sample()?;
+        // When the first device, half, 90 %, 99 % and all were back.
+        let shares = [0.0, 0.5, 0.9, 0.99, 1.0];
+        let mut marks: [Option<f64>; 5] = [None; 5];
+        let mut last = started;
+        let mut last_at = Instant::now();
+        let mut busiest = 0.0_f64;
+        let mut busiest_split = String::new();
+        let mut said = Instant::now();
+        let end = loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = self.host.sample()?;
+            let at = stopped_at.elapsed().as_secs_f64();
+            for (mark, share) in marks.iter_mut().zip(shares) {
+                let needed = ((devices as f64 * share).ceil() as u64).max(1);
+                if mark.is_none() && now.waiting >= needed {
+                    *mark = Some(at);
+                }
+            }
+            let interval = last_at.elapsed().as_secs_f64();
+            let cpu = (now.cpu - last.cpu) / interval;
+            if cpu > busiest {
+                busiest = cpu;
+                busiest_split = now.cpu_split(&last, interval);
+            }
+            if said.elapsed() >= PROGRESS_EVERY {
+                eprintln!(
+                    "progress: restart {}: {at:.0} s, {} of {devices} back, {} tries, {} failed, \
+                     relay cpu {cpu:.3}, {}, drops {}",
+                    restart.name(),
+                    now.waiting,
+                    self.fleet.attempts.load(Ordering::Relaxed) - attempts,
+                    self.fleet.failed.load(Ordering::Relaxed) - failed,
+                    now.cpu_split(&last, interval),
+                    now.drops - started.drops,
+                );
+                said = Instant::now();
+            }
+            last = now;
+            last_at = Instant::now();
+            if now.waiting >= devices || stopped_at.elapsed() > back_within {
+                break now;
+            }
+        };
+        let seconds = |mark: Option<f64>| mark.map_or("never".to_string(), |at| format!("{at:.1}"));
+        let first = marks[0].unwrap_or(0.0);
+        let all = marks[4].unwrap_or(stopped_at.elapsed().as_secs_f64());
+        let storm = (all - first).max(1.0);
+        let returned = self.fleet.back.load(Ordering::Relaxed) - back;
+        Ok(format!(
+            "RESULT restart kind={} stop_s={stop_seconds:.1} first_back_s={} half_back_s={} \
+             back_90_s={} back_99_s={} all_back_s={} back={} of={devices} tries={} failed={} \
+             widest_window_s={:.0} relay_cpu={:.3} relay_cpu_busiest={busiest:.3} \
+             connect_cpu_us={:.0} relay_drops={} relay_kb_per_device={:.2} {} {}",
+            restart.name(),
+            seconds(marks[0]),
+            seconds(marks[1]),
+            seconds(marks[2]),
+            seconds(marks[3]),
+            seconds(marks[4]),
+            end.waiting,
+            self.fleet.attempts.load(Ordering::Relaxed) - attempts,
+            self.fleet.failed.load(Ordering::Relaxed) - failed,
+            self.fleet.widest_ms.load(Ordering::Relaxed) as f64 / 1000.0,
+            (end.cpu - started.cpu) / storm,
+            (end.cpu - started.cpu) / returned.max(1) as f64 * 1e6,
+            end.drops - started.drops,
+            end.memory as f64 / devices as f64 / 1024.0,
+            end.cpu_split(&started, stopped_at.elapsed().as_secs_f64()),
+            busiest_split.replace("cpus_", "busiest_cpus_"),
+        ))
+    }
+}
+
+pub async fn load(
+    options: Options,
+    plan: Plan,
+    control: SocketAddr,
+    relay_ip: IpAddr,
+) -> Result<(), Failure> {
     // The issuer, and the relay's certificate from it, naming it a core
     // relay; the devices trust the issuer.
     let issuer =
@@ -536,20 +1178,23 @@ pub async fn load(options: Options, control: SocketAddr, relay_ip: IpAddr) -> Re
     if let Some(bytes) = options.relay_buffer {
         arguments.push(format!("--receive-buffer {bytes}"));
     }
-    let ready = host.ask(&arguments.join(" "))?;
+    let start = arguments.join(" ");
+    let ready = host.ask(&start)?;
     let listening: SocketAddr = ready
         .strip_prefix("READY ")
         .ok_or_else(|| format!("the relay host answered {ready:?}"))?
         .parse()?;
     let relay = SocketAddr::new(relay_ip, listening.port());
-    let result = measure(options, &mut host, relay, issuer).await;
+    let result = measure(options, &plan, &mut host, &start, relay, issuer).await;
     let _ = host.ask("stop");
     result
 }
 
 async fn measure(
     options: Options,
+    plan: &Plan,
     host: &mut Host,
+    start: &str,
     relay: SocketAddr,
     issuer: Arc<device_auth::pki::Issuer>,
 ) -> Result<(), Failure> {
@@ -601,32 +1246,45 @@ async fn measure(
         let connected = connected.clone();
         connecting.push(tokio::spawn(async move {
             let config = device_config(number, options, &shared, &roots, &issuer).ok()?;
-            let connection = endpoint.connect_with(config, relay, "localhost").ok()?;
-            let connection = connection.await.ok()?;
-            let setup = if options.located {
-                device_setup(number, options.auth)
-            } else {
-                Vec::new()
-            };
-            let session = Session::start(connection, Role::Client, setup).await;
+            let session = connect_device(number, &endpoint, config.clone(), relay, options)
+                .await
+                .ok()?;
             drop(permit);
             connected.fetch_add(1, Ordering::Relaxed);
-            session.ok()
+            Some((session, config))
         }));
     }
+    let fleet = Arc::new(Fleet {
+        sessions: (0..options.devices).map(|_| Mutex::new(None)).collect(),
+        attempts: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        back: AtomicU64::new(0),
+        widest_ms: AtomicU64::new(plan.window_start.as_millis() as u64),
+    });
     let (device_reached, mut reached) = mpsc::channel(1024);
-    let mut sessions = Vec::with_capacity(options.devices);
     for (number, task) in connecting.into_iter().enumerate() {
-        let session = task
+        let (session, config) = task
             .await?
             .ok_or_else(|| format!("device {number} could not connect"))?;
-        tokio::spawn(device(
+        if let Ok(mut slot) = fleet.sessions[number].lock() {
+            *slot = Some(session.clone());
+        }
+        let way = Way {
+            endpoint: endpoints[number % endpoints.len()].clone(),
+            config,
+            relay,
+            options,
+            window_start: plan.window_start,
+            window_max: plan.window_max,
+        };
+        tokio::spawn(device_life(
             number,
-            session.clone(),
+            session,
+            way,
+            fleet.clone(),
             epoch,
             device_reached.clone(),
         ));
-        sessions.push(session);
     }
     progress.abort();
     // Every device's SUBSCRIBE waits at the relay.
@@ -638,10 +1296,7 @@ async fn measure(
         if sample.waiting >= options.devices as u64 {
             break;
         }
-        let lost = sessions
-            .iter()
-            .filter(|session| session.connection().close_reason().is_some())
-            .count();
+        let lost = options.devices - fleet.open();
         if started.elapsed() > deadline || lost > 0 {
             return Err(format!(
                 "{} of {} devices subscribed after {:.0} s; {lost} lost their session; \
@@ -678,10 +1333,7 @@ async fn measure(
     tokio::time::sleep(Duration::from_secs(options.window)).await;
     let quiet = host.sample()?;
     let idle_cpu = (quiet.cpu - settled.cpu) / options.window.max(1) as f64;
-    let open = sessions
-        .iter()
-        .filter(|session| session.connection().close_reason().is_none())
-        .count();
+    let open = fleet.open();
     eprintln!("progress: idle window done, {open} sessions open");
 
     // A server session on every core, as the call server holds.
@@ -696,16 +1348,7 @@ async fn measure(
             leaf.private_key(),
         )?
     };
-    let mut servers = Vec::with_capacity(options.cores);
-    for core in 0..options.cores {
-        let mut config = server_config.clone();
-        if options.cores > 1 {
-            shared_port::to_core(&mut config, core);
-        }
-        let endpoint = &endpoints[core % endpoints.len()];
-        let connection = endpoint.connect_with(config, relay, "localhost")?.await?;
-        servers.push(Session::start(connection, Role::Client, vec![]).await?);
-    }
+    let mut servers = servers_up(options, &endpoints, relay, &server_config).await?;
 
     // Reach devices from the server, then the server from devices.
     let reach = options.reach.min(options.devices);
@@ -718,28 +1361,13 @@ async fn measure(
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let number = (index % reach) * step;
-        let server = &servers[number % options.cores];
+        let server = &servers.sessions[number % options.cores];
         send_signal(server, device_namespace(number), b"in", epoch).await?;
         down.push(reached.recv().await.ok_or("devices are gone")?);
     }
     let down_cpu = (host.sample()?.cpu - cpu_before) / total.max(1) as f64;
-    let (server_reached, mut reached) = mpsc::channel(1024);
-    let voices = Arc::new(AtomicU64::new(0));
-    let mut tracks = Vec::with_capacity(servers.len());
-    for server in &servers {
-        let prefix = Namespace::new(["rs", "idle"]);
-        tracks.push(
-            server
-                .subscribe_tracks(prefix, Parameters::default())
-                .await?,
-        );
-        tokio::spawn(server_inbox(
-            server.clone(),
-            epoch,
-            server_reached.clone(),
-            voices.clone(),
-        ));
-    }
+    let (server_reached, mut reached_up) = mpsc::channel(1024);
+    servers.watch(epoch, server_reached.clone()).await?;
     let mut up = Vec::with_capacity(total);
     let cpu_before = host.sample()?.cpu;
     for index in 0..if options.up { total } else { 0 } {
@@ -747,123 +1375,17 @@ async fn measure(
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let number = (index % reach) * step;
-        send_signal(&sessions[number], device_namespace(number), b"out", epoch).await?;
-        up.push(reached.recv().await.ok_or("the server is gone")?);
+        let session = fleet
+            .session(number)
+            .ok_or_else(|| format!("device {number} has no session"))?;
+        send_signal(&session, device_namespace(number), b"out", epoch).await?;
+        up.push(reached_up.recv().await.ok_or("the server is gone")?);
     }
     let up_cpu = (host.sample()?.cpu - cpu_before) / total.max(1) as f64;
     down.sort_unstable();
     up.sort_unstable();
     eprintln!("progress: reached {reach} devices each way");
-
-    // The calls: two legs each, on the first devices.
-    let legs = (2 * options.calls).min(options.devices);
-    let calls = Arc::new(Calls {
-        epoch,
-        go: AtomicBool::new(false),
-        measuring: AtomicBool::new(false),
-        stop: AtomicBool::new(false),
-        up_ready: AtomicU64::new(0),
-        down_ready: AtomicU64::new(0),
-        up_sent: AtomicU64::new(0),
-        up_received: AtomicU64::new(0),
-        down_sent: AtomicU64::new(0),
-        down_received: AtomicU64::new(0),
-        up_latency: Histogram::new(),
-        down_latency: Histogram::new(),
-    });
-    let mut voice_line = String::new();
-    if legs > 0 {
-        let waiting_before = host.sample()?.waiting;
-        let phase = |number: usize| PACKET_INTERVAL.mul_f64(number as f64 / legs as f64);
-        for (number, session) in sessions.iter().enumerate().take(legs) {
-            tokio::spawn(device_leg(
-                number,
-                session.clone(),
-                calls.clone(),
-                phase(number),
-            ));
-        }
-        for server in &servers {
-            tokio::spawn(hear_voice(server.clone(), calls.clone(), true));
-        }
-        // The devices' SUBSCRIBEs for the voice wait at the relay, and the
-        // server has taken their voice.
-        let setup_started = Instant::now();
-        loop {
-            let waiting = host.sample()?.waiting;
-            let taken = voices.load(Ordering::Relaxed);
-            if waiting >= waiting_before + legs as u64 && taken >= legs as u64 {
-                break;
-            }
-            if setup_started.elapsed() > SUBSCRIBED_WITHIN {
-                return Err(format!(
-                    "calls not set up: {} of {legs} voice subscriptions waiting, {taken} of \
-                     {legs} voices taken",
-                    waiting.saturating_sub(waiting_before)
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        calls.up_ready.store(legs as u64, Ordering::Relaxed);
-        for number in 0..legs {
-            tokio::spawn(server_leg(
-                number,
-                servers[number % options.cores].clone(),
-                calls.clone(),
-                phase(number),
-            ));
-        }
-        while calls.down_ready.load(Ordering::Relaxed) < legs as u64 {
-            if setup_started.elapsed() > SUBSCRIBED_WITHIN {
-                return Err(format!(
-                    "calls not set up: {} of {legs} voices to the devices taken",
-                    calls.down_ready.load(Ordering::Relaxed)
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let setup_seconds = setup_started.elapsed().as_secs_f64();
-        eprintln!("progress: {legs} voice legs set up in {setup_seconds:.1} s");
-        calls.go.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let voice_before = host.sample()?;
-        calls.measuring.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs(options.call_seconds)).await;
-        calls.measuring.store(false, Ordering::Relaxed);
-        let voice_after = host.sample()?;
-        // Let the last frames arrive before counting.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        calls.stop.store(true, Ordering::Relaxed);
-        let seconds = options.call_seconds.max(1) as f64;
-        let voice_cpu = (voice_after.cpu - voice_before.cpu) / seconds;
-        let up_sent = calls.up_sent.load(Ordering::Relaxed);
-        let down_sent = calls.down_sent.load(Ordering::Relaxed);
-        let ratio = |received: &AtomicU64, sent: u64| {
-            received.load(Ordering::Relaxed) as f64 / sent.max(1) as f64
-        };
-        voice_line = format!(
-            " calls={} legs={legs} call_seconds={} call_setup_s={setup_seconds:.1} \
-             voice_in_per_s={:.0} voice_cpu={voice_cpu:.4} voice_us_per_datagram={:.2} \
-             up_delivered={:.4} up_p50_ms={:.2} up_p99_ms={:.2} \
-             down_delivered={:.4} down_p50_ms={:.2} down_p99_ms={:.2} voice_drops={}",
-            options.calls,
-            options.call_seconds,
-            (up_sent + down_sent) as f64 / seconds,
-            (voice_cpu - idle_cpu) * seconds / (up_sent + down_sent).max(1) as f64 * 1e6,
-            ratio(&calls.up_received, up_sent),
-            calls.up_latency.percentile(0.50),
-            calls.up_latency.percentile(0.99),
-            ratio(&calls.down_received, down_sent),
-            calls.down_latency.percentile(0.50),
-            calls.down_latency.percentile(0.99),
-            voice_after.drops - voice_before.drops,
-        );
-    }
-
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let end = host.sample()?;
+    let reached_sample = host.sample()?;
     let devices = options.devices as f64;
     println!(
         "RESULT network devices={} cores={} sockets={} rate={} keepalive={} window={} \
@@ -872,7 +1394,7 @@ async fn measure(
          idle_cpu={idle_cpu:.4} idle_us_per_device_s={:.3} \
          reached={reach} rounds={} down_p50_ms={:.2} down_p99_ms={:.2} down_cpu_us={:.0} \
          up_p50_ms={:.2} up_p99_ms={:.2} up_cpu_us={:.0} \
-         relay_kb_per_device_after={:.2}{voice_line}",
+         relay_kb_per_device_after={:.2} connect_{} idle_{}",
         options.devices,
         options.cores,
         options.sockets,
@@ -894,9 +1416,57 @@ async fn measure(
         percentile(&up, 0.50),
         percentile(&up, 0.99),
         up_cpu * 1e6,
-        end.memory.saturating_sub(before.memory) as f64 / devices / 1024.0,
+        reached_sample.memory.saturating_sub(before.memory) as f64 / devices / 1024.0,
+        after_connect.cpu_split(&before, connect_seconds),
+        quiet.cpu_split(&settled, options.window.max(1) as f64),
     );
-    drop(tracks);
+
+    // The calls in steps, then the restarts.
+    let mut run = Run {
+        options,
+        host,
+        fleet,
+        epoch,
+        idle_cpu,
+        next: 0,
+    };
+    // A step that cannot be set up, or loses more than `OVERLOADED` of the
+    // voice, is the last: the relay is past what it carries.
+    for (count, seconds) in &plan.steps {
+        match run
+            .calls(&format!("{count}"), *count, *seconds, &servers)
+            .await
+        {
+            Ok((line, delivered)) => {
+                println!("{line}");
+                if delivered < OVERLOADED {
+                    eprintln!("progress: {count} calls lost voice; no higher step");
+                    break;
+                }
+            }
+            Err(error) => {
+                println!("RESULT calls step={count} calls={count} failed=\"{error}\"");
+                break;
+            }
+        }
+    }
+    drop(servers);
+    for restart in &plan.restarts {
+        println!("{}", run.restart(*restart, start, plan.back_within).await?);
+        let Some((count, _)) = plan.steps.first() else {
+            continue;
+        };
+        let mut servers = servers_up(options, &endpoints, relay, &server_config).await?;
+        servers.watch(epoch, server_reached.clone()).await?;
+        let label = format!("{count}-after-{}", restart.name());
+        match run
+            .calls(&label, *count, plan.after_seconds, &servers)
+            .await
+        {
+            Ok((line, _)) => println!("{line}"),
+            Err(error) => println!("RESULT calls step={label} calls={count} failed=\"{error}\""),
+        }
+    }
     Ok(())
 }
 
@@ -912,6 +1482,57 @@ mod tests {
         assert_eq!(waiting_of(one_core), Some((String::new(), 7)));
         assert_eq!(waiting_of("receive buffer: 8192 KB"), None);
         assert_eq!(waiting_of("cores pinned to CPUs [1, 2, 3]"), None);
+    }
+
+    #[test]
+    fn steps_take_the_last_time_for_the_steps_after_it() {
+        assert_eq!(
+            steps_of("300,600,900", "600,60").unwrap(),
+            vec![(300, 600), (600, 60), (900, 60)]
+        );
+        assert_eq!(steps_of("100", "30").unwrap(), vec![(100, 30)]);
+        assert!(steps_of("0", "20").unwrap().is_empty());
+        assert!(steps_of("10,x", "20").is_err());
+    }
+
+    #[test]
+    fn reconnect_waits_stay_in_the_window_and_spread_over_it() {
+        let window = Duration::from_secs(5);
+        let waits: Vec<Duration> = (0..10_000)
+            .map(|number| spread(number, 77, window))
+            .collect();
+        assert!(waits.iter().all(|wait| *wait < window));
+        let mean = waits.iter().sum::<Duration>().as_secs_f64() / waits.len() as f64;
+        assert!((mean - 2.5).abs() < 0.1, "mean {mean}");
+        let early = waits.iter().filter(|wait| wait.as_secs_f64() < 0.5).count();
+        assert!((800..1200).contains(&early), "{early} in the first tenth");
+        assert_ne!(spread(1, 1, window), spread(1, 2, window));
+    }
+
+    #[test]
+    fn cpu_times_are_read_per_cpu_from_proc_stat() {
+        let stat = "cpu  500 0 300 9000 10 20 30 5 0 0\n\
+                    cpu0 100 0 50 4000 5 10 20 1 0 0\n\
+                    cpu1 400 0 250 5000 5 10 10 4 0 0\n\
+                    intr 12345\n";
+        let times = cpu_times_of(stat);
+        assert_eq!(times.len(), 2);
+        // busy: user nice system irq softirq steal; interrupts: irq softirq.
+        assert!((times[0].0 - 1.81).abs() < 1e-9 && (times[0].1 - 0.30).abs() < 1e-9);
+        assert!((times[1].0 - 6.74).abs() < 1e-9 && (times[1].1 - 0.20).abs() < 1e-9);
+        let mut earlier = Sample {
+            count: 2,
+            ..Sample::default()
+        };
+        earlier.cpus[0] = (1.0, 0.5);
+        earlier.cpus[1] = (2.0, 0.0);
+        let mut later = earlier;
+        later.cpus[0] = (1.5, 0.6);
+        later.cpus[1] = (4.0, 0.1);
+        assert_eq!(
+            later.cpu_split(&earlier, 2.0),
+            "cpus_busy=0.250,1.000 cpus_interrupts=0.050,0.050"
+        );
     }
 
     #[test]

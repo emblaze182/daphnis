@@ -43,7 +43,10 @@
 //!     moqt-idle-load --part relay-host --control ADDRESS --listen ADDRESS
 //!     moqt-idle-load --part load --control ADDRESS --relay-ip IP
 //!                    [--cores N] [--sockets N] [--rate N] [--threads N]
-//!                    [--calls N] [--call-seconds S] and the options above
+//!                    [--calls N,N,...] [--call-seconds S,S,...]
+//!                    [--restart kill|term,...] [--reconnect-start-ms MS]
+//!                    [--reconnect-max-ms MS] [--back-within S]
+//!                    [--after-seconds S] and the options above
 //!
 //! The relay program then runs on the relay host with `--cores`, and the
 //! load connects to it over the network.
@@ -104,15 +107,13 @@ struct Options {
     drain: u32,
     drain_window: u64,
     /// Over a network: the relay's cores, the load's sockets, devices
-    /// connected a second (zero: as fast as `concurrency` allows), the
-    /// load's threads (zero: one per CPU), and the calls and how long
-    /// they run.
+    /// connected a second (zero: as fast as `concurrency` allows) and the
+    /// load's threads (zero: one per CPU); the calls and restarts are in
+    /// `network::Plan`.
     cores: usize,
     sockets: usize,
     rate: u64,
     threads: usize,
-    calls: usize,
-    call_seconds: u64,
 }
 
 /// What this run of the program is.
@@ -356,9 +357,9 @@ fn main() -> Result<(), Failure> {
         sockets: 64,
         rate: 0,
         threads: 0,
-        calls: 0,
-        call_seconds: 20,
     };
+    let mut plan = network::Plan::default();
+    let (mut calls, mut call_seconds) = ("0".to_string(), "20".to_string());
     let mut part = Part::Local;
     let mut control: Option<SocketAddr> = None;
     let mut listen: SocketAddr = ([0, 0, 0, 0], 17443).into();
@@ -381,8 +382,20 @@ fn main() -> Result<(), Failure> {
             "--sockets" => options.sockets = value.parse::<usize>()?.max(1),
             "--rate" => options.rate = value.parse()?,
             "--threads" => options.threads = value.parse()?,
-            "--calls" => options.calls = value.parse()?,
-            "--call-seconds" => options.call_seconds = value.parse()?,
+            "--calls" => calls = value.clone(),
+            "--call-seconds" => call_seconds = value.clone(),
+            "--restart" => {
+                plan.restarts = value
+                    .split(',')
+                    .map(network::Restart::parse)
+                    .collect::<Result<_, _>>()?
+            }
+            "--reconnect-start-ms" => {
+                plan.window_start = Duration::from_millis(value.parse::<u64>()?.max(1))
+            }
+            "--reconnect-max-ms" => plan.window_max = Duration::from_millis(value.parse()?),
+            "--back-within" => plan.back_within = Duration::from_secs(value.parse()?),
+            "--after-seconds" => plan.after_seconds = value.parse()?,
             "--devices" => options.devices = value.parse()?,
             "--subscribe" => options.subscribe = value.parse::<u8>()? != 0,
             "--window" => options.window = value.parse()?,
@@ -406,6 +419,8 @@ fn main() -> Result<(), Failure> {
         }
     }
     options.located |= options.auth;
+    plan.steps = network::steps_of(&calls, &call_seconds)?;
+    plan.window_max = plan.window_max.max(plan.window_start);
     match part {
         Part::Local => tokio::runtime::Runtime::new()?.block_on(measure(options)),
         Part::RelayHost => {
@@ -422,7 +437,7 @@ fn main() -> Result<(), Failure> {
             runtime
                 .enable_all()
                 .build()?
-                .block_on(network::load(options, control, relay_ip))
+                .block_on(network::load(options, plan, control, relay_ip))
         }
     }
 }
