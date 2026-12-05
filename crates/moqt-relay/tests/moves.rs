@@ -773,3 +773,315 @@ async fn measure_moves() {
     })
     .await;
 }
+
+/// A server's session at a relay: it names no device, and takes a
+/// stream for each of many tracks.
+async fn server(pki: &Pki, at: &Named) -> Session {
+    let config = client_config(
+        pki.roots(),
+        transport(4096, 4096, WAIT, Some(Duration::from_millis(50))).unwrap(),
+    )
+    .unwrap();
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(config, at.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    within(Session::start(
+        connection,
+        Role::Client,
+        vec![implementation_option()],
+    ))
+    .await
+    .unwrap()
+}
+
+/// The device offers its track `out` until somebody listens: refused
+/// as nobody listens, it asks again, as a device does.
+async fn offer_out(device: &Session, namespace: &str) -> moqt_quic::Publication {
+    within(async {
+        loop {
+            let offered = device
+                .publish(
+                    ns(namespace),
+                    b"out".to_vec(),
+                    6,
+                    Parameters::default(),
+                    properties(),
+                )
+                .await;
+            match offered {
+                Ok(publication) => return publication,
+                Err(moqt_quic::Error::Refused(error))
+                    if error.code == moqt::request_error::UNINTERESTED =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("refused: {error:?}"),
+            }
+        }
+    })
+    .await
+}
+
+/// The next track offered to a session that asked for tracks, taken: its
+/// namespace, and the subscription.
+async fn taken(watcher: &Session) -> (Namespace, moqt_quic::Subscription) {
+    let incoming = within(watcher.accept_request()).await.unwrap();
+    let request = within(incoming.request())
+        .await
+        .unwrap()
+        .expect("a request");
+    let Message::Publish {
+        namespace, name, ..
+    } = &request.message
+    else {
+        panic!("not a PUBLISH: {:?}", request.message)
+    };
+    assert_eq!(name, b"out");
+    let namespace = namespace.clone();
+    let subscription = within(request.accept_publish(Parameters::default()))
+        .await
+        .unwrap();
+    (namespace, subscription)
+}
+
+/// A device at `at` offers its track, the watcher takes it and hears its
+/// first signal.
+async fn heard_from(
+    pki: &Pki,
+    at: &Named,
+    name: &str,
+    watcher: &Session,
+) -> (Session, moqt_quic::Publication, moqt_quic::Subscription) {
+    let device = device(pki, at, name, moqt_location::next_connect_count(0)).await;
+    let (publication, (namespace, subscription)) =
+        tokio::join!(offer_out(&device, name), taken(watcher));
+    assert_eq!(namespace, ns(name));
+    signal(&device, 6, 0, name.as_bytes()).await;
+    assert_eq!(received(watcher).await, name.as_bytes());
+    (device, publication, subscription)
+}
+
+#[tokio::test]
+async fn a_watch_at_one_core_relay_hears_devices_at_every_other() {
+    run(async {
+        let net = network().await;
+        let watcher = server(&net.pki, &net.c1).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        // At another core relay, and below one.
+        let _at_c2 = heard_from(&net.pki, &net.c2, "xx/acme/d2", &watcher).await;
+        let _at_l3 = heard_from(&net.pki, &net.l3, "xx/acme/d3", &watcher).await;
+        let _at_c3 = heard_from(&net.pki, &net.c3, "xx/acme/d4", &watcher).await;
+        // Its own relay and below it, as before.
+        let _at_l4 = heard_from(&net.pki, &net.l4, "xx/acme/d5", &watcher).await;
+
+        // A server below a core relay hears a device below another.
+        let below = server(&net.pki, &net.l2).await;
+        let _watch = within(below.subscribe_tracks(ns("xx/beta"), Parameters::default()))
+            .await
+            .unwrap();
+        let _at_l3 = heard_from(&net.pki, &net.l3, "xx/beta/d6", &below).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_track_from_a_peer_is_offered_once_and_not_to_other_peers() {
+    run(async {
+        let net = network().await;
+        let first = server(&net.pki, &net.c1).await;
+        let _first = within(first.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let third = server(&net.pki, &net.c3).await;
+        let _third = within(third.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let device = device(
+            &net.pki,
+            &net.c2,
+            "xx/acme/d2",
+            moqt_location::next_connect_count(0),
+        )
+        .await;
+        let (_publication, (_, _at_first), (_, _at_third)) = tokio::join!(
+            offer_out(&device, "xx/acme/d2"),
+            taken(&first),
+            taken(&third)
+        );
+        signal(&device, 6, 0, b"once").await;
+        assert_eq!(received(&first).await, b"once");
+        assert_eq!(received(&third).await, b"once");
+        // Each heard it from c2 itself: c3 offered c1 nothing, nor c1 c3.
+        let again = tokio::time::timeout(Duration::from_millis(300), first.accept_request()).await;
+        assert!(again.is_err(), "offered twice");
+        assert_eq!(net.c3.relay.stats().streams_out, 1);
+        assert_eq!(net.c1.relay.stats().streams_out, 1);
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_watch_is_still_heard_at_peers_after_a_wider_one_ends() {
+    run(async {
+        let net = network().await;
+        // Two servers under one prefix at c1: the wider watch goes on to
+        // the peers; it ends, the narrower one is still heard there.
+        let wide = server(&net.pki, &net.c1).await;
+        let wide_watch = within(wide.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let narrow = server(&net.pki, &net.c1).await;
+        let _narrow = within(narrow.subscribe_tracks(ns("xx/acme/site7"), Parameters::default()))
+            .await
+            .unwrap();
+        let _ = heard_from(&net.pki, &net.c2, "xx/acme/d1", &wide).await;
+        drop(wide_watch);
+        let _at_c2 = heard_from(&net.pki, &net.c2, "xx/acme/site7/d2", &narrow).await;
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_watch_is_still_heard_above_after_an_equal_one_ends() {
+    run(async {
+        let net = network().await;
+        // Two servers under one prefix at l2: one watch goes up; it ends,
+        // the other is still heard from above.
+        let first = server(&net.pki, &net.l2).await;
+        let first_watch = within(first.subscribe_tracks(ns("xx/beta"), Parameters::default()))
+            .await
+            .unwrap();
+        let second = server(&net.pki, &net.l2).await;
+        let _second = within(second.subscribe_tracks(ns("xx/beta"), Parameters::default()))
+            .await
+            .unwrap();
+        drop(first_watch);
+        let _at_c1 = heard_from(&net.pki, &net.c1, "xx/beta/d3", &second).await;
+        let _ = (&net.l3, &net.l4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_peer_that_is_down_when_a_watch_starts_is_asked_once_it_is_up() {
+    run(async {
+        let net = network().await;
+        // c1 knows c4's address before c4 serves there.
+        let free = std::net::UdpSocket::bind(loopback()).unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let c4 = Named {
+            relay: Relay::with_locations(Limits::default(), "c4"),
+            address,
+        };
+        let peers = [("c2", &net.c2), ("c3", &net.c3), ("c4", &c4)];
+        locator(&net.pki, &net.locations, &net.c1, &peers);
+        let watcher = server(&net.pki, &net.c1).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let endpoint = Endpoint::server(net.pki.server(), address).unwrap();
+        let serving = c4.relay.clone();
+        spawn_local(async move { serving.serve(endpoint).await });
+        let _at_c4 = heard_from(&net.pki, &c4, "xx/acme/d4", &watcher).await;
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// How long a device's PUBLISH takes to be answered when the only
+/// session that listens is a server that asked for the tracks of its
+/// prefix: the server at the device's own core relay, then at another. One
+/// device at a time, each on its own connection, its track held to the
+/// end.
+/// `DEVICES=300 cargo test --release -p moqt-relay --test moves
+/// measure_watches_across_core_relays -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn measure_watches_across_core_relays() {
+    run(async {
+        let devices: usize = std::env::var("DEVICES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(300);
+        let net = network().await;
+        for (place, at) in [("same", &net.c2), ("across", &net.c1)] {
+            let watcher = server(&net.pki, at).await;
+            let prefix = format!("xx/{place}");
+            let watch = within(watcher.subscribe_tracks(ns(&prefix), Parameters::default()))
+                .await
+                .unwrap();
+            let taking = {
+                let watcher = watcher.clone();
+                spawn_local(async move {
+                    let mut held = Vec::new();
+                    while let Ok(incoming) = watcher.accept_request().await {
+                        let Ok(Some(request)) = incoming.request().await else {
+                            continue;
+                        };
+                        if let Ok(subscription) =
+                            request.accept_publish(Parameters::default()).await
+                        {
+                            held.push(subscription);
+                        }
+                    }
+                })
+            };
+            // Once the watch is in place where the devices are.
+            let warm = format!("{prefix}/warm");
+            let first = device(
+                &net.pki,
+                &net.c2,
+                &warm,
+                moqt_location::next_connect_count(0),
+            )
+            .await;
+            let _first = offer_out(&first, &warm).await;
+            let mut times = Vec::new();
+            let mut held = Vec::new();
+            for number in 0..devices {
+                let name = format!("{prefix}/d{number}");
+                let device = device(
+                    &net.pki,
+                    &net.c2,
+                    &name,
+                    moqt_location::next_connect_count(0),
+                )
+                .await;
+                let started = std::time::Instant::now();
+                let publication = within(device.publish(
+                    ns(&name),
+                    b"out".to_vec(),
+                    6,
+                    Parameters::default(),
+                    properties(),
+                ))
+                .await
+                .unwrap();
+                times.push(started.elapsed());
+                held.push((device, publication));
+            }
+            times.sort();
+            let us = |at: usize| times[at].as_secs_f64() * 1e6;
+            println!(
+                "RESULT server={place} devices={devices} answered_p50_us={:.0} answered_p99_us={:.0} answered_max_us={:.0}",
+                us(devices / 2),
+                us(devices * 99 / 100),
+                us(devices - 1)
+            );
+            drop(watch);
+            taking.abort();
+        }
+        let _ = (&net.c3, &net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}

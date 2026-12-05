@@ -134,4 +134,5 @@ second. At 1,000 a second the relays that take the devices keep up; at
 | A device's request is refused | The rules file does not allow it, or for a relay below, its certificate or the relay scopes do not |
 | `--upstream: not yet with --cores above 1` | A relay below runs on one core |
 | A device below is not found from another core relay | The relay below does not serve that name in its certificate, or the core relay has no `--lookup` or no `--peer` for the relay the device is at |
+| A server that asks for tracks by prefix hears the devices of some core relays only | Its core relay has no `--peer` for the others |
 | Firmware fetches are slow while many devices update | Add `--cache fw/**` so the relay keeps the image, and check `--fetch-streams` |

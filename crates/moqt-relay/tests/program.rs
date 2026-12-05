@@ -1091,6 +1091,158 @@ async fn a_core_relay_reaches_devices_on_every_core_of_a_peer() {
     .await;
 }
 
+/// A server's session on a core of the program: it names no device.
+async fn server_on(program: &Program, core: usize) -> Session {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(program.certificate.clone()))
+        .unwrap();
+    let mut config = client_config(roots, transport(8, 8, WAIT, None).unwrap()).unwrap();
+    moqt_quic::shared_port::to_core(&mut config, core);
+    let connection = Endpoint::client(([127, 0, 0, 1], 0).into())
+        .unwrap()
+        .connect_with(config, program.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    within(Session::start(
+        connection,
+        Role::Client,
+        vec![implementation_option()],
+    ))
+    .await
+    .unwrap()
+}
+
+/// The device offers its track `out` until the watcher takes it, as a
+/// device asks again while nobody listens, and the watcher hears its first
+/// object.
+async fn heard(device: &Session, name: &str, alias: u64, watcher: &Session) {
+    let offering = async {
+        loop {
+            let offered = device
+                .publish(
+                    ns(name),
+                    b"out".to_vec(),
+                    alias,
+                    Parameters::default(),
+                    vec![moqt::KeyValue::Int(0x3800, 7)],
+                )
+                .await;
+            match offered {
+                Ok(publication) => return publication,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let taking = async {
+        let incoming = watcher.accept_request().await.unwrap();
+        let request = incoming.request().await.unwrap().expect("a request");
+        let moqt::Message::Publish { namespace, .. } = &request.message else {
+            panic!("not a PUBLISH: {:?}", request.message)
+        };
+        assert_eq!(*namespace, ns(name));
+        request.accept_publish(Parameters::default()).await.unwrap()
+    };
+    let (_publication, _subscription) = within(async { tokio::join!(offering, taking) }).await;
+    let header = moqt::SubgroupHeader {
+        track_alias: alias,
+        group: 0,
+        subgroup: moqt::SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: true,
+        first_object: true,
+    };
+    let mut writer = within(device.open_subgroup(header)).await.unwrap();
+    let object = moqt::SubgroupObject {
+        object: 0,
+        properties: None,
+        content: moqt::ObjectContent::Payload(name.as_bytes()),
+    };
+    writer.write(&object).await.unwrap();
+    writer.finish();
+    let mut stream = within(watcher.accept_subgroup()).await.unwrap();
+    let object = within(stream.next()).await.unwrap().unwrap();
+    assert_eq!(
+        object.object.content,
+        moqt::ObjectContent::Payload(name.as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
+    // The other cores are asked as peers are.
+    run(async {
+        let locations = locations();
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let program = start(&[
+            "--cores",
+            "3",
+            "--location-server",
+            &locations.pushes,
+            "--location-trust",
+            &trust,
+            "--lookup",
+            &locations.lookups,
+            "--lookup-trust",
+            &trust,
+        ])
+        .await;
+        let watcher = server_on(&program, 0).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        for core in 0..3 {
+            let name = format!("xx/acme/d{core}");
+            let device = device_on(&program, &name, Some(core)).await;
+            heard(&device, &name, 6, &watcher).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_watch_hears_devices_on_every_core_of_a_peer() {
+    run(async {
+        let locations = locations();
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let pushing = [
+            "--location-server",
+            &locations.pushes,
+            "--location-trust",
+            &trust,
+        ];
+        let mut peer_args = vec!["--name", "c2", "--cores", "2"];
+        peer_args.extend(pushing);
+        let peer = start(&peer_args).await;
+        let peer_trust = std::env::temp_dir().join(format!(
+            "moqt-relay-peer-{}-{}.der",
+            std::process::id(),
+            STARTED.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&peer_trust, &peer.certificate).unwrap();
+        let peer_trust_path = peer_trust.to_string_lossy().into_owned();
+        let peer_at = format!("c2={}", peer.address);
+        let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
+        own_args.extend(["--lookup-trust", &trust, "--peer", &peer_at]);
+        own_args.extend(["--peer-trust", &peer_trust_path]);
+        own_args.extend(pushing);
+        let own = start(&own_args).await;
+        let watcher = server_on(&own, 0).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        for core in 0..2 {
+            let name = format!("xx/acme/b{core}");
+            let device = device_on(&peer, &name, Some(core)).await;
+            heard(&device, &name, 6, &watcher).await;
+        }
+        let _ = std::fs::remove_file(&peer_trust);
+    })
+    .await;
+}
+
 const DRAINING: [&str; 4] = ["--drain-to", "127.0.0.1:9", "--drain-within", "60"];
 
 #[tokio::test]

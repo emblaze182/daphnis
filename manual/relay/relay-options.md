@@ -198,7 +198,7 @@ takes no `--location-server`.
 | `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, tried in order. A subscription nobody here serves is looked up there. Needs `--name` |
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
 | `--lookup-name NAME` | `localhost` | The name in their certificates |
-| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each |
+| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. Devices there are found, and what this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there too |
 | `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
 
 ## Links up

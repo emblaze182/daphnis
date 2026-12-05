@@ -28,7 +28,9 @@
 //!   the tracks under a matching prefix. With neither, it is refused with
 //!   UNINTERESTED, so the publisher knows nobody listens.
 //! - **SUBSCRIBE_TRACKS:** the session gets a PUBLISH for every matching
-//!   track, now and as they appear.
+//!   track, now and as they appear. The watches here are asked of the
+//!   relay above and of every peer core relay too, merged into the fewest
+//!   prefixes that hold them all, for as long as they last.
 //! - **Stream limits per session:** every open request and every subgroup
 //!   is an open stream. `quinn` keeps an entry for every stream a peer is
 //!   allowed to open, whether it opens it or not, and keeps the receive
@@ -77,11 +79,11 @@
 //!   relay above it ([`Relay::connect_upstream`]). That session is the
 //!   default route: a SUBSCRIBE no local session can serve goes up,
 //!   waiting there as long as the subscriber asked; a PUBLISH is offered
-//!   up as to any session that asked for tracks; PUBLISH_NAMESPACE and
-//!   SUBSCRIBE_TRACKS of local sessions are repeated upward for as long as
-//!   they last. Nothing that came from above is sent back up. Subscriptions
-//!   merge as everywhere, so many devices asking for one track make one
-//!   subscription upward.
+//!   up as to any session that asked for tracks; PUBLISH_NAMESPACE of
+//!   local sessions is repeated upward, and their SUBSCRIBE_TRACKS merged,
+//!   for as long as they last. Nothing that came from above is sent back
+//!   up. Subscriptions merge as everywhere, so many devices asking for one
+//!   track make one subscription upward.
 //!
 //! - **Several links upward:** a relay may hold several
 //!   links ([`Relay::hold_links`], [`links`]), each a local address and a
@@ -104,12 +106,16 @@
 //!   session here serves asks the location service where the track's
 //!   device is. Found at another core relay, it links to that relay (by
 //!   the name in its list of peers) and subscribes there, waiting; found
-//!   here, it keeps waiting, as the track will come from below. Requests
-//!   from a peer core relay are never passed on, so nothing loops. A relay
-//!   below gives its name when it links up, and the relay above enters
-//!   "this relay is below me" in its location feed, so the location
-//!   service finds devices at the top of their chain. Location feeds
-//!   travel over the same links: a relay asks each relay below it
+//!   here, it keeps waiting, as the track will come from below. A core
+//!   relay whose sessions watch tracks under a prefix asks every peer,
+//!   and every other core of its server, for the same, so a server that
+//!   listens hears devices wherever they are; a track that came from a
+//!   peer is offered to no other peer, as each asks every other itself.
+//!   Requests from a peer core relay are never passed on, so nothing
+//!   loops. A relay below gives its name when it links up, and the relay
+//!   above enters "this relay is below me" in its location feed, so the
+//!   location service finds devices at the top of their chain. Location
+//!   feeds travel over the same links: a relay asks each relay below it
 //!   for its feed and merges the lines into its own, so only core relays
 //!   push to the location servers, and a relay below holds no connection
 //!   besides its link up.
@@ -942,6 +948,11 @@ struct TrackWatcher {
     blocked: mpsc::Sender<TrackName>,
     /// The session's grants, when it is a verified device.
     grants: Option<GrantsWatch>,
+    /// The session routes tracks by itself: a peer core relay, or the
+    /// relay above. It is offered no track that came from another such
+    /// session, which would offer it to it as well, and its watch is not
+    /// repeated.
+    routes: bool,
 }
 
 impl TrackWatcher {
@@ -949,6 +960,33 @@ impl TrackWatcher {
     fn wants(&self, name: &TrackName) -> bool {
         self.prefix.is_prefix_of(&name.0) && self.name.as_ref().is_none_or(|only| *only == name.1)
     }
+}
+
+/// A prefix, and the track name where one is asked, that this relay asks
+/// of others for its sessions.
+type Wanted = (Namespace, Option<Vec<u8>>);
+
+/// All it asks ([`State::cover`]).
+type Cover = Vec<Wanted>;
+
+/// The fewest prefixes that hold every one asked, each with the track name
+/// where every one under it asks that prefix and that name.
+fn cover_of(mut asked: Vec<(&Namespace, &Option<Vec<u8>>)>) -> Cover {
+    // In this order every namespace under a prefix follows it, and a watch
+    // of every name comes before those of one name.
+    asked.sort_unstable();
+    let mut cover: Cover = Vec::new();
+    for (prefix, name) in asked {
+        match cover.last_mut() {
+            Some((held, only)) if held.is_prefix_of(prefix) => {
+                if held != prefix || only != name {
+                    *only = None;
+                }
+            }
+            _ => cover.push((prefix.clone(), name.clone())),
+        }
+    }
+    cover
 }
 
 /// A session to send our PUBLISH for a track to.
@@ -1507,8 +1545,9 @@ impl State {
 
     /// The sessions that asked for the tracks of this namespace with
     /// SUBSCRIBE_TRACKS, without the track's publisher and without those
-    /// that are subscribed already (6.1).
-    fn targets(&self, track_id: u64, publisher_id: u64) -> Vec<Target> {
+    /// that are subscribed already (6.1). A track from a peer or the relay
+    /// above goes to no peer: each peer asks every other for itself.
+    fn targets(&self, track_id: u64, publisher_id: u64, routed: bool) -> Vec<Target> {
         let Some(track) = self.tracks.get(&track_id) else {
             return Vec::new();
         };
@@ -1516,6 +1555,7 @@ impl State {
             .iter()
             .filter(|watcher| {
                 watcher.session_id != publisher_id
+                    && !(routed && watcher.routes)
                     && watcher.wants(&track.name)
                     && !track
                         .subscribers
@@ -1530,6 +1570,24 @@ impl State {
                 grants: watcher.grants.clone(),
             })
             .collect()
+    }
+
+    /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as it is
+    /// asked of the relay above and of the peer core relays: the fewest
+    /// prefixes that hold every watch, each with a track name only where
+    /// every watch under it asks that prefix and that name. Watches of the
+    /// relay above and of peers are left out, so nothing goes round. One
+    /// session per watch upward would be refused for an overlap there
+    /// (PREFIX_OVERLAP), and a watch left standing when the one asked for
+    /// it ended would no longer be heard.
+    fn cover(&self) -> Cover {
+        cover_of(
+            self.track_watchers
+                .iter()
+                .filter(|watcher| !watcher.routes)
+                .map(|watcher| (&watcher.prefix, &watcher.name))
+                .collect(),
+        )
     }
 
     /// Tells the namespace subscribers whose prefix matches. One that
@@ -1572,6 +1630,16 @@ struct Flag(watch::Sender<bool>);
 impl Default for Flag {
     fn default() -> Flag {
         Flag(watch::channel(false).0)
+    }
+}
+
+/// What a relay asks of others for its sessions' watches, for its
+/// holders to follow.
+struct Covered(watch::Sender<Rc<Cover>>);
+
+impl Default for Covered {
+    fn default() -> Covered {
+        Covered(watch::channel(Rc::default()).0)
     }
 }
 
@@ -1732,6 +1800,12 @@ struct Hub {
     /// One link to each peer is made at a time; peers are linked to
     /// side by side, so one that does not answer holds up no other.
     peer_connecting: RefCell<HashMap<String, Rc<tokio::sync::Mutex<()>>>>,
+    /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as asked
+    /// of the relay above and the peers; and whether that asking runs,
+    /// upward and to the peers.
+    cover: Covered,
+    repeating: Cell<bool>,
+    repeating_to_peers: Cell<bool>,
     /// The feeds of relays below, by their session and the Track Alias
     /// they chose: subgroup streams of these go to the task that merges
     /// them, not to subscribers.
@@ -2268,9 +2342,13 @@ impl Relay {
         Ok(())
     }
 
-    /// Lets this core relay find devices elsewhere.
+    /// Lets this core relay find devices elsewhere, and repeat the
+    /// watches of its sessions to the other core relays.
     pub fn set_locator(&self, locator: Locator) {
         *self.hub.locator.borrow_mut() = Some(Rc::new(locator));
+        if self.hub.repeating.get() {
+            self.hub.repeat_to_peers();
+        }
     }
 
     /// Closes the session to the relay above, as for draining or a test of
@@ -4455,6 +4533,289 @@ impl Hub {
     }
 }
 
+/// The first wait before a watch refused or ended at a relay elsewhere is
+/// asked again, and before a peer that could not be reached is tried
+/// again; each wait doubles up to `ASK_AGAIN_MAX`.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
+const ASK_AGAIN_MAX: Duration = Duration::from_secs(1);
+
+impl Hub {
+    /// The watches here changed: what is asked of others follows. The
+    /// asking starts with the first watch, so a relay nobody watches at
+    /// links to no peer for it.
+    fn cover_changed(self: &Rc<Self>) {
+        let cover = self.state.borrow().cover();
+        let wanted = !cover.is_empty();
+        self.cover.0.send_if_modified(|held| {
+            let changed = **held != cover;
+            if changed {
+                *held = Rc::new(cover);
+            }
+            changed
+        });
+        if wanted && !self.repeating.replace(true) {
+            self.keep(spawn_local(repeat_up(self.clone())));
+            self.repeat_to_peers();
+        }
+    }
+
+    /// Asks every peer core relay, and every other core of this server,
+    /// for what the watches here want.
+    fn repeat_to_peers(self: &Rc<Self>) {
+        let Some(locator) = self.locator.borrow().clone() else {
+            return;
+        };
+        if self.repeating_to_peers.replace(true) {
+            return;
+        }
+        let own = self
+            .locations
+            .as_ref()
+            .map(|locations| locations.name.clone());
+        let cores = self
+            .register
+            .borrow()
+            .as_ref()
+            .map(|register| (register.cores(), register.core()));
+        for name in locator.peers.keys() {
+            if own.as_ref() != Some(name) {
+                self.keep(spawn_local(repeat_to_peer(
+                    self.clone(),
+                    name.clone(),
+                    None,
+                )));
+                continue;
+            }
+            // This server: its other cores, if it runs a relay per core.
+            let Some((cores, own_core)) = cores else {
+                continue;
+            };
+            let others = (0..cores)
+                .filter_map(|core| u8::try_from(core).ok())
+                .filter(|core| *core != own_core);
+            for core in others {
+                self.keep(spawn_local(repeat_to_peer(
+                    self.clone(),
+                    name.clone(),
+                    Some(core),
+                )));
+            }
+        }
+    }
+
+    /// A relay elsewhere could not send us a PUBLISH for a track: the
+    /// sessions here that want it are told so, and subscribe by
+    /// themselves (6.1).
+    fn blocked_elsewhere(&self, name: &TrackName) {
+        let state = self.state.borrow();
+        let wanting = state
+            .track_watchers
+            .iter()
+            .filter(|watcher| !watcher.routes && watcher.wants(name));
+        for watcher in wanting {
+            let _ = watcher.blocked.try_send(name.clone());
+        }
+    }
+}
+
+/// Holds what the watches here want at the relay above, whichever it is
+/// now: asked anew over a new one, and let go over the old one once the
+/// new has answered.
+async fn repeat_up(hub: Rc<Hub>) {
+    let mut cover = hub.cover.0.subscribe();
+    let mut changes = hub.upstream_changes.0.subscribe();
+    let mut previous = None;
+    loop {
+        changes.borrow_and_update();
+        let above = hub
+            .upstream
+            .borrow()
+            .clone()
+            .filter(|(_, above)| above.goaway().is_none());
+        let Some((_, above)) = above else {
+            previous = None;
+            if changes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let changed = async {
+            let _ = changes.changed().await;
+        };
+        previous = Some(hold_cover(&hub, &above, &mut cover, changed, previous.take()).await);
+    }
+}
+
+/// Holds what the watches here want at one peer core relay: on one core
+/// of it, or on whichever core its kernel gives. Linked to anew after a
+/// break or a GOAWAY, the old link let go once the new has answered;
+/// tried again while it cannot be reached. A peer that says it runs a
+/// relay per core is asked on each, over a link of its own.
+async fn repeat_to_peer(hub: Rc<Hub>, name: String, core: Option<u8>) {
+    let mut cover = hub.cover.0.subscribe();
+    let mut wait = ASK_AGAIN;
+    let mut previous = None;
+    loop {
+        if cover.borrow_and_update().is_empty() {
+            previous = None;
+            if cover.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let Some(locator) = hub.locator.borrow().clone() else {
+            return;
+        };
+        let own = hub
+            .locations
+            .as_ref()
+            .map(|locations| locations.name.clone());
+        let Some((_, session)) = hub.peer(&locator, &name, core, own).await else {
+            if hub.stopped() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(ASK_AGAIN_MAX);
+            continue;
+        };
+        wait = ASK_AGAIN;
+        let cores = moqt_location::cores_of(session.peer_setup()).unwrap_or(1);
+        if core.is_none() && cores > 1 {
+            for core in (0..cores).filter_map(|core| u8::try_from(core).ok()) {
+                hub.keep(spawn_local(repeat_to_peer(
+                    hub.clone(),
+                    name.clone(),
+                    Some(core),
+                )));
+            }
+            return;
+        }
+        let gone = async {
+            let _ = session.goaway_received().await;
+        };
+        previous = Some(hold_cover(&hub, &session, &mut cover, gone, previous.take()).await);
+    }
+}
+
+/// The watches held at one session, by what each asks: its number, and
+/// the handle that ends it when dropped.
+type Held = HashMap<Wanted, (u64, oneshot::Sender<()>)>;
+
+/// Holds the cover at `session` until `ends`: each prefix asked once, one
+/// refused or ended there asked again after a wait, one no longer wanted
+/// let go. `previous`, the watches held where we asked before, are let go
+/// once every first ask here is answered, make before break.
+async fn hold_cover(
+    hub: &Rc<Hub>,
+    session: &Session,
+    cover: &mut watch::Receiver<Rc<Cover>>,
+    ends: impl std::future::Future<Output = ()>,
+    mut previous: Option<Held>,
+) -> Held {
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    let mut held = Held::new();
+    let mut number = 0;
+    let mut first: Option<HashSet<u64>> = None;
+    let mut again: Option<tokio::time::Instant> = None;
+    let mut wait = ASK_AGAIN;
+    tokio::pin!(ends);
+    loop {
+        let wanted = cover.borrow_and_update().clone();
+        held.retain(|asked, _| wanted.contains(asked));
+        if again.is_none_or(|at| at <= tokio::time::Instant::now()) {
+            again = None;
+            let mut asked = HashSet::new();
+            for what in wanted.iter() {
+                if held.contains_key(what) {
+                    continue;
+                }
+                number += 1;
+                let (cancel, cancelled) = oneshot::channel();
+                held.insert(what.clone(), (number, cancel));
+                asked.insert(number);
+                spawn_local(hold_watch(
+                    hub.clone(),
+                    session.clone(),
+                    what.clone(),
+                    number,
+                    cancelled,
+                    answers.clone(),
+                ));
+            }
+            first.get_or_insert(asked);
+        }
+        if first.as_ref().is_some_and(HashSet::is_empty) {
+            drop(previous.take());
+        }
+        tokio::select! {
+            () = &mut ends => return held,
+            changed = cover.changed() => {
+                if changed.is_err() {
+                    return held;
+                }
+                again = None;
+                wait = ASK_AGAIN;
+            }
+            Some((what, asked, standing)) = answered.recv() => {
+                if let Some(first) = first.as_mut() {
+                    first.remove(&asked);
+                }
+                if standing {
+                    wait = ASK_AGAIN;
+                } else if held.get(&what).is_some_and(|(number, _)| *number == asked) {
+                    held.remove(&what);
+                    let at = tokio::time::Instant::now() + wait;
+                    again = Some(again.map_or(at, |again| again.min(at)));
+                    wait = (wait * 2).min(ASK_AGAIN_MAX);
+                }
+            }
+            () = tokio::time::sleep_until(again.unwrap_or_else(tokio::time::Instant::now)), if again.is_some() => {}
+        }
+    }
+}
+
+/// One watch held at a session that routes tracks, until `cancelled` or
+/// until it ends there; answers whether it stands, then that it ended.
+/// Tracks the relay there could not send us a PUBLISH for go to the
+/// sessions here that want them.
+async fn hold_watch(
+    hub: Rc<Hub>,
+    session: Session,
+    what: Wanted,
+    number: u64,
+    mut cancelled: oneshot::Receiver<()>,
+    answers: mpsc::UnboundedSender<(Wanted, u64, bool)>,
+) {
+    let (prefix, name) = what.clone();
+    let parameters = Parameters {
+        track_name: name,
+        ..Parameters::default()
+    };
+    let asking = tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        session.subscribe_tracks(prefix, parameters),
+    );
+    let asked = tokio::select! {
+        asked = asking => asked,
+        _ = &mut cancelled => return,
+    };
+    let Ok(Ok(mut watch)) = asked else {
+        let _ = answers.send((what, number, false));
+        return;
+    };
+    let _ = answers.send((what.clone(), number, true));
+    loop {
+        tokio::select! {
+            blocked = watch.blocked() => match blocked {
+                Ok(name) => hub.blocked_elsewhere(&name),
+                Err(_) => break,
+            },
+            _ = &mut cancelled => return,
+        }
+    }
+    let _ = answers.send((what, number, false));
+}
+
 /// What a relay above may be: a core relay, or a relay with relays below.
 const ABOVE: &[device_auth::ServerRole] = &[
     device_auth::ServerRole::CoreRelay,
@@ -5562,7 +5923,7 @@ async fn publish(
             None => Ok(state.add_track(key, Status::Pending)),
         };
         track_id.and_then(|id| {
-            let mut targets = state.targets(id, session_id);
+            let mut targets = state.targets(id, session_id, !below);
             let waits = {
                 let mut track = state.tracks.get_mut(&id).expect("found or just added");
                 // The relay above is offered the track like a session that
@@ -5761,6 +6122,7 @@ async fn watch_tracks(
     let prefix = prefix.clone();
     let only = parameters.track_name.clone();
     let forward = parameters.forward.unwrap_or(true);
+    let routes = hub.routes_itself(session_id);
     let (blocked_tx, mut blocked) = mpsc::channel(BLOCKED_BACKLOG);
     let registered = {
         let mut state = hub.state.borrow_mut();
@@ -5781,6 +6143,7 @@ async fn watch_tracks(
                 forward,
                 blocked: blocked_tx.clone(),
                 grants: guard.grants.clone(),
+                routes,
             });
             Some(id)
         }
@@ -5791,51 +6154,27 @@ async fn watch_tracks(
         return;
     };
     let unregister = || {
-        let mut state = hub.state.borrow_mut();
-        state
+        hub.state
+            .borrow_mut()
             .track_watchers
             .retain(|watcher| watcher.id != watcher_id);
+        hub.cover_changed();
     };
     let Ok(mut responder) = request.accept(request_ok()).await else {
         return unregister();
     };
-    // Asked above too, for as long as it stands here: tracks published
-    // above come down to us as PUBLISH, and on to this session; again to a
-    // new session above after a break.
-    let ask_above = || async {
-        match hub.upstream_for(session_id) {
-            Some((_, above)) => {
-                let parameters = Parameters {
-                    track_name: only.clone(),
-                    ..Parameters::default()
-                };
-                above
-                    .subscribe_tracks(prefix.clone(), parameters)
-                    .await
-                    .ok()
-            }
-            None => None,
-        }
-    };
-    let mut changes = hub.upstream_changes.0.subscribe();
-    // While the relay above is silent, our own request may end.
-    let mut _above = tokio::select! {
-        above = ask_above() => above,
-        _ = responder.ended() => return unregister(),
-        _ = guard.lost() => {
-            add(&hub.requests_revoked, 1);
-            return unregister();
-        }
-    };
+    // Asked of the relay above and the peers too, merged with the other
+    // watches here, for as long as it stands.
+    hub.cover_changed();
     // The tracks that exist now; later ones are offered as they appear.
     let existing: Vec<(u64, Vec<KeyValue>)> = {
         let state = hub.state.borrow();
         let wanted = |track: &Track| {
             prefix.is_prefix_of(&track.name.0)
                 && only.as_ref().is_none_or(|name| *name == track.name.1)
-                && track
-                    .uplink
-                    .is_some_and(|(publisher, _)| publisher != session_id)
+                && track.uplink.is_some_and(|(publisher, _)| {
+                    publisher != session_id && !(routes && hub.routes_itself(publisher))
+                })
                 && !track
                     .subscribers
                     .iter()
@@ -5868,20 +6207,6 @@ async fn watch_tracks(
             _ = responder.ended() => None,
             _ = guard.lost() => {
                 add(&hub.requests_revoked, 1);
-                None
-            }
-            changed = changes.changed() => {
-                if changed.is_ok() {
-                    _above = tokio::select! {
-                        above = ask_above() => above,
-                        _ = responder.ended() => break,
-                        _ = guard.lost() => {
-                            add(&hub.requests_revoked, 1);
-                            break;
-                        }
-                    };
-                    continue;
-                }
                 None
             }
         };
@@ -7301,6 +7626,80 @@ mod tests {
                 "RESULT round={round} devices={devices} waiting={waiting} plain_ns={plain:.0} hook_only_ns={hook_only:.0} following_ns={followed:.0}"
             );
         }
+    }
+
+    #[test]
+    fn the_cover_holds_every_watch_in_the_fewest_prefixes() {
+        let ns = |text: &str| Namespace::new(text.split('/'));
+        let named = |name: &str| Some(name.as_bytes().to_vec());
+        let watches = [
+            (ns("xx/acme/site7"), None),
+            (ns("xx/acme"), None),
+            (ns("xx/beta"), named("out")),
+            (ns("xx/beta"), named("out")),
+            (ns("xx/gamma"), named("out")),
+            (ns("xx/gamma"), named("in")),
+            (ns("xx/delta"), named("out")),
+            (ns("xx/delta/d1"), named("out")),
+            (ns("xx/acmeish"), None),
+        ];
+        let cover = cover_of(
+            watches
+                .iter()
+                .map(|(prefix, name)| (prefix, name))
+                .collect(),
+        );
+        assert_eq!(
+            cover,
+            vec![
+                (ns("xx/acme"), None),
+                (ns("xx/acmeish"), None),
+                (ns("xx/beta"), named("out")),
+                (ns("xx/delta"), None),
+                (ns("xx/gamma"), None),
+            ]
+        );
+        assert!(cover_of(Vec::new()).is_empty());
+    }
+
+    /// What the cover of the watches here costs to work out, as on every
+    /// watch that starts or ends: `WATCHES` servers, each with a
+    /// prefix of its own, three in four under a wider one held too.
+    /// `WATCHES=10000 cargo test --release -p moqt-relay --lib
+    /// measure_the_cover -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_the_cover() {
+        let watches: usize = std::env::var("WATCHES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1_000);
+        let asked: Vec<(Namespace, Option<Vec<u8>>)> = (0..watches)
+            .map(|number| {
+                let group = number / 4;
+                let prefix = if number % 4 == 0 {
+                    format!("xx/g{group}")
+                } else {
+                    format!("xx/g{group}/d{number}")
+                };
+                (Namespace::new(prefix.split('/')), None)
+            })
+            .collect();
+        let rounds = 200;
+        let mut times = Vec::new();
+        for _ in 0..rounds {
+            let started = Instant::now();
+            let cover = cover_of(asked.iter().map(|(prefix, name)| (prefix, name)).collect());
+            times.push(started.elapsed());
+            assert_eq!(cover.len(), watches.div_ceil(4));
+        }
+        times.sort();
+        let us = |at: usize| times[at].as_secs_f64() * 1e6;
+        println!(
+            "RESULT watches={watches} cover_p50_us={:.1} cover_p99_us={:.1}",
+            us(rounds / 2),
+            us(rounds * 99 / 100)
+        );
     }
 
     /// Measurement, not run by default: the scans a drain and a hop make on
