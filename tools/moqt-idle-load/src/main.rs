@@ -356,7 +356,7 @@ fn main() -> Result<(), Failure> {
         devices: 1000,
         subscribe: true,
         window: 65,
-        keepalive: 30,
+        keepalive: 25,
         concurrency: 8,
         reach: 1000,
         rounds: 1,

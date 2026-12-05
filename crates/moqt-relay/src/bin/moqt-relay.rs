@@ -64,6 +64,10 @@
 //! service watches every one. Not yet with more than one core:
 //! `--upstream` and `--discovery`.
 //!
+//! `--idle SECONDS` is the idle time the relay offers each session, 75 s
+//! by default: three of a device's keep-alives every 25 s, so one lost
+//! keep-alive ends no session; QUIC takes the shorter of both ends'.
+//!
 //! `--handshakes N` is how many handshakes may be in progress at once,
 //! on each core with `--cores`, from a connection's first packet to its
 //! session set up; a connection beyond them is refused before any
@@ -225,7 +229,11 @@
 //! standby at once. `--standby-on-demand` makes it a mobile relay, where
 //! a second line costs: no standby while idle; one is opened the moment a
 //! call runs over the active link or it starts to degrade, and closed once
-//! neither has been so for this many seconds. A link that is down is
+//! neither has been so for this many seconds. A mobile relay's link
+//! opened while no standby is wanted, which carries alone, keeps alive
+//! every 25 s (idle time 75 s), so an idle relay finds a dark path
+//! up only at its next keep-alive; a standby opened for a call or a
+//! degrading link keeps alive every second. A link that is down is
 //! connected again after a random delay that doubles up to 2 s.
 //!
 //! `--upstream directors` takes the links upward from the directors
@@ -362,6 +370,15 @@ fn survives(thread: Option<&str>) -> bool {
         && told.send(core).is_ok()
 }
 
+/// A mobile relay's link that carries alone keeps alive this seldom: a
+/// mobile line pays for every packet.
+const MOBILE_KEEP_ALIVE: Duration = Duration::from_secs(25);
+/// ...and stays up through two lost keep-alives.
+const MOBILE_IDLE: Duration = Duration::from_secs(75);
+/// The idle time offered each session (`--idle`): three of a device's
+/// keep-alives.
+const DEVICE_IDLE: Duration = Duration::from_secs(75);
+
 fn main() -> Result<(), Failure> {
     moqt_quic::panics::install(survives);
     let mut network_given = false;
@@ -370,7 +387,7 @@ fn main() -> Result<(), Failure> {
     let mut certificate_file = None;
     let mut key_file = None;
     let mut limits = Limits::default();
-    let mut idle = 30u64;
+    let mut idle = DEVICE_IDLE.as_secs();
     let mut stats = 0u64;
     let mut name: Option<String> = None;
     let mut device_issuer = None;
@@ -865,15 +882,27 @@ fn main() -> Result<(), Failure> {
             roots.add(CertificateDer::from(std::fs::read(
                 upstream_trust.ok_or("give --upstream-trust FILE")?,
             )?))?;
-            Some(connecting(
-                roots,
-                transport(
-                    1024,
-                    1024,
-                    Duration::from_secs(30),
-                    Some(Duration::from_secs(1)),
+            // A mobile relay's link that carries alone keeps alive
+            // seldom; a standby, every second.
+            let quiet = match hop_rules.on_demand {
+                Some(_) => Some(connecting(
+                    roots.clone(),
+                    transport(1024, 1024, MOBILE_IDLE, Some(MOBILE_KEEP_ALIVE))?,
+                )?),
+                None => None,
+            };
+            Some((
+                connecting(
+                    roots,
+                    transport(
+                        1024,
+                        1024,
+                        Duration::from_secs(30),
+                        Some(Duration::from_secs(1)),
+                    )?,
                 )?,
-            )?)
+                quiet,
+            ))
         }
         false => None,
     };
@@ -1159,7 +1188,7 @@ fn main() -> Result<(), Failure> {
                 server_name: "localhost".to_string(),
             });
         }
-        if let Some(config) = upstream_config {
+        if let Some((config, quiet)) = upstream_config {
             let mut links = Vec::new();
             for (address, local) in &upstreams {
                 let from: SocketAddr = match (local, address) {
@@ -1175,6 +1204,7 @@ fn main() -> Result<(), Failure> {
                     name,
                     endpoint: quinn::Endpoint::client(from)?,
                     config: config.clone(),
+                    quiet: quiet.clone(),
                     address: *address,
                     server_name: upstream_name.clone(),
                 });
@@ -1189,6 +1219,7 @@ fn main() -> Result<(), Failure> {
                             asking,
                             asking_any,
                             linking: config,
+                            linking_quiet: quiet,
                             local,
                             every: Duration::from_secs(ask_every.max(1)),
                             better_by: Duration::from_millis(better_by),

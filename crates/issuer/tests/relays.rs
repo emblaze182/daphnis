@@ -423,6 +423,7 @@ async fn a_relay_renews_through_a_concentrator_that_carries_it() {
                 name: "to-c1".to_string(),
                 endpoint: Endpoint::client(loopback()).unwrap(),
                 config: client_config_from(issuer_roots.clone(), limits(), &k1).unwrap(),
+                quiet: None,
                 address: net.address,
                 server_name: c1_name.clone(),
             }],
@@ -496,6 +497,7 @@ async fn a_relay_below_renews_through_the_relay_it_is_linked_to_now() {
                 name: "to-c1".to_string(),
                 endpoint: Endpoint::client(loopback()).unwrap(),
                 config: client_config_from(net.roots.clone(), limits(), &k1).unwrap(),
+                quiet: None,
                 address: net.address,
                 server_name: c1_name.clone(),
             }],
@@ -519,6 +521,7 @@ async fn a_relay_below_renews_through_the_relay_it_is_linked_to_now() {
             name: name.to_string(),
             endpoint: Endpoint::client(loopback()).unwrap(),
             config: client_config_from(net.roots.clone(), limits(), &shows).unwrap(),
+            quiet: None,
             address,
             server_name: server_name.to_string(),
         };

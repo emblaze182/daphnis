@@ -591,6 +591,7 @@ fn link(pki: &Pki, below: &str, above: &str, through: &Path, silent: &Arc<Atomic
         name: format!("to-{above}"),
         endpoint: client_of(silent),
         config: pki.server_client(ServerRole::Relay, below),
+        quiet: None,
         address: through.address,
         server_name: host(ServerRole::CoreRelay, above),
     }

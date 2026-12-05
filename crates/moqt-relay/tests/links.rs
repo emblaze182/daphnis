@@ -180,6 +180,7 @@ fn link(pki: &Pki, name: &str, path: &Path) -> Link {
         name: name.to_string(),
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(Duration::from_millis(50)),
+        quiet: None,
         address: path.address,
         server_name: "localhost".to_string(),
     }
@@ -215,6 +216,24 @@ async fn setup(dual_homed: bool, a_delay: Duration) -> Setup {
 }
 
 async fn setup_with(dual_homed: bool, a_delay: Duration, rules: HopRules) -> Setup {
+    setup_links(dual_homed, a_delay, rules, link).await
+}
+
+/// A link for a mobile relay: opened while nothing runs, it keeps alive
+/// every 25 s, as on a mobile line; opened for a call, every 50 ms.
+fn quiet_link(pki: &Pki, name: &str, path: &Path) -> Link {
+    Link {
+        quiet: Some(pki.client(Duration::from_secs(25))),
+        ..link(pki, name, path)
+    }
+}
+
+async fn setup_links(
+    dual_homed: bool,
+    a_delay: Duration,
+    rules: HopRules,
+    link: fn(&Pki, &str, &Path) -> Link,
+) -> Setup {
     let rules_on_demand = rules.on_demand.is_some();
     let pki = Pki::new();
     let core = relay(&pki, "c");
@@ -714,6 +733,37 @@ async fn a_mobile_relay_keeps_no_standby_while_idle_and_opens_one_for_a_call() {
     .await;
 }
 
+/// A mobile line pays for every packet: the link a mobile relay opens
+/// while nothing runs keeps alive seldom; the standby it opens for a call
+/// keeps alive often, so a hop never goes to a link gone dark unseen.
+#[tokio::test]
+async fn a_mobile_relay_keeps_its_idle_link_alive_seldom_and_its_standby_often() {
+    run(async {
+        let net = setup_links(false, Duration::ZERO, mobile(), quiet_link).await;
+        let sent = |at: usize| net.local.relay.links()[at].sent;
+        let before = sent(0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = sent(0) - before;
+        assert!(idle <= 2, "{idle} datagrams in an idle second");
+
+        let ongoing = call(&net, 1).await;
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&ongoing.0, 1, stop.clone());
+        until(|| net.local.relay.links()[1].up).await;
+        let before = sent(1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let standby = sent(1) - before;
+        assert!(
+            standby >= 10,
+            "{standby} datagrams in a second on the standby"
+        );
+        stop.set(true);
+        within(speaking).await.unwrap();
+        let _ = (&net.a, &net.b);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_mobile_relay_opens_its_standby_when_its_link_degrades_and_hops() {
     run(async {
@@ -1036,6 +1086,7 @@ async fn restart_below(drained: bool) {
             name: "a".to_string(),
             endpoint: Endpoint::client(loopback()).unwrap(),
             config: pki.client_idle(Duration::from_secs(30), Duration::from_millis(50)),
+            quiet: None,
             address: core.address,
             server_name: "localhost".to_string(),
         };

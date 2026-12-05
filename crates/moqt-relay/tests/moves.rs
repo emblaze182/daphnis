@@ -527,6 +527,7 @@ fn uplink(pki: &Pki, name: &str, to: &Named) -> Link {
         name: name.to_string(),
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
+        quiet: None,
         address: to.address,
         server_name: "localhost".to_string(),
     }

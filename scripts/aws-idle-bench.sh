@@ -35,7 +35,7 @@
 #   RATE          devices connected a second (default: 10000)
 #   CONCURRENCY   connects in flight at most (default: 2000)
 #   SOCKETS       the load's sockets (default: 256)
-#   KEEPALIVE     seconds between a device's keep-alives (default: 10)
+#   KEEPALIVE     seconds between a device's keep-alives (default: 25)
 #   WINDOW        the quiet window, in seconds (default: 60)
 #   REACH         devices reached each way (default: 1000)
 #   CALLS         calls, two voice legs each, or steps of them (default: 100)
@@ -67,7 +67,7 @@ CORES=${CORES:-15}
 RATE=${RATE:-10000}
 CONCURRENCY=${CONCURRENCY:-2000}
 SOCKETS=${SOCKETS:-256}
-KEEPALIVE=${KEEPALIVE:-10}
+KEEPALIVE=${KEEPALIVE:-25}
 WINDOW=${WINDOW:-60}
 REACH=${REACH:-1000}
 CALLS=${CALLS:-100}

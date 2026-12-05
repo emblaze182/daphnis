@@ -411,6 +411,8 @@ pub struct Directed {
     /// How to link to a relay above: showing this relay's certificate,
     /// trusting the issuer.
     pub linking: quinn::ClientConfig,
+    /// For a mobile relay, the same, kept alive seldom: `Link::quiet`.
+    pub linking_quiet: Option<quinn::ClientConfig>,
     /// The local address links are sent from, and asks; its kind picks
     /// the relays' addresses. Without it, any, by each relay's address.
     pub local: Option<std::net::IpAddr>,
@@ -2320,6 +2322,9 @@ impl Relay {
                 min_rtt: slot.health.min_rtt,
                 loss: slot.health.loss,
                 degrading: slot.health.degrading,
+                sent: slot.session.as_ref().map_or(0, |(_, session)| {
+                    session.connection().stats().udp_tx.datagrams
+                }),
             })
             .collect()
     }
@@ -7272,13 +7277,18 @@ async fn follow(
             continue;
         };
         let mut config = asking.directed.linking.clone();
+        let mut quiet = asking.directed.linking_quiet.clone();
         if let Some(core) = place.core.and_then(|core| usize::try_from(core).ok()) {
             moqt_quic::shared_port::to_core(&mut config, core);
+            if let Some(quiet) = &mut quiet {
+                moqt_quic::shared_port::to_core(quiet, core);
+            }
         }
         let link = Link {
             name: link_name(place),
             endpoint,
             config,
+            quiet,
             address,
             server_name: place.name.clone(),
         };
@@ -7444,10 +7454,16 @@ async fn standby_unneeded(hub: &Hub, session_id: u64, linger: Duration) {
 /// Connects one link and starts its session, giving our name, so the
 /// relay above takes our location feed over it once it is active.
 async fn open_link(hub: &Hub, link: &Link) -> Option<(u64, Session)> {
+    // A mobile relay's link opened while no standby is wanted carries
+    // alone, and keeps alive seldom.
+    let config = match &link.quiet {
+        Some(quiet) if !*hub.standby_wanted.0.borrow() => quiet.clone(),
+        _ => link.config.clone(),
+    };
     let linking = async {
         let connection = link
             .endpoint
-            .connect_with(link.config.clone(), link.address, &link.server_name)
+            .connect_with(config, link.address, &link.server_name)
             .ok()?
             .await
             .ok()?;

@@ -35,6 +35,12 @@ pub struct Link {
     /// Should keep the link alive often enough for a fresh round-trip
     /// time on a standby link (about a second).
     pub config: quinn::ClientConfig,
+    /// For a mobile relay (`HopRules::on_demand`), where the line pays for
+    /// every packet: how to open the link while no standby is wanted, so
+    /// that it carries alone and keeps alive seldom. A standby opened for
+    /// a call or a degrading link takes `config`. `None` opens every link
+    /// with `config`.
+    pub quiet: Option<quinn::ClientConfig>,
     /// The relay above.
     pub address: SocketAddr,
     /// The name in the certificate of the relay above.
@@ -246,6 +252,8 @@ pub struct LinkStatus {
     pub loss: f64,
     /// Whether the last sample found it degrading.
     pub degrading: bool,
+    /// UDP datagrams sent on the link's session so far.
+    pub sent: u64,
 }
 
 impl HopRules {

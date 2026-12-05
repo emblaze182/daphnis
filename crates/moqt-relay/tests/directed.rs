@@ -261,6 +261,7 @@ fn below(world: &World, directors: &[&Director], every: Duration, fallback: Vec<
             asking: director::ask::client_config(world.roots(), &credentials, false).unwrap(),
             asking_any: director::ask::client_config(world.roots(), &credentials, true).unwrap(),
             linking: linking(world, &credentials),
+            linking_quiet: None,
             local: None,
             every,
             better_by: Duration::from_millis(20),
@@ -368,6 +369,7 @@ async fn with_no_answer_a_relay_below_holds_its_fixed_link_until_a_director_answ
             name: "c0".to_string(),
             endpoint: Endpoint::client(loopback()).unwrap(),
             config: linking(&world, &credentials),
+            quiet: None,
             address: c0.announced,
             server_name: c0.name.clone(),
         };
@@ -679,6 +681,7 @@ async fn measure_linking_through_a_director() {
                     name: "c1".to_string(),
                     endpoint: Endpoint::client(loopback()).unwrap(),
                     config: linking(&world, &credentials),
+                    quiet: None,
                     address: c1.announced,
                     server_name: c1.name.clone(),
                 }],
