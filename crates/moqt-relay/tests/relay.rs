@@ -577,6 +577,85 @@ async fn a_track_the_publisher_ends_is_ended_for_its_subscribers() {
     .await
 }
 
+/// PUBLISH_DONE counts the publisher's subgroup streams (10.11) and may
+/// overtake the last of them on its way: the relay waits for them, so the
+/// subscriber gets every object and the count of what it got.
+#[tokio::test]
+async fn the_last_stream_of_a_subscribed_track_arrives_after_publish_done() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 2);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        let mut first = within(publisher.open_subgroup(signal_header(2, 0)))
+            .await
+            .unwrap();
+        first.write(&payload(0, b"first")).await.unwrap();
+        first.finish();
+        let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+        assert!(within(stream.next()).await.unwrap().is_some());
+
+        // The end, counting two streams, overtakes the second.
+        upstream
+            .done(publish_done::TRACK_ENDED, 2, "")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut last = within(publisher.open_subgroup(signal_header(2, 1)))
+            .await
+            .unwrap();
+        last.write(&payload(0, b"last")).await.unwrap();
+        last.finish();
+
+        let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+        let received = within(stream.next()).await.unwrap().unwrap();
+        assert_eq!(received.object.content, ObjectContent::Payload(b"last"));
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::TRACK_ENDED);
+        assert_eq!(done.stream_count, 2);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+/// The stream count of PUBLISH_DONE is not always met: a stream reset
+/// before its header, or a publisher that cannot count (2^62-1). The
+/// track ends all the same, a short while later.
+#[tokio::test]
+async fn a_track_ends_when_publish_done_counts_streams_that_never_come() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 2);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        upstream
+            .done(publish_done::TRACK_ENDED, (1 << 62) - 1, "")
+            .await
+            .unwrap();
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::TRACK_ENDED);
+        assert_eq!(done.stream_count, 0);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_publisher_that_disconnects_ends_its_tracks_and_namespaces() {
     run(async {
@@ -1099,6 +1178,55 @@ async fn an_idle_device_waits_for_a_publish_and_then_gets_its_signal() {
             .unwrap();
         let done = within(subscription.done()).await.unwrap();
         assert_eq!(done.status, publish_done::TRACK_ENDED);
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+/// As for a subscribed track: PUBLISH_DONE overtakes the last stream of a
+/// track the publisher offered with PUBLISH, and the relay waits for it.
+#[tokio::test]
+async fn the_last_stream_of_a_published_track_arrives_after_publish_done() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let server = fixture.client().await;
+        let holding = device_session.clone();
+        let held = tokio::task::spawn_local(async move {
+            holding
+                .subscribe(device(1), b"in".to_vec(), waiting())
+                .await
+        });
+        until(&fixture.relay, |stats| stats.waiting == 1).await;
+        let publication = within(publish(&server, device(1), b"in", 9)).await.unwrap();
+        let mut subscription = within(held).await.unwrap().unwrap();
+
+        let mut first = within(server.open_subgroup(signal_header(9, 0)))
+            .await
+            .unwrap();
+        first.write(&payload(0, b"first")).await.unwrap();
+        first.finish();
+        let mut stream = within(device_session.accept_subgroup()).await.unwrap();
+        assert!(within(stream.next()).await.unwrap().is_some());
+
+        // The end, counting two streams, overtakes the second.
+        publication
+            .done(publish_done::TRACK_ENDED, 2, "")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut last = within(server.open_subgroup(signal_header(9, 1)))
+            .await
+            .unwrap();
+        last.write(&payload(0, b"last")).await.unwrap();
+        last.finish();
+
+        let mut stream = within(device_session.accept_subgroup()).await.unwrap();
+        let received = within(stream.next()).await.unwrap().unwrap();
+        assert_eq!(received.object.content, ObjectContent::Payload(b"last"));
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.status, publish_done::TRACK_ENDED);
+        assert_eq!(done.stream_count, 2);
         until(&fixture.relay, |stats| stats.tracks == 0).await;
     })
     .await

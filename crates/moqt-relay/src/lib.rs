@@ -217,6 +217,50 @@ use tokio::time::Instant;
 /// How long a publisher may take to answer our SUBSCRIBE, and a subscriber
 /// our PUBLISH.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a track whose publisher ended it waits for the subgroup
+/// streams its PUBLISH_DONE counts and that have not come in: those sent
+/// before it may still be on their way (10.11). A count that is never met
+/// (a stream reset before its header, or 2^62-1 from a publisher that
+/// cannot count) ends the track this much later.
+const DONE_STREAMS_WAIT: Duration = Duration::from_secs(2);
+
+type ArrivalCounts = Rc<RefCell<HashMap<(u64, u64), watch::Sender<u64>>>>;
+
+/// The subgroup streams that came in on one uplink, counted from before
+/// the first can arrive for as long as this lives: its track ends only
+/// once those that PUBLISH_DONE counts are in, so a subscriber gets the
+/// last objects and the count of what it got.
+struct Arrivals {
+    counts: ArrivalCounts,
+    uplink: (u64, u64),
+    count: watch::Receiver<u64>,
+}
+
+impl Arrivals {
+    fn count(hub: &Hub, uplink: (u64, u64)) -> Arrivals {
+        let (counter, count) = watch::channel(0);
+        hub.arrivals.borrow_mut().insert(uplink, counter);
+        Arrivals {
+            counts: hub.arrivals.clone(),
+            uplink,
+            count,
+        }
+    }
+
+    /// Waits until `expected` streams have come in, `DONE_STREAMS_WAIT`
+    /// at most.
+    async fn all_in(&mut self, expected: u64) {
+        let arrived = self.count.wait_for(|count| *count >= expected);
+        let _ = tokio::time::timeout(DONE_STREAMS_WAIT, arrived).await;
+    }
+}
+
+impl Drop for Arrivals {
+    fn drop(&mut self) {
+        self.counts.borrow_mut().remove(&self.uplink);
+    }
+}
 /// Tracks a SUBSCRIBE_TRACKS could not be sent, waiting to be reported.
 const BLOCKED_BACKLOG: usize = 64;
 /// How long a namespace subscriber may take to accept one message.
@@ -1877,6 +1921,9 @@ struct Hub {
     /// they chose: subgroup streams of these go to the task that merges
     /// them, not to subscribers.
     intakes: RefCell<HashMap<(u64, u64), mpsc::Sender<SubgroupStream>>>,
+    /// The subgroup streams come in on each uplink a task serves, counted
+    /// for the end of its track ([`Arrivals`]).
+    arrivals: ArrivalCounts,
     state: RefCell<State>,
     sessions: Cell<u64>,
     datagrams_in: Cell<u64>,
@@ -4147,6 +4194,7 @@ impl Move {
         uplink: (u64, u64),
         source: Session,
         mut subscription: moqt_quic::Subscription,
+        mut arrivals: Arrivals,
         switched: Option<oneshot::Sender<()>>,
     ) {
         tokio::select! {
@@ -4180,6 +4228,9 @@ impl Move {
         }
         tokio::select! {
             done = subscription.done() => {
+                if let Ok(done) = &done {
+                    arrivals.all_in(done.stream_count).await;
+                }
                 let gone = went_away(&done, &source);
                 hub.source_ended(self.id, uplink, gone);
             }
@@ -4225,11 +4276,12 @@ async fn relink(
         return moving.undo(&hub);
     };
     let uplink = (to.0, subscription.track_alias);
+    let arrivals = Arrivals::count(&hub, uplink);
     if !moving.expect(&hub, uplink) {
         return;
     }
     moving
-        .finish(hub, uplink, to.1, subscription, Some(switched))
+        .finish(hub, uplink, to.1, subscription, arrivals, Some(switched))
         .await;
 }
 
@@ -4350,10 +4402,14 @@ impl Upstream {
             state.uplinks.insert(uplink, self.id);
         }
         let uplink = (self.publisher_id, subscription.track_alias);
+        let mut arrivals = Arrivals::count(&self.hub, uplink);
         self.hub
             .set_status(self.id, Status::Live(subscription.properties.clone()));
         tokio::select! {
             done = subscription.done() => {
+                if let Ok(done) = &done {
+                    arrivals.all_in(done.stream_count).await;
+                }
                 let gone = went_away(&done, &publisher);
                 self.hub.source_ended(self.id, uplink, gone);
             }
@@ -6455,6 +6511,8 @@ async fn publish(
         let _ = request.reject(refused).await;
         return;
     }
+    // Counted before the answer: the publisher may send right after it.
+    let mut arrivals = Arrivals::count(&hub, uplink);
     let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
         let gone = session.connection().close_reason().is_some();
         return hub.source_ended(track_id, uplink, gone);
@@ -6470,6 +6528,9 @@ async fn publish(
     }
     tokio::select! {
         done = subscription.done() => {
+            if let Ok(done) = &done {
+                arrivals.all_in(done.stream_count).await;
+            }
             let gone = went_away(&done, &session);
             hub.source_ended(track_id, uplink, gone);
         }
@@ -6710,6 +6771,15 @@ async fn watch_tracks(
 /// One subgroup stream from a publisher, passed to the track's subscribers.
 async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream) {
     add(&hub.streams_in, 1);
+    // Counted for the track's end. Nothing below waits before the stream
+    // is passed on, so a task waiting for this count sees it passed on.
+    if let Some(counter) = hub
+        .arrivals
+        .borrow()
+        .get(&(session_id, stream.header.track_alias))
+    {
+        counter.send_modify(|count| *count += 1);
+    }
     let intake = hub
         .intakes
         .borrow()
@@ -7671,12 +7741,13 @@ async fn take_over_publish(
         return;
     };
     // Expected before the answer: the publisher may send right after it.
+    let arrivals = Arrivals::count(&hub, uplink);
     moving.expect(&hub, uplink);
     let Ok(subscription) = request.accept_publish(Parameters::default()).await else {
         return moving.undo(&hub);
     };
     moving
-        .finish(hub, uplink, session, subscription, None)
+        .finish(hub, uplink, session, subscription, arrivals, None)
         .await;
 }
 
