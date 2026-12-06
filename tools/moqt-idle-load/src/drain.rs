@@ -83,6 +83,15 @@ const CONNECTED_WITHIN: Duration = Duration::from_secs(900);
 const CALLS_READY_WITHIN: Duration = Duration::from_secs(120);
 /// The first number of a step's call devices, apart from the others.
 const CALL_NUMBERS: usize = 10_000_000;
+/// The core a device's first connection ID names. A fielded device's is
+/// random, so its core has nothing to do with its first relay; here it is
+/// counted out evenly, the same in every run.
+/// The first relay is the number modulo the relays, so the core is taken
+/// from the quotient.
+fn device_core(number: usize, cores: usize) -> usize {
+    number / RELAY_NAMES.len() % cores
+}
+
 /// The legs a step shows a LEG line for at most: the worst.
 const LEGS_SHOWN: usize = 30;
 /// The TIMELINE starts this long before each drain.
@@ -334,7 +343,7 @@ impl Fleet {
 
     /// The device's first relay: A for even numbers, B for odd ones.
     fn first_relay(&self, index: usize) -> usize {
-        self.number(index) % 2
+        self.number(index) % RELAY_NAMES.len()
     }
 
     fn config(&self, index: usize) -> Result<ClientConfig, Failure> {
@@ -351,7 +360,7 @@ impl Fleet {
             leaf.private_key(),
         )?;
         if self.plan.cores > 1 {
-            shared_port::to_core(&mut config, number % self.plan.cores);
+            shared_port::to_core(&mut config, device_core(number, self.plan.cores));
         }
         Ok(config)
     }
@@ -1578,7 +1587,7 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
                 leaf.private_key(),
             )?;
             if plan.cores > 1 {
-                shared_port::to_core(&mut config, number % plan.cores);
+                shared_port::to_core(&mut config, device_core(number, plan.cores));
             }
             let way = CallWay {
                 endpoint: call_endpoints[index % call_endpoints.len()].clone(),
@@ -2019,6 +2028,24 @@ fn report_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_devices_of_each_first_relay_spread_over_every_core() {
+        for cores in [2, 3, 4] {
+            for first in 0..RELAY_NAMES.len() {
+                let mut on = vec![0; cores];
+                for number in (0..1200).filter(|number| number % RELAY_NAMES.len() == first) {
+                    on[device_core(number, cores)] += 1;
+                }
+                let expected = 1200 / RELAY_NAMES.len() / cores;
+                assert_eq!(
+                    on,
+                    vec![expected; cores],
+                    "{cores} cores, first relay {first}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_goaway_names_an_address_or_nothing() {

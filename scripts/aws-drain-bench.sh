@@ -247,8 +247,9 @@ for n in $(seq "$FLEETS"); do
 done
 bench_launch conductor "$LOAD_TYPE" $C_IP "$work/conductor.sh"
 
-# Every minute: each server's steps, the conductor's parts as they come,
-# and its summary at the end.
+# Every minute: each server's steps, the conductor's parts as they come
+# (also kept in RESULT.steps until the whole result is in), and its
+# summary at the end.
 file="$OUT/$(date +%Y-%m-%d)-drain-$RELAY_TYPE.txt"
 mkdir -p "$OUT"
 decode() { grep -E '^[A-Za-z0-9+/=]{1,76}$' | base64 --decode 2>/dev/null | gunzip 2>/dev/null; }
@@ -266,6 +267,8 @@ while [ "$done" = no ] && [ "$(date +%s)" -lt "$deadline" ]; do
     if sed -n "/^BENCH-PART-BEGIN $n\$/,/^BENCH-PART-END $n\$/p" "$work/console-conductor.txt" |
       decode > "$work/part-$n.txt" && [ -s "$work/part-$n.txt" ]; then
       say "Step $n's result read"
+      # Kept as it comes, so a run that fails or is stopped keeps its steps.
+      cat "$work/part-$n.txt" >> "$file.steps"
     else
       rm -f "$work/part-$n.txt"
     fi
@@ -288,6 +291,7 @@ done
          END { printf "RELAY %s COUNTERS (last report):\n%s", role, last }' "$work/console-$role.txt"
   done
 } > "$file"
+rm -f "$file.steps"
 say "Result: $file"
 echo
 grep -E '^(RELAY TYPE|LOAD STATUS|CONNECTED|STEP |DEVICES |Error)' "$file" || true
