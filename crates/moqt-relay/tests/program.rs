@@ -703,6 +703,52 @@ async fn sigterm_drains_every_core_then_stops_the_relay() {
     .await;
 }
 
+/// `--drain-pace` is for each core, not shared among them: two cores at
+/// 10 a second send their 10 devices each away in about a second, where
+/// the pace shared took two. The default is 300 on each core.
+#[tokio::test]
+async fn the_drain_pace_is_for_each_core() {
+    run(async {
+        let mut program = start(&["--cores", "2", "--drain-to", "127.0.0.1:9"]).await;
+        signal(&program, "TERM");
+        line_with(
+            &mut program,
+            "SIGTERM: draining to 127.0.0.1:9 at 300 a second on each core",
+        )
+        .await;
+        ended(&mut program).await;
+
+        let mut program = start(&[
+            "--cores",
+            "2",
+            "--drain-to",
+            "127.0.0.1:9",
+            "--drain-pace",
+            "10",
+        ])
+        .await;
+        let mut devices = Vec::new();
+        for number in 0..20 {
+            let name = format!("xx/acme/{number}");
+            devices.push(device_on(&program, &name, Some(number % 2)).await);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal(&program, "TERM");
+        let signalled = tokio::time::Instant::now();
+        for device in &devices {
+            within(device.goaway_received()).await.unwrap();
+        }
+        let told = signalled.elapsed();
+        assert!(told < Duration::from_millis(1600), "{told:?}");
+        for device in &devices {
+            device.close(0, "moved");
+        }
+        line_with(&mut program, "drained: 20 devices sent away, 0 left").await;
+        ended(&mut program).await;
+    })
+    .await;
+}
+
 /// A call still running when `--drain-within` is up: its devices are
 /// sent away too, then, and the program says so.
 #[tokio::test]

@@ -50,7 +50,7 @@
 //! the process may use more CPUs than N, the first is left to the
 //! kernel's network work. The cores share nothing on the media path: a
 //! device reaches only the devices on its own core. Each core has its own
-//! `--max-sessions`; the drain's `--drain-pace` is shared among them. The
+//! `--max-sessions` and drains at `--drain-pace`. The
 //! default is 1, one relay on the main thread. With `--device-issuer`, the
 //! cores share one register of verified devices: a device that connects
 //! again on another core ends its older session there at once, or once
@@ -142,15 +142,18 @@
 //! `--drain-to` given at its start may no longer be there; `--drain-to`
 //! only when no director answers, and with neither it stops at once. New
 //! devices and idle ones are sent there by GOAWAY, to each relay named in
-//! turn, `--drain-pace` a second (1,000
-//! by default), relays below hop to another link if they have one, and
-//! devices in a call (voice datagrams passing on one of their tracks,
-//! either way, within 3 s) go once it is over. After `--drain-within`
-//! seconds (25 by default) the devices still in calls are sent away too,
-//! at the same pace, and move their calls make before break; the relay
-//! stops once they have gone, at most `--goaway-timeout` (10 s) after the
-//! last was told, with whatever else is left. Set the pod's grace period
-//! above the two together (35 s by default). Without either, SIGTERM stops the
+//! turn, `--drain-pace` a second on each core (300 by default), every
+//! idle device however long it takes, relays below hop to another link if
+//! they have one, and devices in a call (voice datagrams passing on one
+//! of their tracks, either way, within 3 s) go once it is over. Once every
+//! idle device has been told and `--drain-within` seconds (25 by default)
+//! are up, the devices still in calls are sent away too, at half the
+//! pace, and move their calls make before break; the relay stops once
+//! they have gone, at most `--goaway-timeout` (10 s) after the last was
+//! told, with whatever else is left. A drain thus takes the longer of
+//! `--drain-within` and a core's devices over `--drain-pace` (100,000
+//! devices on 2 cores: about 170 s); set the pod's grace period above
+//! that and the GOAWAY timeout. Without either, SIGTERM stops the
 //! relay at once: every session is closed and devices reconnect by their
 //! own rule. A second SIGTERM, or SIGINT, stops it at once too. The
 //! program exits once its sessions are closed.
@@ -1351,7 +1354,7 @@ async fn stop_on_signal(
         return Ok(());
     };
     say!(
-        "SIGTERM: draining to {} at {} a second, for at most {} s",
+        "SIGTERM: draining to {} at {} a second on each core, calls after {} s at the earliest",
         drain_target(&plan, drain_asks),
         plan.per_second,
         plan.within.as_secs()
@@ -1641,7 +1644,7 @@ fn run_cores(
 
 /// `stop_on_signal` for several cores: a core that fails stops them all.
 /// A core that panics is stopped at once, and the others drain as on
-/// SIGTERM, the pace shared among them; the end is then an error.
+/// SIGTERM, each at the pace; the end is then an error.
 /// `panics` tells of the first panic only, and only when there is a drain
 /// plan: the panic hook ends the program otherwise.
 async fn stop_cores_on_signal(
@@ -1689,18 +1692,13 @@ async fn stop_cores_on_signal(
         None => "SIGTERM:".to_string(),
     };
     say!(
-        "{cause} draining to {} at {} a second, for at most {} s",
+        "{cause} draining to {} at {} a second on each core, calls after {} s at the earliest",
         drain_target(&plan, drain_asks),
         plan.per_second,
         plan.within.as_secs()
     );
-    let sharing = draining.iter().filter(|draining| **draining).count() as u32;
-    let share = Drain {
-        per_second: (plan.per_second / sharing.max(1)).max(1),
-        ..plan
-    };
     for (orders, _) in orders.iter().zip(&draining).filter(|(_, on)| **on) {
-        orders.send_replace(Order::Drain(share.clone()));
+        orders.send_replace(Order::Drain(plan.clone()));
     }
     let (mut devices, mut left, mut relays_below, mut in_calls) = (0, 0, 0, 0);
     // Where the cores sent devices, each place once.

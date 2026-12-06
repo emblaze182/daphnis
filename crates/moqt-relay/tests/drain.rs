@@ -600,3 +600,102 @@ async fn a_call_still_running_when_the_drain_time_is_up_is_sent_away() {
     })
     .await;
 }
+
+/// Idle devices still here when `within` is up are told all the same, at
+/// the pace, not left for the shutdown to cut: a device cut comes back
+/// with all the others at once, one told comes as the pace sends it.
+#[tokio::test]
+async fn idle_devices_not_yet_told_when_the_drain_time_is_up_are_told_still() {
+    run(async {
+        let pki = Rc::new(Pki::new());
+        let (r1, r2) = (relay(&pki, "r1"), relay(&pki, "r2"));
+        let mut devices = Vec::new();
+        for number in 0..30 {
+            devices.push(device(&pki, r1.address, &format!("xx/acme/idle/d{number}")).await);
+        }
+        until(|| r1.relay.stats().devices == 30).await;
+        let plan = Drain {
+            elsewhere: elsewhere(&r2),
+            per_second: 20,
+            within: Duration::from_millis(500),
+        };
+        let drained = within(r1.relay.drain(plan)).await;
+        assert_eq!((drained.devices, drained.left), (30, 0), "{drained:?}");
+        until(|| devices.iter().all(|device| device.at.get() == r2.address)).await;
+    })
+    .await;
+}
+
+/// Once every idle device has been told, and not before `within` is up,
+/// the devices still in calls go, at half the pace: each moves its call
+/// make before break, more work for the relay it goes to than an idle
+/// device's arrival.
+#[tokio::test]
+async fn devices_in_calls_go_after_the_idle_ones_at_half_the_pace() {
+    run(async {
+        let pki = Rc::new(Pki::new());
+        let (r1, r2) = (relay(&pki, "r1"), relay(&pki, "r2"));
+        let mut idle = Vec::new();
+        for number in 0..10 {
+            idle.push(device(&pki, r1.address, &format!("xx/acme/idle/d{number}")).await);
+        }
+        // Four calls that go on: a caller speaking, a callee listening.
+        let mut calls = Vec::new();
+        for number in 0..4 {
+            let caller_name = format!("xx/acme/call/b{number}");
+            let caller = session(&pki, r1.address, &caller_name, 1).await;
+            let callee = session(&pki, r1.address, &format!("xx/acme/call/a{number}"), 1).await;
+            let held = call(&caller, &callee, &r1, &caller_name).await;
+            let speaking = speak(&caller, 5, Rc::new(Cell::new(false)));
+            let heard = listen(&callee);
+            until(|| !heard.borrow().is_empty()).await;
+            calls.push((caller, callee, held, speaking));
+        }
+        until(|| r1.relay.stats().devices == 18).await;
+        let told_in_calls: Vec<JoinHandle<tokio::time::Instant>> = calls
+            .iter()
+            .flat_map(|(caller, callee, _, _)| [caller.clone(), callee.clone()])
+            .map(|device| {
+                spawn_local(async move {
+                    let _ = device.goaway_received().await;
+                    tokio::time::Instant::now()
+                })
+            })
+            .collect();
+        let draining = {
+            let (relay, plan) = (
+                r1.relay.clone(),
+                Drain {
+                    elsewhere: elsewhere(&r2),
+                    per_second: 20,
+                    within: Duration::from_millis(200),
+                },
+            );
+            spawn_local(async move { relay.drain(plan).await })
+        };
+        let mut times = Vec::new();
+        for told in told_in_calls {
+            times.push(within(told).await.unwrap());
+        }
+        times.sort();
+        let idle_told: Vec<_> = idle.iter().filter_map(|device| device.told.get()).collect();
+        assert_eq!(idle_told.len(), 10, "idle devices told");
+        let last_idle = idle_told.into_iter().max().unwrap();
+        assert!(times[0] > last_idle, "a call told before an idle device");
+        // Eight devices at 10 a second: about 0.7 s from the first to the
+        // last; at the full pace about 0.35 s.
+        let spread = times[7] - times[0];
+        assert!(spread >= Duration::from_millis(600), "{spread:?}");
+        for (caller, callee, _, _) in &calls {
+            caller.close(0, "moved");
+            callee.close(0, "moved");
+        }
+        let drained = within(draining).await.unwrap();
+        assert_eq!(
+            (drained.devices, drained.in_calls, drained.left),
+            (18, 8, 0),
+            "{drained:?}"
+        );
+    })
+    .await;
+}

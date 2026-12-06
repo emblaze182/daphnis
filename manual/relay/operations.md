@@ -81,15 +81,17 @@ The location server works the same way with its own `--renew`,
     `--drain-to` is used only when no director answers or names a relay.
     With neither, the relay stops at once;
   - new devices and idle ones are sent there by GOAWAY, to each relay
-    named in turn, `--drain-pace` a second (1,000);
+    named in turn, `--drain-pace` a second on each core (300), every idle
+    device however long that takes;
   - relays below move to another link if they have one;
   - devices in a call (voice passing) go once the call is over;
-  - after `--drain-within` (25 s, the director's answer included) the
-    devices still in calls are sent away too, at the same pace. A device
-    that moves its call make before break loses no voice, either way;
+  - once every idle device has been told and `--drain-within` is up (25 s,
+    the director's answer included), the devices still in calls are sent
+    away too, at half the pace. A device that moves its call make before
+    break loses no voice, either way;
   - the relay then stops once they have gone, at most `--goaway-timeout`
     (10 s) after the last was told, with whatever else is left: a device
-    that stayed, and idle ones not yet sent away.
+    that stayed.
 - **SIGTERM on a relay that does neither** stops it at once: every
   session is closed, and devices reconnect by their own rule.
 - **A second SIGTERM, or SIGINT,** stops it at once.
@@ -121,17 +123,18 @@ A second fault during the drain stops it at once. With one core, or
 with nowhere to drain to, it stops at once. The location server and the
 issuer always stop at once on such a fault.
 
-Under Kubernetes, set the pod's grace period above `--drain-within` and
-`--goaway-timeout` together: 35 s with the defaults, more than
-Kubernetes' default of 30 s. Calls shorter than `--drain-within` end on
-their own. Those still running then move, and a drain usually ends soon
-after: in the tests, 200 calls sent away at 1,000 a second were gone
-1.3 s after `--drain-within`, with no voice lost. `--goaway-timeout`
-bounds it for a device that does not move.
+A drain takes the longer of `--drain-within` and a core's devices over
+`--drain-pace`: 100,000 devices on 2 cores at 300 a second each take
+about 170 s. Under Kubernetes, set the pod's grace period above that and
+`--goaway-timeout` together; Kubernetes' default of 30 s is too short
+for a relay with many devices. Calls shorter than `--drain-within` end on
+their own. Those still running then move. `--goaway-timeout` bounds it
+for a device that does not move.
 
-The pace matters: a relay core takes about 4,600 new connections a
-second. At 1,000 a second the relays that take the devices keep up; at
-5,000 they did not.
+The pace matters: the relays that take the devices take them beside the
+calls they carry. A device not told before the relay stops is cut, and
+comes back with all the others cut at once; in the drain bench that cost
+calls voice where they went, and telling every device cost none.
 
 ## Common problems
 

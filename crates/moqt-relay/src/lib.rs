@@ -397,16 +397,18 @@ pub struct Drain {
     /// director names relays ([`Relay::ask_directors_when_draining`]); none
     /// when empty.
     pub elsewhere: Vec<u8>,
-    /// The most devices sent away in a second: below what the relays they
-    /// go to can take, as each arrives with a handshake.
+    /// The most idle devices sent away in a second, by this relay (one
+    /// core): below what the relays they go to can take, as each arrives
+    /// with a handshake. Devices in calls go at half of it.
     pub per_second: u32,
-    /// How long devices in calls are left to end their calls. Those still
-    /// in calls then are sent away too, to move their calls make before
-    /// break, and the drain ends once they have gone, at most the GOAWAY
-    /// timeout ([`Limits::goaway_timeout`]) after the last was told. Idle
-    /// devices not yet sent by then are left for the shutdown that
-    /// follows. Under a pod's grace period, after which it is killed
-    /// anyway, `within` and the GOAWAY timeout together.
+    /// How long devices in calls are left at least to end their calls.
+    /// Those still in calls once it is up and every idle device has been
+    /// told are sent away too, to move their calls make before break, and
+    /// the drain ends once they have gone, at most the GOAWAY timeout
+    /// ([`Limits::goaway_timeout`]) after the last was told. A drain takes
+    /// the longer of `within` and the idle devices over `per_second`, so
+    /// a pod's grace period, after which it is killed anyway, must cover
+    /// that and the GOAWAY timeout.
     pub within: Duration,
 }
 
@@ -658,10 +660,10 @@ fn thread_cpu() -> Duration {
     Duration::ZERO
 }
 
-/// The recommended pace for draining: a relay core takes about 4,600
-/// handshakes a second, so a thousand a second
-/// leaves room for the devices it serves already.
-pub const DRAIN_PER_SECOND: u32 = 1_000;
+/// The recommended pace for draining, on each core: the relay the
+/// devices go to takes them beside the calls it carries, and a drain needs
+/// no speed.
+pub const DRAIN_PER_SECOND: u32 = 300;
 
 /// The longest session URI a GOAWAY carries, as devices read it.
 pub const SESSION_URI_MAX: usize = 255;
@@ -2621,17 +2623,19 @@ impl Relay {
     /// there by GOAWAY, to each relay in turn; relays below are
     /// told GOAWAY too, and one with another link hops there, make before
     /// break; idle devices are sent away, at most `plan.per_second` a
-    /// second, so they do not arrive elsewhere as a storm; a device in a
-    /// call is left alone until the call is over, then sent away. Once
-    /// `plan.within` is up, the asking included, the devices still in
-    /// calls are sent away too, at the same pace: they move their calls
-    /// make before break. A device still here past the GOAWAY timeout is
-    /// closed. Returns once no device is left, and relays below that hop
-    /// have had the time to; or once `plan.within` is up with no device in
-    /// a call; or, with some, once they have gone or the GOAWAY timeout
-    /// has passed since the last was told. The relay can then be shut
-    /// down. Relays below that had no other link to go to still route
-    /// through it, and devices still here, are counted.
+    /// second, so they do not arrive elsewhere as a storm, every one of
+    /// them however long it takes; a device in a call is left alone until
+    /// the call is over, then sent away. Once every idle device has been
+    /// told and `plan.within` is up, the asking included, the devices
+    /// still in calls are sent away too, at half the pace: they move their
+    /// calls make before break. A device still here past the GOAWAY
+    /// timeout is closed. Returns once no device is left, and relays below
+    /// that hop have had the time to; or once every idle device has been
+    /// told and `plan.within` is up with no device in a call; or, with
+    /// some, once they have gone or the GOAWAY timeout has passed since
+    /// the last was told. The relay can then be shut down. Relays below
+    /// that had no other link to go to still route through it, and
+    /// devices still here, are counted.
     pub async fn drain(&self, plan: Drain) -> Drained {
         let hub = &self.hub;
         let deadline = tokio::time::Instant::now() + plan.within;
@@ -2690,13 +2694,11 @@ impl Relay {
             }
             let now = tokio::time::Instant::now();
             let in_calls = hub.sessions_in_calls();
-            if now >= deadline && evacuated.is_none() {
-                // Only the calls go now; idle devices not yet told are
-                // left for the shutdown, as the time is up.
+            if now >= deadline && evacuated.is_none() && queue.is_empty() {
+                // Every idle device told and the time up: the calls go now.
                 let devices = hub.devices.borrow();
                 queue = aside
                     .drain(..)
-                    .chain(queue.drain(..).filter(|id| in_calls.contains(id)))
                     .filter(|id| devices.contains_key(id))
                     .collect();
                 evacuated = Some(queue.iter().copied().collect());
@@ -2713,7 +2715,14 @@ impl Relay {
                     }
                 }
             }
-            credit = (credit + per_tick).min(per_tick.max(1.0) * 2.0);
+            // Devices in calls at half the pace: each moves its call, more
+            // work where it goes than an idle device's arrival.
+            let pace = if evacuated.is_some() {
+                per_tick / 2.0
+            } else {
+                per_tick
+            };
+            credit = (credit + pace).min(pace.max(1.0) * 2.0);
             aside.retain(|id| {
                 let calling = in_calls.contains(id);
                 if !calling {
