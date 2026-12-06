@@ -31,12 +31,29 @@ impl Leaf {
 
 impl Issuer {
     pub fn new(name: &str) -> Result<Issuer, PkiError> {
-        let key = KeyPair::generate()?;
+        Issuer::with_key_pair(name, KeyPair::generate()?)
+    }
+
+    /// The issuer named `name` made again from its key (PKCS#8, from
+    /// [`Issuer::key_der`]), as on another server of a measurement: its
+    /// certificate is a new one, but what it signs is trusted wherever the
+    /// first one's certificate is, as name and key are the same.
+    pub fn with_key(name: &str, key: &[u8]) -> Result<Issuer, PkiError> {
+        let key = KeyPair::try_from(PrivatePkcs8KeyDer::from(key.to_vec()).secret_pkcs8_der())?;
+        Issuer::with_key_pair(name, key)
+    }
+
+    fn with_key_pair(name: &str, key: KeyPair) -> Result<Issuer, PkiError> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.distinguished_name.push(DnType::CommonName, name);
         let certificate = params.self_signed(&key)?;
         Ok(Issuer { certificate, key })
+    }
+
+    /// The issuer's key, PKCS#8 in DER form, for [`Issuer::with_key`].
+    pub fn key_der(&self) -> Vec<u8> {
+        self.key.serialize_der()
     }
 
     /// The issuer's certificate, which the other side trusts.
@@ -216,5 +233,42 @@ impl Issuer {
             certificate: certificate.der().clone(),
             key: key.serialize_der(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::rustls::pki_types::UnixTime;
+    use quinn::rustls::server::WebPkiClientVerifier;
+    use quinn::rustls::RootCertStore;
+    use std::sync::Arc;
+
+    /// Whether a client presenting `leaf` is taken by a verifier that
+    /// trusts `root`.
+    fn taken(root: CertificateDer<'static>, leaf: &Leaf) -> bool {
+        let mut roots = RootCertStore::empty();
+        roots.add(root).unwrap();
+        let provider = Arc::new(quinn::rustls::crypto::ring::default_provider());
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        verifier
+            .verify_client_cert(&leaf.certificate, &[], UnixTime::now())
+            .is_ok()
+    }
+
+    #[test]
+    fn an_issuer_made_again_from_its_key_signs_what_the_first_one_is_trusted_for() {
+        let issuer = Issuer::new("drain issuer").unwrap();
+        let again = Issuer::with_key("drain issuer", &issuer.key_der()).unwrap();
+        let leaf = again.client("rs/idle/dev7").unwrap();
+        assert!(taken(issuer.certificate(), &leaf));
+        // Another key is not trusted.
+        let other = Issuer::new("drain issuer").unwrap();
+        assert!(!taken(
+            issuer.certificate(),
+            &other.client("rs/idle/dev7").unwrap()
+        ));
     }
 }

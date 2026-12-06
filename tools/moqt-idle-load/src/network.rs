@@ -12,7 +12,11 @@
 //! dropped at its port and the subscriptions waiting on all its cores;
 //! `stop` ends it with SIGKILL, as a crash would, as does the end of the
 //! control connection; `term` with SIGTERM, a clean stop that closes every
-//! session. A sample also gives each CPU's busy and interrupt time on the
+//! session. For the drain between two servers (`drain`): `start-location
+//! ARGUMENTS` runs the `location-server` program instead; `drain` sends
+//! SIGTERM and answers at once, so the relay drains while it is sampled;
+//! a sample of a program that has ended answers `SAMPLE -`; `said`
+//! answers the relay's last `drained:` line. A sample also gives each CPU's busy and interrupt time on the
 //! relay's server (`/proc/stat`), so a relay pinned to one CPU shows what
 //! the kernel took on the others.
 //!
@@ -74,17 +78,17 @@ use tokio::sync::{mpsc, Semaphore};
 const OVERLOADED: f64 = 0.99;
 
 /// A voice frame every 20 ms.
-const PACKET_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const PACKET_INTERVAL: Duration = Duration::from_millis(20);
 /// The bytes of a voice frame, the first 8 the time it was sent.
-const VOICE_PAYLOAD: usize = 120;
+pub(crate) const VOICE_PAYLOAD: usize = 120;
 /// How often the load says how far it is.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
+pub(crate) fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
     if !text.len().is_multiple_of(2) {
         return Err("odd hex".into());
     }
@@ -113,6 +117,8 @@ struct Running {
     port: u16,
     /// Subscriptions waiting for a publisher, by core ("" with one core).
     waiting: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// The relay's last `drained:` line.
+    drained: Arc<Mutex<Option<String>>>,
 }
 
 impl Running {
@@ -203,16 +209,39 @@ fn serve(stream: TcpStream, listen: SocketAddr, files: &std::path::Path) -> Resu
                     std::fs::write(files.join(name), unhex(words.next().unwrap_or(""))?)?;
                     writeln!(reply, "OK")?;
                 }
-                Some("start") => {
+                Some(command @ ("start" | "start-location")) => {
                     if let Some(old) = running.take() {
                         old.stop();
                     }
                     let place = files.to_string_lossy();
                     let arguments: Vec<String> =
                         words.map(|word| word.replace("{dir}", &place)).collect();
-                    let started = start_relay(listen, &arguments)?;
+                    let program = match command {
+                        "start" => "moqt-relay",
+                        _ => "location-server",
+                    };
+                    let started = start_relay(listen, program, &arguments)?;
                     writeln!(reply, "READY {}", started.1)?;
                     running = Some(started.0);
+                }
+                Some("drain") => {
+                    let relay = running.as_ref().ok_or("drain before start")?;
+                    // SAFETY: a signal to our own child, not waited for yet.
+                    unsafe { libc::kill(relay.child.id() as libc::pid_t, libc::SIGTERM) };
+                    writeln!(reply, "DRAINING")?;
+                }
+                Some("said") => {
+                    let line = running
+                        .as_ref()
+                        .and_then(|relay| relay.drained.lock().ok()?.clone());
+                    writeln!(reply, "SAID {}", line.as_deref().unwrap_or("-"))?;
+                }
+                Some("sample")
+                    if running
+                        .as_mut()
+                        .is_none_or(|relay| !matches!(relay.child.try_wait(), Ok(None))) =>
+                {
+                    writeln!(reply, "SAMPLE -")?;
                 }
                 Some("sample") => {
                     let relay = running.as_ref().ok_or("sample before start")?;
@@ -282,8 +311,12 @@ fn waiting_of(line: &str) -> Option<(String, u64)> {
 
 /// Starts the relay program and reads its first line, the address it
 /// listens on; a thread keeps reading its figures.
-fn start_relay(listen: SocketAddr, arguments: &[String]) -> Result<(Running, SocketAddr), Failure> {
-    let program = std::env::current_exe()?.with_file_name("moqt-relay");
+fn start_relay(
+    listen: SocketAddr,
+    program: &str,
+    arguments: &[String],
+) -> Result<(Running, SocketAddr), Failure> {
+    let program = std::env::current_exe()?.with_file_name(program);
     let mut child = Command::new(program)
         .args(["--network", device_auth::DEFAULT_NETWORK])
         .args(["--listen", &listen.to_string(), "--stats", "1"])
@@ -312,11 +345,17 @@ fn start_relay(listen: SocketAddr, arguments: &[String]) -> Result<(Running, Soc
         .ok_or("no relay address")?
         .parse()?;
     let waiting = Arc::new(Mutex::new(BTreeMap::new()));
-    let reported = waiting.clone();
+    let drained = Arc::new(Mutex::new(None));
+    let (reported, said) = (waiting.clone(), drained.clone());
     std::thread::spawn(move || {
         for line in lines.map_while(Result::ok) {
             if let (Some((core, count)), Ok(mut cores)) = (waiting_of(&line), reported.lock()) {
                 cores.insert(core, count);
+            }
+            if line.starts_with("drained: ") {
+                if let Ok(mut said) = said.lock() {
+                    *said = Some(line);
+                }
             }
         }
     });
@@ -324,27 +363,28 @@ fn start_relay(listen: SocketAddr, arguments: &[String]) -> Result<(Running, Soc
         child,
         port: address.port(),
         waiting,
+        drained,
     };
     Ok((running, address))
 }
 
 /// The load's end of the control port.
-struct Host {
+pub(crate) struct Host {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
 }
 
 /// One sample of the relay.
 #[derive(Clone, Copy, Default)]
-struct Sample {
-    memory: u64,
-    cpu: f64,
-    drops: u64,
+pub(crate) struct Sample {
+    pub(crate) memory: u64,
+    pub(crate) cpu: f64,
+    pub(crate) drops: u64,
     waiting: u64,
     /// The relay server's first CPUs: busy and interrupt seconds since
     /// boot.
-    cpus: [(f64, f64); CPUS],
-    count: usize,
+    pub(crate) cpus: [(f64, f64); CPUS],
+    pub(crate) count: usize,
 }
 
 impl Sample {
@@ -370,28 +410,41 @@ impl Sample {
 }
 
 impl Host {
-    fn connect(control: SocketAddr) -> Result<Self, Failure> {
+    pub(crate) fn connect(control: SocketAddr) -> Result<Self, Failure> {
         let writer = TcpStream::connect(control)?;
         let reader = BufReader::new(writer.try_clone()?);
         Ok(Self { writer, reader })
     }
 
-    fn ask(&mut self, command: &str) -> Result<String, Failure> {
+    pub(crate) fn ask(&mut self, command: &str) -> Result<String, Failure> {
         writeln!(self.writer, "{command}")?;
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
         Ok(line.trim().to_string())
     }
 
-    fn file(&mut self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+    pub(crate) fn file(&mut self, name: &str, bytes: &[u8]) -> Result<(), Failure> {
         match self.ask(&format!("file {name} {}", hex(bytes)))?.as_str() {
             "OK" => Ok(()),
             other => Err(format!("the relay host answered {other:?}").into()),
         }
     }
 
-    fn sample(&mut self) -> Result<Sample, Failure> {
+    pub(crate) fn sample(&mut self) -> Result<Sample, Failure> {
         let line = self.ask("sample")?;
+        Self::parse_sample(&line)
+    }
+
+    /// A sample, or `None` once the program has ended (`SAMPLE -`).
+    pub(crate) fn sample_if_running(&mut self) -> Result<Option<Sample>, Failure> {
+        let line = self.ask("sample")?;
+        if line == "SAMPLE -" {
+            return Ok(None);
+        }
+        Self::parse_sample(&line).map(Some)
+    }
+
+    fn parse_sample(line: &str) -> Result<Sample, Failure> {
         let numbers: Vec<&str> = line
             .strip_prefix("SAMPLE ")
             .ok_or_else(|| format!("the relay host answered {line:?}"))?
@@ -596,7 +649,7 @@ async fn server_leg(number: usize, server: Session, calls: Arc<Calls>, phase: Du
 }
 
 /// A client endpoint on a socket of its own, on any address.
-fn endpoint(buffer: usize) -> Result<Endpoint, Failure> {
+pub(crate) fn endpoint(buffer: usize) -> Result<Endpoint, Failure> {
     let socket = crate::socket_on(([0, 0, 0, 0], 0).into(), buffer)?;
     Ok(Endpoint::new(
         EndpointConfig::default(),
@@ -728,7 +781,7 @@ pub fn steps_of(calls: &str, seconds: &str) -> Result<Vec<(usize, u64)>, Failure
 }
 
 /// A wait spread evenly over `window`, different for each device and try.
-fn spread(number: usize, salt: u64, window: Duration) -> Duration {
+pub(crate) fn spread(number: usize, salt: u64, window: Duration) -> Duration {
     // splitmix64 over the device and the salt.
     let mut z = ((number as u64) << 32 ^ salt).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

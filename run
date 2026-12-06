@@ -34,6 +34,7 @@ case "${1:-help}" in
   bench)   in_docker cargo bench --workspace --all-features ;;
   moqt-relay-test) in_docker scripts/moqt-relay-sweep.sh ;;
   moqt-idle-test) in_docker scripts/moqt-idle-sweep.sh ;;
+  moqt-drain-test) in_docker scripts/moqt-drain-local.sh ;;
   moqt-saturation) in_docker scripts/moqt-saturation-sweep.sh ;;
   moqt-location-test) in_docker scripts/moqt-location-sweep.sh ;;
   director-test) in_docker scripts/director-sweep.sh ;;
@@ -87,6 +88,10 @@ Usage: ./run <command>
   moqt-idle-test
            What idle MoQT devices cost the relay, and how long it takes to
            reach one, 5 runs per case
+  moqt-drain-test
+           A drain from one core relay to another with calls that move,
+           small and on loopback: devices as in the field, voice lost by
+           leg and by second
   moqt-saturation
            Where one MoQT relay core saturates on voice, with the load
            spread over several threads, 3 runs per case

@@ -28,7 +28,8 @@
 #
 # The calling script sets NAME, PACKAGES and its own defaults first, then
 # sources this file, calls bench_start with the two servers' scripts (each
-# begun with `prologue`), and bench_wait with the file for the result.
+# begun with `prologue`), and bench_wait with the file for the result. A
+# bench of more servers calls bench_launch for each and waits itself.
 #
 # Settings, as environment variables:
 #   PROFILE      AWS CLI profile (required)
@@ -249,6 +250,18 @@ bench_start() { # relay-script load-script
   say "Started relay $relay_id ($RELAY_TYPE), load $load_id ($LOAD_TYPE)"
 }
 
+# Starts one server of a bench with more than two: its role (letters
+# only), instance type, private address and user data; its instance ID is
+# then in launched_<role>.
+bench_launch() { # role type ip user-data
+  echo "[{\"DeviceIndex\":0,\"SubnetId\":\"$subnet\",\"Groups\":[\"$security\"],\"AssociatePublicIpAddress\":true,\"PrivateIpAddress\":\"$3\"}]" \
+    > "$work/interface-$1.json"
+  local id
+  id=$(launch "$1" "$2" "$work/interface-$1.json" "$4")
+  instances+=("$id")
+  printf -v "launched_$1" '%s' "$id"
+  say "Started $1 $id ($2, $3)"
+}
 console() { # instance-id file
   aws_ ec2 get-console-output --instance-id "$1" --latest --output text \
     --query Output 2>/dev/null | tr -d '\r' > "$2" || true

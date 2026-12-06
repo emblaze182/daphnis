@@ -52,7 +52,19 @@
 //!
 //! The relay program then runs on the relay host with `--cores`, and the
 //! load connects to it over the network.
+//!
+//! A drain from one core relay server to another, with calls that move
+//! (see `drain`): `--part relay-host` on each relay's server and the
+//! location server's, `--part fleet --control ADDRESS` on every load but
+//! one, and on that one:
+//!
+//!     moqt-idle-load --part drain --hosts A,B,LOCATION --relays A,B
+//!                    --location ADDRESS --lookup ADDRESS [--fleets ADDRESS,...]
+//!                    [--devices N] [--calls N,N,...] [--steady S] [--after S]
+//!                    [--pace N] [--within S] [--home-pace N] [--servers N]
+//!                    [--signal 0|1] and the options above
 
+mod drain;
 mod network;
 
 use moqt::session::Role;
@@ -139,6 +151,10 @@ enum Part {
     Local,
     RelayHost,
     Load,
+    /// The conductor of a drain between two relay servers.
+    Drain,
+    /// A load of devices only, for the conductor.
+    Fleet,
 }
 
 /// The name a device gives itself.
@@ -351,6 +367,11 @@ fn percentile(sorted: &[u64], wanted: f64) -> f64 {
     }
 }
 
+/// The relay's own drain pace.
+fn moqt_relay_pace() -> u32 {
+    1_000
+}
+
 fn main() -> Result<(), Failure> {
     let mut options = Options {
         devices: 1000,
@@ -383,6 +404,17 @@ fn main() -> Result<(), Failure> {
     let mut control: Option<SocketAddr> = None;
     let mut listen: SocketAddr = ([0, 0, 0, 0], 17443).into();
     let mut relay_ip: Option<IpAddr> = None;
+    let addresses = |value: &str| -> Result<Vec<SocketAddr>, Failure> {
+        value
+            .split(',')
+            .filter(|word| !word.is_empty())
+            .map(|word| Ok(word.parse()?))
+            .collect()
+    };
+    let (mut hosts, mut relays, mut fleets) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut location, mut lookup): (Option<SocketAddr>, Option<SocketAddr>) = (None, None);
+    let (mut steady, mut after, mut pace, mut within) = (30, 30, moqt_relay_pace(), 25);
+    let (mut home_pace, mut servers, mut signal) = (1_000, 8, true);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
@@ -391,6 +423,8 @@ fn main() -> Result<(), Failure> {
                 part = match value.as_str() {
                     "relay-host" => Part::RelayHost,
                     "load" => Part::Load,
+                    "drain" => Part::Drain,
+                    "fleet" => Part::Fleet,
                     other => return Err(format!("unknown part {other}").into()),
                 }
             }
@@ -440,17 +474,85 @@ fn main() -> Result<(), Failure> {
             "--auth" => options.auth = value.parse::<u8>()? != 0,
             "--drain" => options.drain = value.parse()?,
             "--drain-window" => options.drain_window = value.parse()?,
+            "--hosts" => hosts = addresses(value)?,
+            "--relays" => relays = addresses(value)?,
+            "--fleets" => fleets = addresses(value)?,
+            "--location" => location = Some(value.parse()?),
+            "--lookup" => lookup = Some(value.parse()?),
+            "--steady" => steady = value.parse()?,
+            "--after" => after = value.parse()?,
+            "--pace" => pace = value.parse()?,
+            "--within" => within = value.parse()?,
+            "--home-pace" => home_pace = value.parse()?,
+            "--servers" => servers = value.parse::<usize>()?.max(1),
+            "--signal" => signal = value.parse::<u8>()? != 0,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
     options.located |= options.auth;
     plan.steps = network::steps_of(&calls, &call_seconds)?;
     plan.window_max = plan.window_max.max(plan.window_start);
+    let plan_rule = network::Plan {
+        steps: Vec::new(),
+        restarts: Vec::new(),
+        ..plan
+    };
     match part {
         Part::Local => tokio::runtime::Runtime::new()?.block_on(measure(options)),
         Part::RelayHost => {
             let control = control.ok_or("--part relay-host needs --control")?;
             network::relay_host(control, listen)
+        }
+        Part::Fleet => {
+            let control = control.ok_or("--part fleet needs --control")?;
+            drain::fleet_host(control, options.threads)
+        }
+        Part::Drain => {
+            let plan = drain::DrainPlan {
+                hosts: <[SocketAddr; 3]>::try_from(hosts)
+                    .map_err(|_| "--hosts needs A,B,LOCATION")?,
+                relays: <[SocketAddr; 2]>::try_from(relays).map_err(|_| "--relays needs A,B")?,
+                location: location.ok_or("--part drain needs --location")?,
+                lookup: lookup.ok_or("--part drain needs --lookup")?,
+                fleets,
+                devices: options.devices,
+                calls: calls
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<usize>, _>>()?
+                    .into_iter()
+                    .filter(|calls| *calls > 0)
+                    .collect(),
+                steady,
+                after,
+                pace,
+                within,
+                home_pace,
+                servers,
+                signal,
+                relay_handshakes: options.relay_handshakes,
+                cores: options.cores,
+                rate: options.rate,
+                concurrency: options.concurrency,
+                sockets: options.sockets,
+                buffer: options.buffer,
+            };
+            let rule = drain::Rule {
+                keepalive: Duration::from_secs(options.keepalive),
+                idle: Duration::from_secs(options.idle_seconds()),
+                window_start: plan_rule.window_start,
+                window_max: plan_rule.window_max,
+                window_reset_after: plan_rule.window_reset_after,
+                handshake_limit: plan_rule.handshake_limit,
+            };
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            if options.threads > 0 {
+                runtime.worker_threads(options.threads);
+            }
+            runtime
+                .enable_all()
+                .build()?
+                .block_on(drain::conductor(plan, rule))
         }
         Part::Load => {
             let control = control.ok_or("--part load needs --control")?;
