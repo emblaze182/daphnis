@@ -149,6 +149,23 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 Sessions already connected stay above `--max-sessions`. Peer core
 relays, relays below and servers with a certificate are always taken.
 
+## New connections
+
+Each on every core with `--cores`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--handshakes N` | `1024` | Handshakes in progress at once. A connection beyond them is refused before any handshake work, and its device tries again by its own rule |
+| `--handshakes-per-second N` | `0` (no limit) | New connections a second, taken evenly, a tenth of a second's worth at once at most. One beyond them is refused the same way |
+| `--handshake-within SECONDS` | `10` | A handshake not done by then is closed and gives its place back |
+
+After an outage every device comes back at once. A handshake costs far
+more than a call's voice, so `--handshakes-per-second` keeps a share of
+each core for the calls it carries while the others come in. The
+refusal is known before the handshake: the relay cannot yet tell a
+device from a peer core relay or a server, so these limits count every
+connection.
+
 ## Checking certificates
 
 | Option | Default | What it does |

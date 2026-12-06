@@ -7,8 +7,8 @@
 //!                   [--device-requests N] [--device-streams N]
 //!                   [--idle SECONDS] [--stats SECONDS] [--wait SECONDS]
 //!                   [--max-sessions N --elsewhere URI]
-//!                   [--handshakes N] [--handshake-within SECONDS]
-//!                   [--probes N]
+//!                   [--handshakes N] [--handshakes-per-second N]
+//!                   [--handshake-within SECONDS] [--probes N]
 //!                   --network NAME
 //!                   [--goaway-timeout SECONDS] [--name NAME]
 //!                   [--device-issuer FILE]
@@ -85,7 +85,10 @@
 //! handshake work, so in a storm the relay finishes what it takes and the
 //! rest go back to their wait at once. `--handshake-within SECONDS` (10)
 //! closes a handshake not done by then, so a device that gave up its try
-//! holds no place.
+//! holds no place. `--handshakes-per-second N` (0, no limit) takes at most
+//! N new connections a second on each core, evenly, a tenth of a second's
+//! worth at once at most; a connection beyond them is refused the same
+//! way, so in a storm the calls a core carries keep their share of it.
 //!
 //! `--receive-buffer BYTES` is the UDP receive buffer asked for on the
 //! relay's socket, on each core's with `--cores`: 8 MiB by default, so
@@ -459,6 +462,7 @@ fn main() -> Result<(), Failure> {
             "--wait" => limits.wait_max = Duration::from_secs(value.parse()?),
             "--max-sessions" => limits.sessions_max = value.parse()?,
             "--handshakes" => limits.handshakes_max = value.parse()?,
+            "--handshakes-per-second" => limits.handshakes_per_second = value.parse()?,
             "--probes" => limits.probes_max = value.parse()?,
             "--handshake-within" => {
                 limits.handshake_within = Duration::from_secs(value.parse::<u64>()?.max(1))

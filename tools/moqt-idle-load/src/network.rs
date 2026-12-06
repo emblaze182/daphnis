@@ -1262,6 +1262,12 @@ pub async fn load(
     if options.relay_handshakes > 0 {
         arguments.push(format!("--handshakes {}", options.relay_handshakes));
     }
+    if options.relay_handshakes_per_second > 0 {
+        arguments.push(format!(
+            "--handshakes-per-second {}",
+            options.relay_handshakes_per_second
+        ));
+    }
     let start = arguments.join(" ");
     let ready = host.ask(&start)?;
     let listening: SocketAddr = ready

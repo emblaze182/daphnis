@@ -12,6 +12,8 @@
 #   CORES    each relay's --cores (default: 2)
 #   STEADY, AFTER  seconds of calls before the drain and after it (5, 5)
 #   PACE, WITHIN   the relays' drain pace and --drain-within (1000, 3)
+#   RELAY_HANDSHAKES_PER_SECOND  the relays' new connections a second on
+#                  each core (default: the relay's own)
 set -eu
 DEVICES=${DEVICES:-2000}
 CALLS=${CALLS:-5,20}
@@ -20,6 +22,7 @@ STEADY=${STEADY:-5}
 AFTER=${AFTER:-5}
 PACE=${PACE:-1000}
 WITHIN=${WITHIN:-3}
+RELAY_HANDSHAKES_PER_SECOND=${RELAY_HANDSHAKES_PER_SECOND:-0}
 
 cargo build --release -q --locked -p moqt-idle-load -p moqt-relay -p moqt-location
 BIN=${CARGO_TARGET_DIR:-target}/release/moqt-idle-load
@@ -39,4 +42,5 @@ $BIN --part drain --hosts $IP:18001,$IP:18002,$IP:18003 \
   --fleets $IP:18004 --devices "$DEVICES" --calls "$CALLS" --cores "$CORES" \
   --steady "$STEADY" --after "$AFTER" --pace "$PACE" --within "$WITHIN" \
   --rate 1000 --concurrency 200 --sockets 16 --servers 2 --threads 2 \
-  --home-pace 1000 --keepalive 25 --idle 75
+  --home-pace 1000 --keepalive 25 --idle 75 \
+  --relay-handshakes-per-second "$RELAY_HANDSHAKES_PER_SECOND"

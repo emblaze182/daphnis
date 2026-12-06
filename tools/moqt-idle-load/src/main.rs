@@ -17,6 +17,7 @@
 //!                       [--rounds N] [--only down|up] [--buffer BYTES]
 //!                       [--relay-requests N] [--relay-streams N]
 //!                       [--relay-handshakes N]
+//!                       [--relay-handshakes-per-second N]
 //!                       [--relay-buffer BYTES]
 //!                       [--located 0|1] [--auth 0|1]
 //!                       [--drain PACE [--drain-window S]]
@@ -114,6 +115,9 @@ struct Options {
     /// The relay's handshakes in progress at once (`--handshakes`); zero
     /// leaves the relay's own.
     relay_handshakes: u64,
+    /// The relay's new connections a second (`--handshakes-per-second`);
+    /// zero leaves the relay's own.
+    relay_handshakes_per_second: u64,
     relay_streams: u32,
     /// The relay's receive buffer; `None` keeps the relay's own.
     relay_buffer: Option<usize>,
@@ -385,6 +389,7 @@ fn main() -> Result<(), Failure> {
         up: true,
         relay_requests: 0,
         relay_handshakes: 0,
+        relay_handshakes_per_second: 0,
         relay_streams: 0,
         relay_buffer: None,
         buffer: 8 * 1024 * 1024,
@@ -463,6 +468,9 @@ fn main() -> Result<(), Failure> {
             "--rounds" => options.rounds = value.parse()?,
             "--relay-requests" => options.relay_requests = value.parse()?,
             "--relay-handshakes" => options.relay_handshakes = value.parse()?,
+            "--relay-handshakes-per-second" => {
+                options.relay_handshakes_per_second = value.parse()?
+            }
             "--relay-streams" => options.relay_streams = value.parse()?,
             "--relay-buffer" => options.relay_buffer = Some(value.parse()?),
             "--only" => {
@@ -531,6 +539,7 @@ fn main() -> Result<(), Failure> {
                 servers,
                 signal,
                 relay_handshakes: options.relay_handshakes,
+                relay_handshakes_per_second: options.relay_handshakes_per_second,
                 cores: options.cores,
                 rate: options.rate,
                 concurrency: options.concurrency,
@@ -586,6 +595,14 @@ async fn measure(options: Options) -> Result<(), Failure> {
     if let Some(bytes) = options.relay_buffer {
         relay_limits.push("--receive-buffer".to_string());
         relay_limits.push(bytes.to_string());
+    }
+    if options.relay_handshakes > 0 {
+        relay_limits.push("--handshakes".to_string());
+        relay_limits.push(options.relay_handshakes.to_string());
+    }
+    if options.relay_handshakes_per_second > 0 {
+        relay_limits.push("--handshakes-per-second".to_string());
+        relay_limits.push(options.relay_handshakes_per_second.to_string());
     }
     // With device certificates, an issuer the relay checks them against.
     let issuer = if options.auth {

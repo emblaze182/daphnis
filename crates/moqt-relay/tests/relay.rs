@@ -230,6 +230,39 @@ async fn a_connection_beyond_the_handshakes_in_progress_is_refused_at_once() {
     .await
 }
 
+/// Past `handshakes_per_second`, a new connection is refused at once,
+/// before any handshake work, so the calls a relay carries keep its time
+/// in a storm. The rate is taken evenly: a tenth of a second's worth at
+/// once at most, here two of 20 a second, then one every 50 ms.
+#[tokio::test]
+async fn a_connection_beyond_the_handshakes_a_second_is_refused_at_once() {
+    run(async {
+        let fixture = Fixture::start_with(Limits {
+            handshakes_per_second: 20,
+            ..Limits::default()
+        });
+        let (first, second, third) = tokio::join!(fixture.quic(), fixture.quic(), fixture.quic());
+        let refused: Vec<quinn::ConnectionError> = [first, second, third]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            matches!(&refused[0], quinn::ConnectionError::ConnectionClosed(close)
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED),
+            "{refused:?}"
+        );
+        assert_eq!(fixture.relay.stats().handshakes_paced, 1);
+        assert_eq!(fixture.relay.stats().handshakes_refused, 0);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _next = within(fixture.client()).await;
+        until(&fixture.relay, |stats| stats.sessions == 1).await;
+        assert_eq!(fixture.relay.stats().handshakes_paced, 1);
+    })
+    .await
+}
+
 /// A NAT probe asks for a pong after a delay and hears it then, on its
 /// connection; it is no session and no device.
 #[tokio::test]

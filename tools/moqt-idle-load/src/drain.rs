@@ -1239,6 +1239,7 @@ pub struct DrainPlan {
     pub servers: usize,
     pub signal: bool,
     pub relay_handshakes: u64,
+    pub relay_handshakes_per_second: u64,
     pub cores: usize,
     pub rate: u64,
     pub concurrency: usize,
@@ -1452,6 +1453,12 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         ];
         if plan.relay_handshakes > 0 {
             words.push(format!("--handshakes {}", plan.relay_handshakes));
+        }
+        if plan.relay_handshakes_per_second > 0 {
+            words.push(format!(
+                "--handshakes-per-second {}",
+                plan.relay_handshakes_per_second
+            ));
         }
         words.join(" ")
     };

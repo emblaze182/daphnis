@@ -300,6 +300,12 @@ pub struct Limits {
     /// a large load came back twice as fast as without it, with a
     /// fifteenth of the drops.
     pub handshakes_max: u64,
+    /// New connections a second, taken evenly: at most a tenth of a
+    /// second's worth at once. A connection beyond them is refused before
+    /// any handshake work, as one beyond `handshakes_max`, so in a storm
+    /// the calls the relay carries keep their share of its time. Zero
+    /// takes them as they come.
+    pub handshakes_per_second: u64,
     /// A handshake not done within this is closed and gives its place
     /// back: a device gives up its try after about this long.
     pub handshake_within: Duration,
@@ -363,6 +369,7 @@ impl Default for Limits {
             device_streams_max: 64,
             wait_max: Duration::MAX,
             handshakes_max: 1024,
+            handshakes_per_second: 0,
             handshake_within: Duration::from_secs(10),
             probes_max: 10_000,
             probe_delay_max: Duration::from_secs(300),
@@ -798,6 +805,9 @@ pub struct Stats {
     pub handshakes: u64,
     pub handshakes_refused: u64,
     pub handshakes_late: u64,
+    /// Connections refused for coming faster than
+    /// `Limits::handshakes_per_second`.
+    pub handshakes_paced: u64,
     /// NAT probes held now, pongs sent, and probes refused for having no
     /// device's certificate where one is needed or for being one too many.
     pub probes: u64,
@@ -1938,6 +1948,9 @@ struct Hub {
     handshakes: Cell<u64>,
     handshakes_refused: Cell<u64>,
     handshakes_late: Cell<u64>,
+    handshakes_paced: Cell<u64>,
+    /// New connections under `Limits::handshakes_per_second`.
+    pace: RefCell<Pace>,
     probes: Cell<u64>,
     pongs: Cell<u64>,
     probes_refused: Cell<u64>,
@@ -2526,6 +2539,13 @@ impl Relay {
                         add(&self.hub.handshakes_refused, 1);
                         incoming.refuse();
                     }
+                    // So is one faster than the handshakes a second: the
+                    // calls carried here keep their share of the relay's
+                    // time while a storm comes in.
+                    Some(incoming) if !self.hub.paced() => {
+                        add(&self.hub.handshakes_paced, 1);
+                        incoming.refuse();
+                    }
                     Some(incoming) => {
                         let place = Handshake::begin(&self.hub);
                         spawn_local(session(self.hub.clone(), incoming, place));
@@ -2777,6 +2797,7 @@ impl Relay {
             handshakes: hub.handshakes.get(),
             handshakes_refused: hub.handshakes_refused.get(),
             handshakes_late: hub.handshakes_late.get(),
+            handshakes_paced: hub.handshakes_paced.get(),
             probes: hub.probes.get(),
             pongs: hub.pongs.get(),
             probes_refused: hub.probes_refused.get(),
@@ -5079,6 +5100,44 @@ impl Allowance {
         }
         self.limit = self.limit.saturating_mul(2).min(self.max);
         Some(self.limit)
+    }
+}
+
+/// New connections taken at a rate: the connections that may start now,
+/// up to a tenth of a second's worth, and when they were last counted.
+#[derive(Default)]
+struct Pace {
+    room: f64,
+    counted: Option<Instant>,
+}
+
+impl Pace {
+    /// Whether one more connection may start now, at `per_second`; it is
+    /// counted if so.
+    fn admit(&mut self, per_second: u64, now: Instant) -> bool {
+        let rate = per_second as f64;
+        let most = (rate / 10.0).max(1.0);
+        self.room = match self.counted {
+            Some(counted) => {
+                (self.room + now.duration_since(counted).as_secs_f64() * rate).min(most)
+            }
+            None => most,
+        };
+        self.counted = Some(now);
+        if self.room < 1.0 {
+            return false;
+        }
+        self.room -= 1.0;
+        true
+    }
+}
+
+impl Hub {
+    /// Whether a new connection may start now under
+    /// `Limits::handshakes_per_second`; counted if so.
+    fn paced(&self) -> bool {
+        let per_second = self.limits.handshakes_per_second;
+        per_second == 0 || self.pace.borrow_mut().admit(per_second, Instant::now())
     }
 }
 
@@ -7774,6 +7833,28 @@ async fn take_over_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At 1,000 new connections a second: 100 at once at most, then one a
+    /// millisecond; idle seconds give back no more than the 100. At 5 a
+    /// second, one at once, then one each 200 ms.
+    #[test]
+    fn the_handshakes_a_second_come_evenly() {
+        let mut pace = Pace::default();
+        let start = Instant::now();
+        let taken = |pace: &mut Pace, rate: u64, at: Instant, tries: usize| {
+            (0..tries).filter(|_| pace.admit(rate, at)).count()
+        };
+        assert_eq!(taken(&mut pace, 1_000, start, 150), 100);
+        let later = start + Duration::from_millis(10);
+        assert_eq!(taken(&mut pace, 1_000, later, 50), 10);
+        let idle = start + Duration::from_secs(2);
+        assert_eq!(taken(&mut pace, 1_000, idle, 500), 100);
+        // Under one a tenth of a second, one at once.
+        let mut slow = Pace::default();
+        assert_eq!(taken(&mut slow, 5, start, 3), 1);
+        assert!(!slow.admit(5, start + Duration::from_millis(100)));
+        assert!(slow.admit(5, start + Duration::from_millis(200)));
+    }
 
     fn place(name: &str, v4: Option<&str>, v6: Option<&str>, core: Option<u64>) -> director::Place {
         director::Place {

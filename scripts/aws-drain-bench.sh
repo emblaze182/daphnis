@@ -61,6 +61,8 @@
 #                  60 and 10000)
 #   RELAY_HANDSHAKES  the relays' handshakes in progress at once (default:
 #                  the relay's own)
+#   RELAY_HANDSHAKES_PER_SECOND  the relays' new connections a second on
+#                  each core (default: the relay's own)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -93,6 +95,7 @@ RECONNECT_MAX_MS=${RECONNECT_MAX_MS:-60000}
 WINDOW_RESET_AFTER=${WINDOW_RESET_AFTER:-60}
 HANDSHAKE_LIMIT_MS=${HANDSHAKE_LIMIT_MS:-10000}
 RELAY_HANDSHAKES=${RELAY_HANDSHAKES:-0}
+RELAY_HANDSHAKES_PER_SECOND=${RELAY_HANDSHAKES_PER_SECOND:-0}
 
 A_IP=10.77.0.11
 B_IP=10.77.0.12
@@ -215,6 +218,7 @@ timeout $(((MAX_MINUTES - 15) * 60)) \$BIN --part drain \\
   --keepalive $KEEPALIVE --idle $IDLE --reconnect-start-ms $RECONNECT_START_MS \\
   --reconnect-max-ms $RECONNECT_MAX_MS --window-reset-after $WINDOW_RESET_AFTER \\
   --handshake-limit-ms $HANDSHAKE_LIMIT_MS --relay-handshakes $RELAY_HANDSHAKES \\
+  --relay-handshakes-per-second $RELAY_HANDSHAKES_PER_SECOND \\
   >> /bench/result.txt 2> >(while read -r line; do step "\$line"; echo "\$line" >> /bench/progress.txt; done) &
 drain=\$!
 while kill -0 \$drain 2>/dev/null; do sleep 20; print_part; done
