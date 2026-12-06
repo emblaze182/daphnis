@@ -125,15 +125,21 @@ fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
     let relay = Relay::with_locations(Limits::default(), name);
     let serving = relay.clone();
     spawn_local(async move { serving.serve(endpoint).await });
+    let named = Named { relay, address };
     if let Some(locations) = locations {
-        relay.push_locations(
-            Endpoint::client(loopback()).unwrap(),
-            pki.client(),
-            &[locations.pushed],
-            "localhost",
-        );
+        push(pki, locations, &named);
     }
-    Named { relay, address }
+    named
+}
+
+/// The relay pushes its devices' locations to the location server.
+fn push(pki: &Pki, locations: &Locations, named: &Named) {
+    named.relay.push_locations(
+        Endpoint::client(loopback()).unwrap(),
+        pki.client(),
+        &[locations.pushed],
+        "localhost",
+    );
 }
 
 async fn link(pki: &Pki, below: &Named, above: &Named) {
@@ -251,11 +257,17 @@ struct Network {
 }
 
 async fn network() -> Network {
+    network_where_c3_pushes(true).await
+}
+
+/// `network`, c3 pushing its devices' locations only if `pushes`; else
+/// the test starts it with `push`.
+async fn network_where_c3_pushes(pushes: bool) -> Network {
     let pki = Pki::new();
     let locations = location_server(&pki);
     let c1 = relay(&pki, Some(&locations), "c1");
     let c2 = relay(&pki, Some(&locations), "c2");
-    let c3 = relay(&pki, Some(&locations), "c3");
+    let c3 = relay(&pki, pushes.then_some(&locations), "c3");
     locator(&pki, &locations, &c1, &[("c2", &c2), ("c3", &c3)]);
     locator(&pki, &locations, &c2, &[("c1", &c1), ("c3", &c3)]);
     locator(&pki, &locations, &c3, &[("c1", &c1), ("c2", &c2)]);
@@ -1562,6 +1574,136 @@ async fn a_call_moves_from_below_a_core_relay_and_loses_no_voice() {
         a_call_moves(&net, &net.c1, &net.l3).await;
         until(|| net.l3.relay.stats().tracks == 0).await;
         let _ = (&net.l2, &net.l4);
+    })
+    .await;
+}
+
+/// A device that moves make before break while the location service
+/// still places it at its old core relay: its new one, c3, looks the
+/// server's voice up there and gets it from the old one, c2. Once the
+/// location service learns of the move, the server's core relay c1 offers
+/// the voice at c3, which has it already. The device's old session then
+/// closes, c2 ends a second later, and the voice must go on at c3.
+#[tokio::test]
+async fn a_call_heard_through_the_old_core_relay_goes_on_after_that_relay_ends() {
+    run(async {
+        let net = network_where_c3_pushes(false).await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = within(server.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.c2, TARGET, count).await;
+        until(|| net.at(TARGET, "c2")).await;
+        let held = waiting_for(&old, TARGET, b"audio-in");
+        let (_old_voice, _from_old) =
+            tokio::join!(offer_voice(&old, TARGET, count, 6), take_any(&server));
+        let mut publication = within(server.publish(
+            ns(TARGET),
+            b"audio-in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _old_in = within(held).await.unwrap().unwrap();
+        let heard_old = listen(&old);
+        let stop = Rc::new(Cell::new(false));
+        let server_speaking = speak(&server, 9, stop.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // At c3, unknown to the location service: the voice comes from c2.
+        let new = device(&net.pki, &net.c3, TARGET, count + 1).await;
+        let held = waiting_for(&new, TARGET, b"audio-in");
+        let heard_new = listen(&new);
+        let _new_in = within(held).await.unwrap().unwrap();
+        until(|| !heard_new.borrow().is_empty()).await;
+        // Now the location service learns of it, and c1 offers at c3.
+        push(&net.pki, &net.locations, &net.c3);
+        until(|| net.at(TARGET, "c3")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        old.close(0, "moved");
+        let closed = within(async {
+            loop {
+                if let Some(&last) = heard_old.borrow().keys().last() {
+                    return last;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        // c2 ends a second later, as a drained relay does.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        net.c2.relay.shutdown();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop.set(true);
+        let server_sent = within(server_speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let lost = missing(&[&heard_old, &heard_new], server_sent);
+        assert_eq!(
+            lost,
+            Vec::<u64>::new(),
+            "the server's voice, of {server_sent}, the old session's last {closed}"
+        );
+        assert_eq!((twice(&heard_old), twice(&heard_new)), (vec![], vec![]));
+        let ended = tokio::time::timeout(Duration::from_millis(10), publication.ended()).await;
+        assert!(ended.is_err(), "the server's track ended");
+        // c3 took the voice from c1 in place of c2's.
+        assert_eq!(net.c3.relay.stats().taken_over, 1);
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// As above, but the server starts sending once the device has moved:
+/// c3's subscription at c2 still waits there when c1 offers the track at
+/// c3, which takes it, and c2's answer is no longer wanted.
+#[tokio::test]
+async fn a_track_sent_after_a_device_whose_new_relay_waits_for_it_at_the_old_one_is_taken() {
+    run(async {
+        let net = network_where_c3_pushes(false).await;
+        let server = server(&net.pki, &net.c1).await;
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.c2, TARGET, count).await;
+        until(|| net.at(TARGET, "c2")).await;
+        let _old_held = waiting_for(&old, TARGET, b"audio-in");
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let new = device(&net.pki, &net.c3, TARGET, count + 1).await;
+        let held = waiting_for(&new, TARGET, b"audio-in");
+        // c3 asks c2, where the location service still has the device.
+        until(|| net.c2.relay.stats().sessions >= 2).await;
+        push(&net.pki, &net.locations, &net.c3);
+        until(|| net.at(TARGET, "c3")).await;
+
+        let mut publication = within(server.publish(
+            ns(TARGET),
+            b"audio-in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _new_in = within(held).await.unwrap().unwrap();
+        let heard_new = listen(&new);
+        let stop = Rc::new(Cell::new(false));
+        let server_speaking = speak(&server, 9, stop.clone());
+        until(|| !heard_new.borrow().is_empty()).await;
+        old.close(0, "moved");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        net.c2.relay.shutdown();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.set(true);
+        let server_sent = within(server_speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        heard_all(&heard_new, server_sent).expect("the server's voice at c3");
+        let ended = tokio::time::timeout(Duration::from_millis(10), publication.ended()).await;
+        assert!(ended.is_err(), "the server's track ended");
+        assert_eq!(net.c3.relay.stats().taken_over, 1);
+        let _ = (&net.l2, &net.l3, &net.l4);
     })
     .await;
 }

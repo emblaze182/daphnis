@@ -840,7 +840,9 @@ pub struct Stats {
     /// their subscribers kept: a device or relay below that moved.
     pub rerouted: u64,
     /// Tracks taken over from a peer core relay or the relay above by a
-    /// PUBLISH below: the device moved here.
+    /// PUBLISH below: the device moved here. Also tracks subscribed to at
+    /// a peer core relay where a device was, taken over by a peer's
+    /// PUBLISH sent after the device, now here.
     pub taken_over: u64,
     /// Tracks sent after a device offered again at its core relay: it
     /// moved there, or had not asked for the track yet. One that keeps
@@ -6362,6 +6364,19 @@ async fn publish(
     // from a peer core relay or the relay above, published below us now,
     // moves the same way: the device came here.
     let below = !hub.routes_itself(session_id);
+    // A track we subscribed to at a peer core relay, looking for a device
+    // that the location service still placed there, moves the same way to
+    // a peer that sends it after the device, which is here now: the
+    // device's old place lets the track go once the device has left it.
+    let after_device = hub.locations.is_some()
+        && hub.peer_sessions.borrow().contains(&session_id)
+        && hub.holds(namespace);
+    let looked_up_elsewhere = |source: Option<u64>| {
+        after_device
+            && source.is_some_and(|source| {
+                source != session_id && hub.peer_sessions.borrow().contains(&source)
+            })
+    };
     let moving = {
         let siblings = hub.siblings(session_id);
         let state = hub.state.borrow();
@@ -6369,13 +6384,15 @@ async fn publish(
             state.tracks.get(id).is_some_and(|track| {
                 track.moving.is_none()
                     && track.uplink.is_some_and(|(publisher, _)| {
-                        siblings.contains(&publisher) || (below && hub.routes_itself(publisher))
+                        siblings.contains(&publisher)
+                            || (below && hub.routes_itself(publisher))
+                            || looked_up_elsewhere(track.source)
                     })
             })
         })
     };
     if let Some(id) = moving {
-        if below && hub.siblings(session_id).is_empty() {
+        if below && hub.siblings(session_id).is_empty() || after_device {
             add(&hub.taken_over, 1);
         }
         return take_over_publish(hub, id, uplink, session, request).await;
@@ -6400,14 +6417,17 @@ async fn publish(
         // A subscription that went up, or to a peer core relay, and still
         // waits for its answer is taken over by a publisher below: a call
         // between two devices of this relay stays here, and a device
-        // that moved here is served from here. The subscription
-        // elsewhere is cancelled; a late answer is ignored.
+        // that moved here is served from here. So is one that looked for
+        // a device at its old place, by a peer that sends the track after
+        // the device. The subscription elsewhere is cancelled; a late
+        // answer is ignored.
         let taken_over = known.is_some_and(|id| {
             let Some(mut track) = state.tracks.get_mut(&id) else {
                 return false;
             };
             let elsewhere = track.source.is_some_and(|source| hub.routes_itself(source));
-            if !below || track.uplink.is_some() || !elsewhere {
+            let takes = below && elsewhere || looked_up_elsewhere(track.source);
+            if track.uplink.is_some() || !takes {
                 return false;
             }
             track.cancel.notify_one();
