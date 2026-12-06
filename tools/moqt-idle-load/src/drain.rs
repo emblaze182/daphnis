@@ -1352,26 +1352,59 @@ impl Loads {
 
     /// Every load's timeline, summed by unix second.
     fn timeline(&self) -> Result<BTreeMap<u64, [u64; 7]>, Failure> {
-        let mut merged: BTreeMap<u64, [u64; 7]> = BTreeMap::new();
-        let mut add = |points: Vec<[u64; 8]>| {
-            for point in points {
-                let entry = merged.entry(point[0]).or_default();
-                for at in 0..7 {
-                    entry[at] += point[at + 1];
-                }
-            }
-        };
-        add(self
+        let mut loads = vec![self
             .own
             .timeline
             .lock()
             .map(|points| points.clone())
-            .unwrap_or_default());
+            .unwrap_or_default()];
         for remote in &self.remotes {
-            add(remote.lock().map_err(|_| "a fleet's lock")?.timeline()?);
+            loads.push(remote.lock().map_err(|_| "a fleet's lock")?.timeline()?);
         }
-        Ok(merged)
+        Ok(merge_timelines(loads))
     }
+}
+
+/// The loads' timelines, summed by unix second. Each load samples once a
+/// second on its own clock, so a second may hold two of its samples or
+/// none: each second takes each load's last sample at or before it, up
+/// to the last second that every load has sampled.
+fn merge_timelines(loads: Vec<Vec<[u64; 8]>>) -> BTreeMap<u64, [u64; 7]> {
+    let loads: Vec<BTreeMap<u64, [u64; 7]>> = loads
+        .into_iter()
+        .map(|points| {
+            points
+                .into_iter()
+                .map(|point| {
+                    let mut line = [0; 7];
+                    line.copy_from_slice(&point[1..]);
+                    (point[0], line)
+                })
+                .collect()
+        })
+        .collect();
+    let first = loads.iter().filter_map(|load| load.keys().next()).min();
+    let last = loads
+        .iter()
+        .map(|load| load.keys().next_back())
+        .min()
+        .flatten();
+    let (Some(&first), Some(&last)) = (first, last) else {
+        return BTreeMap::new();
+    };
+    (first..=last)
+        .map(|second| {
+            let mut sum = [0; 7];
+            for load in &loads {
+                if let Some((_, line)) = load.range(..=second).next_back() {
+                    for at in 0..7 {
+                        sum[at] += line[at];
+                    }
+                }
+            }
+            (second, sum)
+        })
+        .collect()
 }
 
 /// A step's numbers, for its STEP line.
@@ -2035,6 +2068,40 @@ fn report_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_second_counts_every_load_once() {
+        // Unix second, then at A, at B, tries, failed, GOAWAYs, moved, cut.
+        let point = |second, at_b, tries| [second, 0, at_b, tries, 0, 0, 0, 0];
+        // Load one samples every second; load two's tick drifts, so it
+        // samples twice in second 101 and not in 102, and it has not
+        // sampled second 104 yet when the timelines are fetched.
+        let one = vec![
+            point(100, 1000, 10),
+            point(101, 1100, 20),
+            point(102, 1200, 30),
+            point(103, 1300, 40),
+            point(104, 1400, 50),
+        ];
+        let two = vec![
+            point(100, 2000, 100),
+            point(101, 2100, 200),
+            point(101, 2150, 250),
+            point(103, 2300, 400),
+        ];
+        let merged = merge_timelines(vec![one, two]);
+        let at_b: Vec<(u64, u64)> = merged
+            .iter()
+            .map(|(second, line)| (*second, line[1]))
+            .collect();
+        let tries: Vec<u64> = merged.values().map(|line| line[2]).collect();
+        assert_eq!(
+            at_b,
+            vec![(100, 3000), (101, 3250), (102, 3350), (103, 3600)],
+            "each load's last sample at or before each second, up to the last second all loads have"
+        );
+        assert_eq!(tries, vec![110, 270, 280, 440]);
+    }
 
     #[test]
     fn the_devices_of_each_first_relay_spread_over_every_core() {
