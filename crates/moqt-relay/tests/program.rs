@@ -207,6 +207,71 @@ async fn device_on(program: &Program, name: &str, core: Option<usize>) -> Sessio
     session
 }
 
+/// A plain QUIC connection to the program, on core `core` if given; it
+/// ends by itself only after 30 s of silence.
+async fn quic_to(program: &Program, core: Option<usize>) -> quinn::Connection {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(program.certificate.clone()))
+        .unwrap();
+    let limits = transport(8, 8, Duration::from_secs(30), None).unwrap();
+    let mut config = client_config(roots, limits).unwrap();
+    if let Some(core) = core {
+        moqt_quic::shared_port::to_core(&mut config, core);
+    }
+    within(
+        Endpoint::client(([127, 0, 0, 1], 0).into())
+            .unwrap()
+            .connect_with(config, program.address, "localhost")
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// A relay killed and started again on its port with the same
+/// `--reset-key` ends the connections it had at their next packet: the
+/// peer gets a stateless reset at once instead of waiting out its idle
+/// time, 30 s here. The first start makes the key file. On one core, and
+/// on three with the connection on the last.
+#[tokio::test]
+async fn a_relay_started_again_with_its_reset_key_resets_its_old_connections() {
+    run(async {
+        for cores in [3, 1] {
+            let key = std::env::temp_dir().join(format!(
+                "moqt-relay-reset-{}-{cores}.key",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&key);
+            let (key, cores_option) = (key.to_string_lossy().into_owned(), cores.to_string());
+            let options = ["--cores", &cores_option, "--reset-key", &key];
+            let mut first = start(&options).await;
+            let connection = quic_to(&first, (cores > 1).then_some(cores - 1)).await;
+            // Killed: its connections are told nothing.
+            first.child.kill().unwrap();
+            first.child.wait().unwrap();
+            let address = first.address.to_string();
+            let again = start(&[&options[..], &["--listen", &address]].concat()).await;
+            assert_eq!(again.address, first.address);
+
+            let asked = std::time::Instant::now();
+            connection
+                .send_datagram(b"still there?".to_vec().into())
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+                .await
+                .unwrap_or_else(|_| panic!("{cores} cores: no reset within 5 s"));
+            assert!(
+                matches!(error, quinn::ConnectionError::Reset),
+                "{cores} cores: {error}"
+            );
+            assert!(asked.elapsed() < Duration::from_secs(2), "{cores} cores");
+            let _ = std::fs::remove_file(&key);
+        }
+    })
+    .await;
+}
+
 /// The program answers a NAT probe on its own port.
 #[tokio::test]
 async fn the_program_answers_a_probe_on_its_port() {

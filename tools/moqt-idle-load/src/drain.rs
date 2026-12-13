@@ -1707,7 +1707,7 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         let mut words = vec![
             "start".to_string(),
             format!("--cores {}", plan.cores),
-            "--cert {dir}/relay.der --key {dir}/relay.key".to_string(),
+            "--cert {dir}/relay.der --key {dir}/relay.key --reset-key {dir}/reset.key".to_string(),
             format!("--name {}", relay_names[at]),
             "--device-issuer {dir}/issuer.der".to_string(),
             format!(

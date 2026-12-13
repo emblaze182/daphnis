@@ -438,6 +438,7 @@ fn main() -> Result<(), Failure> {
     let mut enroll_name: Option<String> = None;
     let mut cores = 1usize;
     let mut receive_buffer = moqt_quic::RECEIVE_BUFFER;
+    let mut reset_key: Option<std::path::PathBuf> = None;
     let mut directors: Vec<(String, SocketAddr)> = Vec::new();
     let mut director_trust: Option<String> = None;
     let mut region: Option<String> = None;
@@ -556,6 +557,7 @@ fn main() -> Result<(), Failure> {
             "--drain-within" => drain_within = Duration::from_secs(value.parse()?),
             "--cores" => cores = value.parse()?,
             "--receive-buffer" => receive_buffer = value.parse()?,
+            "--reset-key" => reset_key = Some(value.into()),
             "--director" => {
                 let (director, address) = value
                     .split_once('=')
@@ -1003,6 +1005,19 @@ fn main() -> Result<(), Failure> {
         None => None,
     };
     let config = relay_server_config_from(&credentials, starting, issuer_certificate)?;
+    // Kept in a file, so a relay started again ends the connections it
+    // had at their next packet.
+    let reset_secret = match &reset_key {
+        Some(file) => {
+            let (secret, made) = moqt_quic::stateless_reset::secret_in(file)
+                .map_err(|error| format!("--reset-key {}: {error}", file.display()))?;
+            if made {
+                say!("made the reset key {}", file.display());
+            }
+            Some(secret)
+        }
+        None => None,
+    };
 
     // A relay that reports asks a director where to drain to; `--drain-to`
     // is for when none answers.
@@ -1045,6 +1060,7 @@ fn main() -> Result<(), Failure> {
             rules_reload,
             cache,
             stats,
+            reset_secret,
         };
         let renewing = renew.zip(device_issuer.clone());
         return run_cores(
@@ -1067,7 +1083,7 @@ fn main() -> Result<(), Failure> {
         let socket = std::net::UdpSocket::bind(listen)?;
         let kept = moqt_quic::size_receive_buffer(&socket, receive_buffer)?.kept;
         let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+            moqt_quic::stateless_reset::endpoint_config(reset_secret.as_ref(), 0),
             Some(config),
             socket,
             Arc::new(quinn::TokioRuntime),
@@ -1393,6 +1409,8 @@ struct CoreStart {
     rules_reload: u64,
     cache: Vec<moqt_relay::rules::Pattern>,
     stats: u64,
+    /// The secret of the cores' stateless reset keys (`--reset-key`).
+    reset_secret: Option<[u8; moqt_quic::stateless_reset::SECRET_LEN]>,
 }
 
 /// How every core reports to the directors: the connection, each director
@@ -1822,7 +1840,8 @@ fn run_core(
     let ending = format!("core-{core}-thread");
     let serving = async move {
         tokio::task::spawn_local(moqt_quic::panics::at(format!("core-{core}")));
-        let mut endpoint_config = quinn::EndpointConfig::default();
+        let mut endpoint_config =
+            moqt_quic::stateless_reset::endpoint_config(start.reset_secret.as_ref(), core);
         endpoint_config
             .cid_generator(move || Box::new(moqt_quic::shared_port::CoreCids::new(core, cores)));
         let endpoint = quinn::Endpoint::new(
