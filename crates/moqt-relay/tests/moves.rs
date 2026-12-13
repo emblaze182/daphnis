@@ -120,9 +120,14 @@ struct Named {
 }
 
 fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
+    relay_with(pki, locations, name, Limits::default())
+}
+
+/// `relay`, with its own limits.
+fn relay_with(pki: &Pki, locations: Option<&Locations>, name: &str, limits: Limits) -> Named {
     let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
     let address = endpoint.local_addr().unwrap();
-    let relay = Relay::with_locations(Limits::default(), name);
+    let relay = Relay::with_locations(limits, name);
     let serving = relay.clone();
     spawn_local(async move { serving.serve(endpoint).await });
     let named = Named { relay, address };
@@ -1195,6 +1200,105 @@ async fn a_publish_into_a_device_reaches_it_at_another_core_relay() {
         // c1 follows each device: a lookup waits for it to move.
         until(|| net.locations.server.waiting() == 2).await;
         let _ = (&net.c3, &net.l4);
+    })
+    .await;
+}
+
+/// A device at c2 hears a track sent after it from c1. Its session ends
+/// without a move, as when its relay or its network fails, and c2's
+/// subscription to the track with it. The device comes back a while
+/// later at c3: the track c1 kept reaches it there, and its sender never
+/// had to send it anew.
+#[tokio::test]
+async fn a_track_sent_after_a_device_that_was_gone_reaches_it_when_it_comes_back() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let target = device(&net.pki, &net.c2, TARGET, count).await;
+        until(|| net.at(TARGET, "c2")).await;
+        let held = waiting_for(&target, TARGET, b"in");
+        until(|| net.c2.relay.stats().waiting == 1).await;
+        let sender = server(&net.pki, &net.c1).await;
+        let mut publication = within(sender.publish(
+            ns(TARGET),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&sender, 9, 0, b"before").await;
+        assert_eq!(received(&target).await, b"before");
+
+        // Gone without a move, and away longer than anything answered at
+        // once takes.
+        target.close(0, "gone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let back = device(
+            &net.pki,
+            &net.c3,
+            TARGET,
+            moqt_location::next_connect_count(count),
+        )
+        .await;
+        until(|| net.at(TARGET, "c3")).await;
+        let held = waiting_for(&back, TARGET, b"in");
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&sender, 9, 1, b"after").await;
+        assert_eq!(received(&back).await, b"after");
+        let ended = tokio::time::timeout(Duration::from_millis(100), publication.ended()).await;
+        assert!(
+            ended.is_err(),
+            "the sender's publication goes on: {ended:?}"
+        );
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// As above, but the device does not come back: the track is kept for
+/// `Limits::follow_hold` and no longer, then it goes and its sender is
+/// told.
+#[tokio::test]
+async fn a_track_kept_for_a_device_that_does_not_come_back_goes_after_the_hold() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let hold = Duration::from_millis(600);
+        let limits = Limits {
+            follow_hold: hold,
+            ..Limits::default()
+        };
+        let c1 = relay_with(&pki, Some(&locations), "c1", limits);
+        let c2 = relay(&pki, Some(&locations), "c2");
+        locator(&pki, &locations, &c1, &[("c2", &c2)]);
+        locator(&pki, &locations, &c2, &[("c1", &c1)]);
+        let target = device(&pki, &c2, TARGET, moqt_location::next_connect_count(0)).await;
+        until(|| locations.server.locate(TARGET.as_bytes()).is_some()).await;
+        let held = waiting_for(&target, TARGET, b"in");
+        until(|| c2.relay.stats().waiting == 1).await;
+        let sender = server(&pki, &c1).await;
+        let mut publication = within(sender.publish(
+            ns(TARGET),
+            b"in".to_vec(),
+            9,
+            Parameters::default(),
+            properties(),
+        ))
+        .await
+        .unwrap();
+        let _subscription = within(held).await.unwrap().unwrap();
+
+        target.close(0, "gone");
+        let left = tokio::time::Instant::now();
+        within(publication.ended()).await;
+        let kept = left.elapsed();
+        assert!(kept >= hold, "kept {kept:?}, not the {hold:?} held");
+        assert!(kept < hold + Duration::from_secs(2), "kept {kept:?}");
+        until(|| c1.relay.stats().tracks == 0).await;
     })
     .await;
 }

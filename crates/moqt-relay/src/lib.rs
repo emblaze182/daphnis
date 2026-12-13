@@ -309,6 +309,12 @@ pub struct Limits {
     /// A handshake not done within this is closed and gives its place
     /// back: a device gives up its try after about this long.
     pub handshake_within: Duration,
+    /// A track sent after a device that nobody takes any more, as when the
+    /// device's session or its relay was lost, is kept this long while the
+    /// device may come back, and sent after it again; then it goes and its
+    /// publisher is told. 6 min by default: the idle time the relay offers
+    /// a session, the longest a device takes to find a dead one.
+    pub follow_hold: Duration,
     /// NAT probes ([`moqt_quic::probe`]) held at once; one more is
     /// refused.
     pub probes_max: u64,
@@ -371,6 +377,7 @@ impl Default for Limits {
             handshakes_max: 1024,
             handshakes_per_second: 0,
             handshake_within: Duration::from_secs(10),
+            follow_hold: Duration::from_secs(360),
             probes_max: 10_000,
             probe_delay_max: Duration::from_secs(300),
             probe_pending_max: 4,
@@ -979,6 +986,9 @@ struct Track {
     /// While voice passes on the track: datagrams, not signals or
     /// pictures on streams. A call is voice flowing, either way.
     voice: Option<Voice>,
+    /// While the track is sent after a device (`follow_device`): told when
+    /// its last subscriber leaves, as it is then kept for the device.
+    follows: Option<Rc<Notify>>,
 }
 
 /// Voice on a track, as its datagrams are counted: the track carries a
@@ -1662,6 +1672,7 @@ impl State {
                 retired: None,
                 left: None,
                 voice: None,
+                follows: None,
             },
         );
         id
@@ -3031,7 +3042,8 @@ impl Hub {
     }
 
     /// Removes a subscriber. When the last one leaves, the track goes and
-    /// its upstream subscription is cancelled.
+    /// its upstream subscription is cancelled; one sent after a device is
+    /// kept for it instead (`Limits::follow_hold`).
     fn leave(&self, track_id: u64, session_id: u64) {
         let mut state = self.state.borrow_mut();
         let empty = {
@@ -3043,7 +3055,7 @@ impl Hub {
                 .retain(|subscriber| subscriber.session_id != session_id);
             track.subscribers.is_empty() && track.offers == 0
         };
-        if empty {
+        if empty && !kept_for_device(&state, track_id) {
             if let Some(track) = state.remove_track(track_id) {
                 // A subscriber sent away meanwhile, still to be told, is
                 // told GOING_AWAY, never that the track ended.
@@ -3115,12 +3127,37 @@ impl Hub {
             }
             track.subscribers.is_empty() && track.offers == 0
         };
-        if empty {
+        if empty && !kept_for_device(&state, track_id) {
             if let Some(track) = state.remove_track(track_id) {
                 track.cancel.notify_one();
             }
         }
         joined
+    }
+
+    /// Whether a track exists and nobody takes it.
+    fn is_alone(&self, track_id: u64) -> bool {
+        let state = self.state.borrow();
+        state
+            .tracks
+            .get(&track_id)
+            .is_some_and(|track| track.subscribers.is_empty())
+    }
+
+    /// Lets a track kept for its device go, if still nobody takes it: as
+    /// when a track's last subscriber leaves.
+    fn let_go(&self, track_id: u64) {
+        let mut state = self.state.borrow_mut();
+        let alone = state
+            .tracks
+            .get(&track_id)
+            .is_some_and(|track| track.subscribers.is_empty());
+        if alone {
+            if let Some(track) = state.remove_track(track_id) {
+                track.status.send_replace(Status::Gone);
+                track.cancel.notify_one();
+            }
+        }
     }
 
     /// Marks a subscriber as ready for objects, and gives the largest
@@ -6288,6 +6325,19 @@ impl Hub {
     }
 }
 
+/// Whether a track left with nobody is kept for the device it is sent
+/// after: its follower is told, and the track stays.
+fn kept_for_device(state: &State, track_id: u64) -> bool {
+    let follower = state
+        .tracks
+        .get(&track_id)
+        .and_then(|track| track.follows.clone());
+    if let Some(alone) = &follower {
+        alone.notify_one();
+    }
+    follower.is_some()
+}
+
 /// Sends a track published here into a device's namespace after the
 /// device, for as long as the track lasts. Where the device is reached,
 /// the track is offered until taken there, again after 50 ms doubling to
@@ -6296,6 +6346,10 @@ impl Hub {
 /// elsewhere, as when it moves or its relay below moves, and the track is
 /// offered there. The place before lets it go once the device's session
 /// there ends; a device that comes here takes it as any subscriber does.
+/// Left with nobody, as when the device's session or relay was lost
+/// without a move, the track is kept for `Limits::follow_hold`: the
+/// device is looked up anew and the track offered where it is found,
+/// until taken; past the hold with nobody, it goes.
 async fn follow_device(
     hub: Rc<Hub>,
     track_id: u64,
@@ -6306,15 +6360,16 @@ async fn follow_device(
     let Some(locator) = hub.locator.borrow().clone() else {
         return;
     };
-    let status = hub
-        .state
-        .borrow()
-        .tracks
-        .get(&track_id)
-        .map(|track| track.status.subscribe());
-    let Some(mut status) = status else {
-        return;
+    let alone = Rc::new(Notify::new());
+    let status = {
+        let mut state = hub.state.borrow_mut();
+        let Some(mut track) = state.tracks.get_mut(&track_id) else {
+            return;
+        };
+        track.follows = Some(alone.clone());
+        track.status.subscribe()
     };
+    let mut status = status;
     let mut taken = match placed {
         Some(answer) => tokio::select! {
             taken = answer => taken.unwrap_or(true),
@@ -6323,8 +6378,16 @@ async fn follow_device(
         None => true,
     };
     let mut wait = ASK_AGAIN;
+    // Since when nobody takes the track, while it is kept; and whether the
+    // lookup has said where the device is since, as only there is the
+    // track offered again.
+    let mut alone_since: Option<tokio::time::Instant> = None;
+    let mut confirmed = true;
     loop {
-        if !taken {
+        if alone_since.is_some() && !hub.is_alone(track_id) {
+            alone_since = None;
+        }
+        if !taken && confirmed {
             taken = hub.own_place().as_ref() == Some(&place) || {
                 add(&hub.offered_after, 1);
                 hub.offer_to_peer(&locator, track_id, &place).await
@@ -6336,9 +6399,27 @@ async fn follow_device(
         let asking = locator
             .lookups
             .lookup_away(&device, lasting, (&place.0, place.1));
+        let held = alone_since.map(|since| since + hub.limits.follow_hold);
         let answer = tokio::select! {
             answer = asking => answer,
             _ = track_over(&mut status) => return,
+            () = alone.notified() => {
+                if alone_since.is_none() && hub.is_alone(track_id) {
+                    alone_since = Some(tokio::time::Instant::now());
+                    taken = false;
+                    confirmed = false;
+                    wait = ASK_AGAIN;
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(held.unwrap_or_else(tokio::time::Instant::now)), if held.is_some() => {
+                if hub.is_alone(track_id) {
+                    hub.let_go(track_id);
+                    return;
+                }
+                alone_since = None;
+                continue;
+            }
         };
         match answer {
             Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) => {
@@ -6347,9 +6428,10 @@ async fn follow_device(
                     place = found;
                     taken = false;
                     wait = ASK_AGAIN;
-                } else if !taken {
+                } else if !taken && confirmed {
                     wait = (wait * 2).min(ASK_AGAIN_MAX);
                 }
+                confirmed = true;
             }
             // Nowhere, or no answer: asked again after a wait.
             _ => {

@@ -123,6 +123,16 @@ A second fault during the drain stops it at once. With one core, or
 with nowhere to drain to, it stops at once. The location server and the
 issuer always stop at once on such a fault.
 
+**A call whose device was lost without a move,** as when the device's
+relay stopped at once, died or was cut off: the device finds out when its
+idle time runs out and connects again by its own rule. The core relay
+where the call server sends its voice keeps that track for the device
+6 min, looks the device up again and sends the voice to wherever it
+comes back, so the call goes on without the call server sending anew.
+Past 6 min with nobody taking it, the track goes and the call server is
+told. The same holds when the location server was down while the device
+moved.
+
 A drain takes the longer of `--drain-within` and a core's devices over
 `--drain-pace`: 100,000 devices on 2 cores at 300 a second each take
 about 170 s. Under Kubernetes, set the pod's grace period above that and
