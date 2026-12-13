@@ -18,8 +18,11 @@
 //!   devices over the cores.
 //!
 //! A core's number in the connection ID tells an observer which core a
-//! connection is on, and nothing more: the rest of the ID is random, and
-//! so is the first byte among the values that name the same core.
+//! connection is on, and nothing more: the next three bytes are random, so
+//! is the first byte among the values that name the same core, and the
+//! last four are a keyed check of the first four, which looks random to
+//! anyone without the key. The check lets a core tell the IDs it gave out
+//! from any other: quinn sends a stateless reset only for those.
 //!
 //! The kernel's UDP GRO is off on these sockets ([`Runtime`]). With it on,
 //! a network card's datagrams of one flow, the same addresses and ports,
@@ -30,6 +33,7 @@
 //! packets would reach a core that does not know them.
 
 use quinn::{ConnectionId, ConnectionIdGenerator};
+use quinn_proto::InvalidCid;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,17 +41,35 @@ use std::time::Duration;
 /// The length of our connection IDs: 8 bytes, the first naming the core.
 pub const CID_LEN: usize = 8;
 
+/// The length of the check at the end of our connection IDs.
+const CHECK_LEN: usize = 4;
+
 /// Connection IDs that name their core: the first byte modulo the number
-/// of cores is the core.
-#[derive(Debug, Clone, Copy)]
+/// of cores is the core. The last four bytes are an HMAC-SHA256 of the
+/// first four under the core's key, so the core takes no other ID for one
+/// of its own ([`ConnectionIdGenerator::validate`]): one in 2^32 of
+/// random IDs passes.
+#[derive(Debug, Clone)]
 pub struct CoreCids {
     core: u8,
     cores: u8,
+    key: ring::hmac::Key,
 }
 
 impl CoreCids {
-    /// Connection IDs for core `core` of `cores` (at most 255).
+    /// Connection IDs for core `core` of `cores` (at most 255), checked
+    /// with a random key. An endpoint checks with its own generator's key
+    /// only: give each endpoint one.
     pub fn new(core: usize, cores: usize) -> Self {
+        let mut key = [0u8; 32];
+        getrandom::getrandom(&mut key).expect("the system's random numbers");
+        Self::with_key(core, cores, &key)
+    }
+
+    /// Connection IDs for core `core` of `cores` (at most 255), checked
+    /// with `key`: the same key takes an earlier process's IDs for its
+    /// own.
+    pub fn with_key(core: usize, cores: usize, key: &[u8]) -> Self {
         assert!(
             cores > 0 && cores <= 255 && core < cores,
             "core {core} of {cores}"
@@ -55,22 +77,42 @@ impl CoreCids {
         Self {
             core: core as u8,
             cores: cores as u8,
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key),
         }
+    }
+
+    /// The check of an ID's first bytes.
+    fn check(&self, head: &[u8]) -> [u8; CHECK_LEN] {
+        let tag = ring::hmac::sign(&self.key, head);
+        tag.as_ref()[..CHECK_LEN].try_into().expect("32 bytes")
     }
 }
 
 impl ConnectionIdGenerator for CoreCids {
     fn generate_cid(&mut self) -> ConnectionId {
         let mut bytes = [0u8; CID_LEN];
-        getrandom::getrandom(&mut bytes).expect("the system's random numbers");
+        let (head, check) = bytes.split_at_mut(CID_LEN - CHECK_LEN);
+        getrandom::getrandom(head).expect("the system's random numbers");
         // A random first byte among those naming this core.
         let cores = u16::from(self.cores);
-        let mut first = u16::from(bytes[0]) - u16::from(bytes[0]) % cores + u16::from(self.core);
+        let mut first = u16::from(head[0]) - u16::from(head[0]) % cores + u16::from(self.core);
         if first > 255 {
             first -= cores;
         }
-        bytes[0] = first as u8;
+        head[0] = first as u8;
+        check.copy_from_slice(&self.check(head));
         ConnectionId::new(&bytes)
+    }
+
+    fn validate(&self, cid: &ConnectionId) -> Result<(), InvalidCid> {
+        if cid.len() != CID_LEN {
+            return Err(InvalidCid);
+        }
+        let (head, check) = cid.split_at(CID_LEN - CHECK_LEN);
+        match self.check(head)[..] == *check {
+            true => Ok(()),
+            false => Err(InvalidCid),
+        }
     }
 
     fn cid_len(&self) -> usize {

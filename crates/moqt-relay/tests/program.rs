@@ -230,12 +230,16 @@ async fn quic_to(program: &Program, core: Option<usize>) -> quinn::Connection {
 }
 
 /// A relay killed and started again on its port with the same
-/// `--reset-key` ends the connections it had at their next packet: the
+/// `--reset-key` ends the connections it had at their next packet: each
 /// peer gets a stateless reset at once instead of waiting out its idle
-/// time, 30 s here. The first start makes the key file. On one core, and
-/// on three with the connection on the last.
+/// time, 30 s here. A hundred of them, whose packets come 2 ms apart, are
+/// all reset within 1.5 s: a core sends up to one reset a millisecond (at
+/// quinn's one in 20 ms it would take 2 s at least). The first start makes
+/// the key file. On one core, and on three with the connections on the
+/// last.
 #[tokio::test]
 async fn a_relay_started_again_with_its_reset_key_resets_its_old_connections() {
+    const CONNECTIONS: usize = 100;
     run(async {
         for cores in [3, 1] {
             let key = std::env::temp_dir().join(format!(
@@ -246,7 +250,10 @@ async fn a_relay_started_again_with_its_reset_key_resets_its_old_connections() {
             let (key, cores_option) = (key.to_string_lossy().into_owned(), cores.to_string());
             let options = ["--cores", &cores_option, "--reset-key", &key];
             let mut first = start(&options).await;
-            let connection = quic_to(&first, (cores > 1).then_some(cores - 1)).await;
+            let mut connections = Vec::new();
+            for _ in 0..CONNECTIONS {
+                connections.push(quic_to(&first, (cores > 1).then_some(cores - 1)).await);
+            }
             // Killed: its connections are told nothing.
             first.child.kill().unwrap();
             first.child.wait().unwrap();
@@ -255,17 +262,75 @@ async fn a_relay_started_again_with_its_reset_key_resets_its_old_connections() {
             assert_eq!(again.address, first.address);
 
             let asked = std::time::Instant::now();
-            connection
-                .send_datagram(b"still there?".to_vec().into())
-                .unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(5), connection.closed())
-                .await
-                .unwrap_or_else(|_| panic!("{cores} cores: no reset within 5 s"));
-            assert!(
-                matches!(error, quinn::ConnectionError::Reset),
-                "{cores} cores: {error}"
+            for connection in &connections {
+                // A connection whose own retransmission came first may be
+                // reset already.
+                let _ = connection.send_datagram(b"still there?".to_vec().into());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut reset = 0;
+            for connection in &connections {
+                if let Ok(quinn::ConnectionError::Reset) =
+                    tokio::time::timeout_at(deadline, connection.closed()).await
+                {
+                    reset += 1;
+                }
+            }
+            let took = asked.elapsed();
+            assert_eq!(
+                reset, CONNECTIONS,
+                "{cores} cores: {reset} of {CONNECTIONS} reset within 5 s"
             );
-            assert!(asked.elapsed() < Duration::from_secs(2), "{cores} cores");
+            assert!(
+                took < Duration::from_millis(1500),
+                "{cores} cores: all reset in {took:?}"
+            );
+            let _ = std::fs::remove_file(&key);
+        }
+    })
+    .await;
+}
+
+/// A packet for a connection the relay does not know draws a stateless
+/// reset only if its connection ID is one the relay gave out: junk, a scan
+/// or another service's packet gets no answer, so a reset a millisecond
+/// can be neither reflected at a forged address for nothing nor start a
+/// loop with another service. On three cores, and on one.
+#[tokio::test]
+async fn a_relay_resets_no_connection_id_it_did_not_give_out() {
+    run(async {
+        let mut random = u64::from(std::process::id()) | 1;
+        for cores in [3, 1] {
+            let key = std::env::temp_dir().join(format!(
+                "moqt-relay-junk-{}-{cores}.key",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&key);
+            let (key, cores_option) = (key.to_string_lossy().into_owned(), cores.to_string());
+            let program = start(&["--cores", &cores_option, "--reset-key", &key]).await;
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.connect(program.address).await.unwrap();
+            // Short-header packets of 100 bytes, 25 ms apart: more than
+            // the 20 ms between resets, so each would draw one.
+            for _ in 0..20 {
+                let mut packet = [0u8; 100];
+                for byte in &mut packet {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    *byte = random as u8;
+                }
+                packet[0] = 0x40 | (packet[0] & 0x3f);
+                socket.send(&packet).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let mut answer = [0u8; 1500];
+            if let Ok(got) =
+                tokio::time::timeout(Duration::from_millis(500), socket.recv(&mut answer)).await
+            {
+                panic!("{cores} cores: an answer: {got:?} bytes");
+            }
             let _ = std::fs::remove_file(&key);
         }
     })

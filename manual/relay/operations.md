@@ -127,7 +127,8 @@ issuer always stop at once on such a fault.
 relay stopped at once, died or was cut off: the device finds out when its
 idle time runs out and connects again by its own rule. A relay started
 again with its `--reset-key` tells the peers of the connections it had
-at their next packet instead, where they check QUIC's stateless resets.
+at their next packet instead, where they check QUIC's stateless resets:
+each core up to one a millisecond.
 The core relay where the call server sends its voice keeps that track
 for the device 6 min, looks the device up again and sends the voice to
 wherever it comes back, so the call goes on without the call server

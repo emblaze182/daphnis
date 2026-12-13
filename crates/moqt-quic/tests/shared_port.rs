@@ -11,7 +11,8 @@ use moqt_quic::{client_config, server_config, transport};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::{
-    ClientConfig, Connection, ConnectionIdGenerator, Endpoint, EndpointConfig, TokioRuntime,
+    ClientConfig, Connection, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig,
+    TokioRuntime,
 };
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -39,6 +40,32 @@ fn every_connection_id_names_its_core_and_little_else() {
         // learns only the core, not one fixed value.
         assert!(first_bytes.len() > 16, "{}", first_bytes.len());
     }
+}
+
+/// A core takes the connection IDs its key made for its own, in this
+/// process or a later one with the same key, and no other: not another
+/// key's, nor random ones. quinn sends a stateless reset only for those it
+/// takes.
+#[test]
+fn a_core_takes_only_the_connection_ids_its_key_made() {
+    let mut made = CoreCids::with_key(2, CORES, b"one key");
+    let again = CoreCids::with_key(2, CORES, b"one key");
+    let other = CoreCids::with_key(2, CORES, b"another key");
+    for _ in 0..1_000 {
+        let cid = made.generate_cid();
+        assert!(made.validate(&cid).is_ok());
+        assert!(again.validate(&cid).is_ok());
+        assert!(other.validate(&cid).is_err());
+    }
+    let mut random = [0u8; shared_port::CID_LEN];
+    let mut taken = 0;
+    for _ in 0..100_000 {
+        getrandom::getrandom(&mut random).unwrap();
+        if made.validate(&ConnectionId::new(&random)).is_ok() {
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, 0);
 }
 
 /// Cores sharing `ip`'s port, each answering a datagram with its number.

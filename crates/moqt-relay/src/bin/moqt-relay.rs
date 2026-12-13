@@ -1083,7 +1083,7 @@ fn main() -> Result<(), Failure> {
         let socket = std::net::UdpSocket::bind(listen)?;
         let kept = moqt_quic::size_receive_buffer(&socket, receive_buffer)?.kept;
         let endpoint = quinn::Endpoint::new(
-            moqt_quic::stateless_reset::endpoint_config(reset_secret.as_ref(), 0),
+            moqt_quic::stateless_reset::endpoint_config(reset_secret.as_ref(), 0, 1),
             Some(config),
             socket,
             Arc::new(quinn::TokioRuntime),
@@ -1840,10 +1840,8 @@ fn run_core(
     let ending = format!("core-{core}-thread");
     let serving = async move {
         tokio::task::spawn_local(moqt_quic::panics::at(format!("core-{core}")));
-        let mut endpoint_config =
-            moqt_quic::stateless_reset::endpoint_config(start.reset_secret.as_ref(), core);
-        endpoint_config
-            .cid_generator(move || Box::new(moqt_quic::shared_port::CoreCids::new(core, cores)));
+        let endpoint_config =
+            moqt_quic::stateless_reset::endpoint_config(start.reset_secret.as_ref(), core, cores);
         let endpoint = quinn::Endpoint::new(
             endpoint_config,
             Some(start.config),

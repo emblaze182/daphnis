@@ -9,12 +9,22 @@
 //! with the same file ends them at their next packet, and a core resets
 //! only its own connections.
 //!
+//! After a restart every peer's next packet calls for a reset, and quinn
+//! sends at most one in 20 ms: with a secret, a core sends up to one a
+//! millisecond. A reset goes only to a packet whose connection ID passes
+//! the core's keyed check, one it gave out (its key from the secret too),
+//! so junk, a scan or another service's packet draws none, and a reset is
+//! smaller than the packet it answers.
+//!
 //! Whoever has the secret can end the server's connections whose
 //! connection IDs it sees: it is kept as a private key is.
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+use crate::shared_port::CoreCids;
 
 /// The secret's length in bytes.
 pub const SECRET_LEN: usize = 32;
@@ -54,19 +64,38 @@ pub fn secret_in(path: &Path) -> io::Result<([u8; SECRET_LEN], bool)> {
     }
 }
 
-/// An endpoint configuration whose stateless reset key is core `core`'s,
-/// from `secret`; without one, a random key, as quinn's default.
-pub fn endpoint_config(secret: Option<&[u8; SECRET_LEN]>, core: usize) -> quinn::EndpointConfig {
+/// The endpoint configuration of core `core` of `cores`: on several cores
+/// its connection IDs name the core ([`CoreCids`]). With `secret`, its
+/// reset key and its connection IDs' check are the core's, from the
+/// secret, and it sends up to one reset a millisecond; without, random
+/// keys and one reset in 20 ms, as quinn's default.
+pub fn endpoint_config(
+    secret: Option<&[u8; SECRET_LEN]>,
+    core: usize,
+    cores: usize,
+) -> quinn::EndpointConfig {
     let Some(secret) = secret else {
-        return quinn::EndpointConfig::default();
+        let mut config = quinn::EndpointConfig::default();
+        if cores > 1 {
+            let ids = CoreCids::new(core, cores);
+            config.cid_generator(move || Box::new(ids.clone()));
+        }
+        return config;
     };
     let mut config = quinn::EndpointConfig::new(Arc::new(key(secret, core)));
-    // quinn drops a packet whose connection ID its generator does not take
-    // for one of its own before any reset: that check's key outlasts the
-    // process too.
-    let tag = derived(secret, core, "connection ids");
-    let ids = u64::from_le_bytes(tag.as_ref()[..8].try_into().expect("32 bytes"));
-    config.cid_generator(move || Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(ids)));
+    // quinn sends a reset only for a connection ID its generator takes for
+    // one of its own: that check's key outlasts the process too.
+    let check = derived(secret, core, "connection ids");
+    if cores > 1 {
+        let ids = CoreCids::with_key(core, cores, check.as_ref());
+        config.cid_generator(move || Box::new(ids.clone()));
+    } else {
+        let key = u64::from_le_bytes(check.as_ref()[..8].try_into().expect("32 bytes"));
+        config.cid_generator(move || {
+            Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(key))
+        });
+    }
+    config.min_reset_interval(Duration::from_millis(1));
     config
 }
 

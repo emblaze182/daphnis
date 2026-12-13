@@ -58,7 +58,7 @@ cache-bytes = 67108864
 | `--name NAME` | none | The relay's name. It keeps its devices' arrivals and departures, for the location servers and the relay above |
 | `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
 | `--cert FILE`, `--key FILE` | | The relay's certificate and PKCS#8 key, DER. Give these or `--self-signed` |
-| `--reset-key FILE` | none | A secret of 32 bytes the relay's stateless resets come from, made in `FILE` if there is none. A relay started again on its address with the same file ends the connections it had at their peers' next packet; without it, a peer finds out only at its idle time. One file per relay, kept as its key is: whoever has it can end the relay's connections |
+| `--reset-key FILE` | none | A secret of 32 bytes the relay's stateless resets come from, made in `FILE` if there is none. A relay started again on its address with the same file ends the connections it had at their peers' next packet, each core up to one a millisecond (one in 20 ms without the file); without it, a peer finds out only at its idle time. A packet whose connection ID the relay did not give out draws no reset. One file per relay, kept as its key is: whoever has it can end the relay's connections |
 | `--idle SECONDS` | `30` | A connection that is silent this long is closed |
 | `--stats SECONDS` | off | Prints the relay's figures, and each link's, this often |
 | `--cores N` | `1` | Relays on this many cores, 1 to 255, on one port (Linux only) |
