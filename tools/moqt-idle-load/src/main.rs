@@ -63,7 +63,10 @@
 //!                    --location ADDRESS --lookup ADDRESS [--fleets ADDRESS,...]
 //!                    [--devices N] [--calls N,N,...] [--steady S] [--after S]
 //!                    [--pace N] [--within S] [--home-pace N] [--servers N]
-//!                    [--signal 0|1] and the options above
+//!                    [--signal 0|1]
+//!                    [--mean drain|kill-a|kill-b|kill-location|both-down|nat-reboot|silent-b]
+//!                    [--mean-at S] [--mean-down S] [--mean-rate N] and the
+//!                    options above
 
 mod drain;
 mod network;
@@ -420,6 +423,7 @@ fn main() -> Result<(), Failure> {
     let (mut location, mut lookup): (Option<SocketAddr>, Option<SocketAddr>) = (None, None);
     let (mut steady, mut after, mut pace, mut within) = (30, 30, moqt_relay_pace(), 25);
     let (mut home_pace, mut servers, mut signal) = (1_000, 8, true);
+    let (mut mean, mut mean_at, mut mean_down, mut mean_rate) = (drain::Mean::Drain, 5, 30, 400);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
@@ -494,6 +498,10 @@ fn main() -> Result<(), Failure> {
             "--home-pace" => home_pace = value.parse()?,
             "--servers" => servers = value.parse::<usize>()?.max(1),
             "--signal" => signal = value.parse::<u8>()? != 0,
+            "--mean" => mean = drain::Mean::parse(value)?,
+            "--mean-at" => mean_at = value.parse()?,
+            "--mean-down" => mean_down = value.parse()?,
+            "--mean-rate" => mean_rate = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -545,6 +553,10 @@ fn main() -> Result<(), Failure> {
                 concurrency: options.concurrency,
                 sockets: options.sockets,
                 buffer: options.buffer,
+                mean,
+                mean_at: Duration::from_secs(mean_at),
+                mean_down: Duration::from_secs(mean_down),
+                mean_rate,
             };
             let rule = drain::Rule {
                 keepalive: Duration::from_secs(options.keepalive),

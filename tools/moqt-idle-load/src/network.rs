@@ -291,6 +291,16 @@ fn serve(stream: TcpStream, listen: SocketAddr, files: &std::path::Path) -> Resu
     result
 }
 
+/// A count in one of the relay's `Stats { ... }` lines: `field: N`.
+fn field_of(line: &str, field: &str) -> Option<u64> {
+    line.split(&format!(" {field}: "))
+        .nth(1)?
+        .split([',', ' '])
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// The core and its count of waiting subscriptions in one of the relay's
 /// lines: `core 3: Stats { ... waiting: 120, ... }`, or with one core
 /// `Stats { ... }` and the core "".
@@ -347,11 +357,28 @@ fn start_relay(
     let waiting = Arc::new(Mutex::new(BTreeMap::new()));
     let drained = Arc::new(Mutex::new(None));
     let (reported, said) = (waiting.clone(), drained.clone());
+    let port = address.port();
     std::thread::spawn(move || {
+        let mut handshakes: BTreeMap<String, [u64; 3]> = BTreeMap::new();
         for line in lines.map_while(Result::ok) {
             if let (Some((core, count)), Ok(mut cores)) = (waiting_of(&line), reported.lock()) {
+                // Each core's handshakes, once they change.
+                let now = ["handshakes", "handshakes_refused", "handshakes_late"]
+                    .map(|field| field_of(&line, field).unwrap_or(0));
+                if handshakes.get(&core) != Some(&now)
+                    && (now != [0; 3] || handshakes.contains_key(&core))
+                {
+                    eprintln!(
+                        "relay {port}: core {core} handshakes={} refused={} late={}",
+                        now[0], now[1], now[2]
+                    );
+                    handshakes.insert(core.clone(), now);
+                }
                 cores.insert(core, count);
+                continue;
             }
+            // What else the relay says, each line with its port.
+            eprintln!("relay {port}: {line}");
             if line.starts_with("drained: ") {
                 if let Ok(mut said) = said.lock() {
                     *said = Some(line);
@@ -380,7 +407,8 @@ pub(crate) struct Sample {
     pub(crate) memory: u64,
     pub(crate) cpu: f64,
     pub(crate) drops: u64,
-    waiting: u64,
+    /// Subscriptions waiting for a publisher, all cores.
+    pub(crate) waiting: u64,
     /// The relay server's first CPUs: busy and interrupt seconds since
     /// boot.
     pub(crate) cpus: [(f64, f64); CPUS],
@@ -1568,6 +1596,15 @@ async fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_is_read_from_a_stats_line_by_its_whole_name() {
+        let line = "core 1: Stats { sessions: 9, handshakes: 1024, handshakes_refused: 77, handshakes_late: 3 }";
+        assert_eq!(field_of(line, "handshakes"), Some(1024));
+        assert_eq!(field_of(line, "handshakes_refused"), Some(77));
+        assert_eq!(field_of(line, "handshakes_late"), Some(3));
+        assert_eq!(field_of(line, "handshakes_paced"), None);
+    }
 
     #[test]
     fn the_waiting_subscriptions_are_read_from_each_cores_line() {

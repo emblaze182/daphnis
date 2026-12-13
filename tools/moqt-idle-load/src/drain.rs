@@ -48,6 +48,16 @@
 //! `--home-pace` a second on each load, as a director would. The relays
 //! are sampled every second. Each step prints its STEP and LEG lines, a
 //! TIMELINE from 10 s before its drain to its end, and STEP-END.
+//!
+//! With `--mean`, each step has something go wrong where it drains
+//! (`Mean`): A killed during its drain, B killed while A drains into it,
+//! the location server killed, or A and B killed at once; a host killed
+//! is started again `--mean-down` s later. Such a step is watched until a
+//! session that died with its relay has been found out at its idle time
+//! and its device has come back, and prints a MEAN line: what was done
+//! when, and from which second every device had a session again. The
+//! call server does not come back within a step: its calls stay lost
+//! once its relay, B, is down, and it connects again for the next.
 
 use crate::network::{endpoint, hex, spread, unhex, Host, Sample, PACKET_INTERVAL, VOICE_PAYLOAD};
 use crate::{Failure, NEXT_ALIAS};
@@ -92,6 +102,10 @@ fn device_core(number: usize, cores: usize) -> usize {
     number / RELAY_NAMES.len() % cores
 }
 
+/// A silent handshake's client gives it up after this: past the relay's
+/// 10 s for a handshake, before its Initial, sent again after 1, 3 and
+/// 7 s, would be sent again after 15 s to a relay that has forgotten it.
+const SILENT_GIVEN_UP: Duration = Duration::from_secs(12);
 /// The legs a step shows a LEG line for at most: the worst.
 const LEGS_SHOWN: usize = 30;
 /// The TIMELINE starts this long before each drain.
@@ -100,6 +114,196 @@ const BEFORE_DRAIN: u64 = 10;
 const RELAY_NAMES: [&str; 2] = ["c1", "c2"];
 /// The location server's name.
 const LOCATION_NAME: &str = "ls1";
+
+/// What goes wrong in each step, beyond the drain (`--mean`): the mean
+/// things that need no more than the hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mean {
+    /// A drains; nothing else.
+    Drain,
+    /// A drains and is killed `--mean-at` s into it.
+    KillA,
+    /// A drains; B, where it sends its devices, is killed `--mean-at` s
+    /// into it and started again `--mean-down` s later.
+    KillB,
+    /// A drains; the location server is killed `--mean-at` s into it and
+    /// started again `--mean-down` s later.
+    KillLocation,
+    /// No drain: A and B are killed at once and started again
+    /// `--mean-down` s later.
+    BothDown,
+    /// No drain: `--mean-at` s in, every device's address changes, as when
+    /// a carrier's NAT starts again: each device endpoint moves to a new
+    /// socket, its sessions on it. The call server stays where it is.
+    NatReboot,
+    /// A drains; from `--mean-at` s into it B gets `--mean-rate` new
+    /// handshakes a second for `--mean-down` s, none ever finished, as a
+    /// flood that holds the places for handshakes in progress.
+    SilentB,
+}
+
+impl Mean {
+    const ALL: [Mean; 7] = [
+        Mean::Drain,
+        Mean::KillA,
+        Mean::KillB,
+        Mean::KillLocation,
+        Mean::BothDown,
+        Mean::NatReboot,
+        Mean::SilentB,
+    ];
+
+    pub fn parse(word: &str) -> Result<Mean, Failure> {
+        Mean::ALL
+            .into_iter()
+            .find(|mean| mean.name() == word)
+            .ok_or_else(|| format!("unknown mean thing {word}").into())
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mean::Drain => "drain",
+            Mean::KillA => "kill-a",
+            Mean::KillB => "kill-b",
+            Mean::KillLocation => "kill-location",
+            Mean::BothDown => "both-down",
+            Mean::NatReboot => "nat-reboot",
+            Mean::SilentB => "silent-b",
+        }
+    }
+}
+
+/// What the conductor does to a host: 0 A, 1 B, 2 the location server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// SIGTERM to A, which drains into B.
+    Drain,
+    /// SIGKILL.
+    Kill(usize),
+    /// Started again, as at the run's start.
+    Start(usize),
+    /// Every device endpoint on a new socket.
+    Rebind,
+    /// Silent handshakes at the relay, `--mean-down` s long.
+    Silent(usize),
+}
+
+/// A step's acts, each with its time from the step's drain.
+fn mean_acts(mean: Mean, at: Duration, down: Duration) -> Vec<(Duration, Act)> {
+    let now = Duration::ZERO;
+    match mean {
+        Mean::Drain => vec![(now, Act::Drain)],
+        Mean::KillA => vec![(now, Act::Drain), (at, Act::Kill(0))],
+        Mean::KillB => vec![
+            (now, Act::Drain),
+            (at, Act::Kill(1)),
+            (at + down, Act::Start(1)),
+        ],
+        Mean::KillLocation => vec![
+            (now, Act::Drain),
+            (at, Act::Kill(2)),
+            (at + down, Act::Start(2)),
+        ],
+        Mean::BothDown => vec![
+            (now, Act::Kill(0)),
+            (now, Act::Kill(1)),
+            (down, Act::Start(0)),
+            (down, Act::Start(1)),
+        ],
+        Mean::NatReboot => vec![(at, Act::Rebind)],
+        Mean::SilentB => vec![(now, Act::Drain), (at, Act::Silent(1))],
+    }
+}
+
+/// A socket that sends but never receives: a client on it starts
+/// handshakes and finishes none.
+#[derive(Debug)]
+struct Deaf(Arc<dyn quinn::AsyncUdpSocket>);
+
+impl quinn::AsyncUdpSocket for Deaf {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.0.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.0.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut std::task::Context,
+        _: &mut [std::io::IoSliceMut<'_>],
+        _: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Starts `rate` handshakes a second at `relay` for `lasting`, none ever
+/// finished: each holds one of the relay's places for handshakes in
+/// progress until the relay gives it up. The client gives each up after
+/// `config`'s idle time, before its Initial would be sent again to a relay
+/// that has forgotten it. The handshakes started.
+async fn silent_handshakes(
+    relay: SocketAddr,
+    server_name: String,
+    config: ClientConfig,
+    rate: u64,
+    lasting: Duration,
+) -> Result<u64, Failure> {
+    use quinn::Runtime;
+    let socket = crate::socket_on(([0, 0, 0, 0], 0).into(), 1 << 20)?;
+    let deaf = Arc::new(Deaf(quinn::TokioRuntime.wrap_udp_socket(socket)?));
+    let endpoint = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        deaf,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    let until = tokio::time::Instant::now() + lasting;
+    let mut ticks = tokio::time::interval(Duration::from_secs_f64(1.0 / rate.max(1) as f64));
+    let mut started = 0;
+    while tokio::time::Instant::now() < until {
+        ticks.tick().await;
+        if let Ok(connecting) = endpoint.connect_with(config.clone(), relay, &server_name) {
+            started += 1;
+            // Held, not dropped: a dropped handshake would be closed.
+            tokio::spawn(async move {
+                let _ = connecting.await;
+            });
+        }
+    }
+    Ok(started)
+}
+
+/// The second, counted from the drain's, from which every device has a
+/// session and none is lost again to the timeline's end: when the step
+/// is whole again; `None` if it is not by then. A session that died
+/// counts until its device finds out, when it is lost.
+fn whole_from(timeline: &BTreeMap<u64, [u64; 7]>, drain: u64, devices: u64) -> Option<i64> {
+    let mut last_bad = None;
+    let mut cut_before = None;
+    for (second, line) in timeline.range(drain.saturating_sub(1)..) {
+        let lost = cut_before.is_some_and(|before| line[6] > before);
+        cut_before = Some(line[6]);
+        if *second >= drain && (lost || line[0] + line[1] < devices) {
+            last_bad = Some(*second);
+        }
+    }
+    let last = *timeline.keys().next_back()?;
+    match last_bad {
+        None => Some(0),
+        Some(bad) if bad == last => None,
+        Some(bad) => timeline
+            .range(bad + 1..)
+            .next()
+            .map(|(second, _)| *second as i64 - drain as i64),
+    }
+}
 
 /// The name relay `at` is reached by, as its certificate names it.
 fn relay_host(at: usize) -> String {
@@ -542,6 +746,18 @@ impl Fleet {
         });
     }
 
+    /// Moves every endpoint to a new socket, as a NAT that starts again
+    /// gives each device a new address: its sessions go on from there.
+    fn rebind(&self) -> Result<(), Failure> {
+        for endpoint in &self.endpoints {
+            endpoint.rebind(crate::socket_on(
+                ([0, 0, 0, 0], 0).into(),
+                self.plan.buffer,
+            )?)?;
+        }
+        Ok(())
+    }
+
     /// How many devices are away from their first relay.
     fn away(&self) -> u64 {
         (0..self.plan.count)
@@ -685,6 +901,12 @@ pub fn fleet_host(control: SocketAddr, threads: usize) -> Result<(), Failure> {
                     let fleet = fleet.as_ref().ok_or("count before fleet")?;
                     writeln!(reply, "{}", fleet.count_line())?;
                 }
+                "rebind" => {
+                    let fleet = fleet.as_ref().ok_or("rebind before fleet")?;
+                    let _guard = runtime.enter();
+                    fleet.rebind()?;
+                    writeln!(reply, "OK")?;
+                }
                 "home" => {
                     let fleet = fleet.as_ref().ok_or("home before fleet")?;
                     let _guard = runtime.enter();
@@ -787,6 +1009,9 @@ struct Leg {
     /// failed.
     lost: AtomicU64,
     failed_tries: AtomicU64,
+    /// New sessions that ended before the server took the device's voice
+    /// on them, each followed by another try.
+    ended_early: AtomicU64,
 }
 
 /// A step's calls.
@@ -1031,7 +1256,13 @@ async fn call_device(book: Arc<Book>, index: usize, way: CallWay) {
                 leg.at.store(0, Ordering::Relaxed);
                 hear(book.clone(), index, new.clone(), generation);
                 let Some(alias) = offer(&book, index, &new, count).await else {
-                    return;
+                    if book.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // The new session ended first: as any lost session.
+                    leg.ended_early.fetch_add(1, Ordering::Relaxed);
+                    (session, at) = (new, to);
+                    continue;
                 };
                 *via.lock().unwrap() = Some((new.clone(), alias));
                 leg.switched.store(unix_ms(), Ordering::Relaxed);
@@ -1245,6 +1476,12 @@ pub struct DrainPlan {
     pub concurrency: usize,
     pub sockets: usize,
     pub buffer: usize,
+    /// What goes wrong in each step, and when (`mean_acts`).
+    pub mean: Mean,
+    pub mean_at: Duration,
+    pub mean_down: Duration,
+    /// The silent handshakes a second (`Mean::SilentB`).
+    pub mean_rate: u64,
 }
 
 /// A fleet on another load, over its control port.
@@ -1334,6 +1571,17 @@ impl Loads {
             }
         }
         Ok(total)
+    }
+
+    fn rebind(&self) -> Result<(), Failure> {
+        self.own.rebind()?;
+        for remote in &self.remotes {
+            let answer = remote.lock().map_err(|_| "a fleet's lock")?.ask("rebind")?;
+            if answer != "OK" {
+                return Err(format!("a fleet answered {answer:?} to rebind").into());
+            }
+        }
+        Ok(())
     }
 
     fn send_home(&self, pace: u64) -> Result<(), Failure> {
@@ -1448,13 +1696,11 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         host.file("location.der", &leaf.certificate)?;
         host.file("location.key", &leaf.key)?;
     }
-    let ready = hosts.ask(
-        2,
-        &format!(
-            "start-location --cert {{dir}}/location.der --key {{dir}}/location.key --lookup-listen {}",
-            plan.lookup
-        ),
-    )?;
+    let location_start = format!(
+        "start-location --cert {{dir}}/location.der --key {{dir}}/location.key --lookup-listen {}",
+        plan.lookup
+    );
+    let ready = hosts.ask(2, &location_start)?;
     eprintln!("progress: location server {ready}");
     let relay_start = |at: usize| -> String {
         let other = 1 - at;
@@ -1580,7 +1826,7 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         server_leaf.certificate.clone(),
         server_leaf.private_key(),
     )?;
-    let server = CallServer::up(
+    let mut server = CallServer::up(
         plan.servers,
         plan.relays[1],
         plan.cores,
@@ -1595,12 +1841,31 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
     let mut first_step = true;
     for (step, calls) in plan.calls.iter().copied().enumerate() {
         if !first_step {
-            // A again, and the devices whose first relay it is back there.
-            let ready = hosts.ask(0, &relay_start(0))?;
-            if !ready.starts_with("READY") {
-                return Err(format!("relay c1 answered {ready:?} on its restart").into());
+            // A again if it is down, and the devices whose first relay it
+            // is back there.
+            if hosts.sample(0).is_none() {
+                let ready = hosts.ask(0, &relay_start(0))?;
+                if !ready.starts_with("READY") {
+                    return Err(format!("relay c1 answered {ready:?} on its restart").into());
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            // The call server again if its relay went down.
+            if server
+                .sessions
+                .iter()
+                .any(|session| session.connection().close_reason().is_some())
+            {
+                server = CallServer::up(
+                    plan.servers,
+                    plan.relays[1],
+                    plan.cores,
+                    &server_config,
+                    plan.buffer,
+                )
+                .await?;
+                eprintln!("progress: call server connected again");
+            }
             let home_started = Instant::now();
             loads.send_home(plan.home_pace)?;
             wait_for(&loads, "back home", |count| count[8] == 0).await?;
@@ -1669,13 +1934,80 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         track_calls(&book, plan.steady, &mut calls_where).await;
 
         let drain = unix_ms();
-        let answer = hosts.ask(0, "drain")?;
-        if answer != "DRAINING" {
-            return Err(format!("relay c1 answered {answer:?} to drain").into());
-        }
-        eprintln!("progress: c1 draining");
-        let drain_limit = Instant::now() + Duration::from_secs(plan.within + 300);
+        let begun = Instant::now();
+        let counted_before = loads.count()?;
+        let mut acts = mean_acts(plan.mean, plan.mean_at, plan.mean_down)
+            .into_iter()
+            .peekable();
+        let mut done = Vec::new();
+        let mut last_act = Duration::ZERO;
+        // A mean thing is watched until a session dead since its last act
+        // has been found out and its device has come back.
+        let watch = rule.idle + rule.window_max + Duration::from_secs(30);
+        let drain_limit =
+            Instant::now() + Duration::from_secs(plan.within + 300) + plan.mean_at + plan.mean_down;
         loop {
+            while let Some((when, act)) = acts.peek().copied() {
+                if begun.elapsed() < when {
+                    break;
+                }
+                acts.next();
+                if act == Act::Rebind {
+                    loads.rebind()?;
+                    for endpoint in &call_endpoints {
+                        endpoint
+                            .rebind(crate::socket_on(([0, 0, 0, 0], 0).into(), plan.buffer)?)?;
+                    }
+                    last_act = begun.elapsed();
+                    done.push(format!("{:.1}:rebind-devices", last_act.as_secs_f64()));
+                    eprintln!(
+                        "progress: devices on new sockets at {:.1} s",
+                        last_act.as_secs_f64()
+                    );
+                    continue;
+                }
+                if let Act::Silent(at) = act {
+                    let leaf = issuer.client("silent").map_err(|error| error.to_string())?;
+                    let config = moqt_quic::device_client_config(
+                        roots.clone(),
+                        transport(4, 4, SILENT_GIVEN_UP, None)?,
+                        leaf.certificate.clone(),
+                        leaf.private_key(),
+                    )?;
+                    let (relay, rate, lasting) = (plan.relays[at], plan.mean_rate, plan.mean_down);
+                    tokio::spawn(async move {
+                        match silent_handshakes(relay, relay_host(at), config, rate, lasting).await
+                        {
+                            Ok(started) => {
+                                eprintln!("progress: {started} silent handshakes started")
+                            }
+                            Err(error) => eprintln!("progress: silent handshakes: {error}"),
+                        }
+                    });
+                    last_act = begun.elapsed();
+                    done.push(format!(
+                        "{:.1}:silent-{}",
+                        last_act.as_secs_f64(),
+                        RELAY_NAMES[at]
+                    ));
+                    continue;
+                }
+                let (host, command, wanted, verb) = match act {
+                    Act::Drain => (0, "drain".to_string(), "DRAINING", "drain"),
+                    Act::Rebind | Act::Silent(_) => unreachable!("done above"),
+                    Act::Kill(host) => (host, "stop".to_string(), "STOPPED", "kill"),
+                    Act::Start(2) => (2, location_start.clone(), "READY", "start"),
+                    Act::Start(host) => (host, relay_start(host), "READY", "start"),
+                };
+                let answer = hosts.ask(host, &command)?;
+                if !answer.starts_with(wanted) {
+                    return Err(format!("host {host} answered {answer:?} to {verb}").into());
+                }
+                let name = [RELAY_NAMES[0], RELAY_NAMES[1], LOCATION_NAME][host];
+                last_act = begun.elapsed();
+                done.push(format!("{:.1}:{verb}-{name}", last_act.as_secs_f64()));
+                eprintln!("progress: {verb} {name} at {:.1} s", last_act.as_secs_f64());
+            }
             calls_where.insert(unix_ms() / 1000, legs_where(&book));
             let running = hosts
                 .samples
@@ -1683,7 +2015,12 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
                 .ok()
                 .and_then(|samples| samples.last().map(|(_, sample)| sample[0].is_some()))
                 .unwrap_or(true);
-            if !running || Instant::now() > drain_limit {
+            let over = Instant::now() > drain_limit + watch;
+            let finished = match plan.mean {
+                Mean::Drain => !running,
+                _ => acts.peek().is_none() && begun.elapsed() >= last_act + watch,
+            };
+            if finished || over {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1706,6 +2043,25 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
         };
         report_step(calls, &book, &times, &said, &calls_where);
         let timeline = loads.timeline()?;
+        if plan.mean != Mean::Drain {
+            let counted = loads.count()?;
+            let more = |at: usize| counted[at] - counted_before[at].min(counted[at]);
+            println!(
+                "MEAN calls={calls} case={} at_s={} down_s={} acts={} whole_from_s={} \
+                 cut={} tries={} failed={} at_a_end={} at_b_end={}",
+                plan.mean.name(),
+                plan.mean_at.as_secs(),
+                plan.mean_down.as_secs(),
+                done.join(","),
+                whole_from(&timeline, drain / 1000, plan.devices as u64)
+                    .map_or("-".to_string(), |second| second.to_string()),
+                more(6),
+                more(2),
+                more(3),
+                counted[0],
+                counted[1],
+            );
+        }
         let samples = hosts
             .samples
             .lock()
@@ -1863,13 +2219,14 @@ fn report_step(
             let line = format!(
                 "LEG calls={calls} leg={index} up_sent={sent_up} up_lost={lost_up} down_sent={sent_down} \
                  down_lost={lost_down} gap_ms={gap} goaway={} switched={} heard_new={} closed_old={} \
-                 lost_sessions={} failed_tries={} at={}",
+                 lost_sessions={} failed_tries={} ended_early={} at={}",
                 ms_or_dash(goaway),
                 ms_or_dash(switched),
                 ms_or_dash(leg.heard_new.load(Ordering::Relaxed)),
                 ms_or_dash(closed),
                 leg.lost.load(Ordering::Relaxed),
                 leg.failed_tries.load(Ordering::Relaxed),
+                leg.ended_early.load(Ordering::Relaxed),
                 leg.at.load(Ordering::Relaxed),
             );
             // Unmoved legs first, then by what they lost.
@@ -1989,16 +2346,17 @@ fn report_timeline(
                         .map(|cpu| format!("{:.2}", (s1.cpus[cpu].0 - s0.cpus[cpu].0) / seconds))
                         .collect();
                     format!(
-                        "{:.2} busy={} mem_mb={} drops={}",
+                        "{:.2} busy={} mem_mb={} drops={} waiting={}",
                         (s1.cpu - s0.cpu) / seconds,
                         busy.join(","),
                         s1.memory / 1_000_000,
-                        s1.drops
+                        s1.drops,
+                        s1.waiting
                     )
                 }
-                _ => "- busy=- mem_mb=- drops=-".to_string(),
+                _ => "- busy=- mem_mb=- drops=- waiting=-".to_string(),
             },
-            _ => "- busy=- mem_mb=- drops=-".to_string(),
+            _ => "- busy=- mem_mb=- drops=- waiting=-".to_string(),
         }
     };
     let first = times.drain / 1000 - BEFORE_DRAIN;
@@ -2148,6 +2506,94 @@ mod tests {
         assert_eq!(by_second, BTreeMap::from([(1, 5), (2, 1)]));
         // A frame not yet sent is not lost.
         assert_eq!(losses(&heard, 40, 1_000, &mut BTreeMap::new()), (0, 0));
+    }
+
+    #[test]
+    fn each_mean_thing_kills_and_starts_its_host_in_order() {
+        let (at, down) = (Duration::from_secs(2), Duration::from_secs(10));
+        let s = Duration::from_secs;
+        assert_eq!(mean_acts(Mean::Drain, at, down), vec![(s(0), Act::Drain)]);
+        assert_eq!(
+            mean_acts(Mean::KillA, at, down),
+            vec![(s(0), Act::Drain), (s(2), Act::Kill(0))]
+        );
+        assert_eq!(
+            mean_acts(Mean::KillB, at, down),
+            vec![
+                (s(0), Act::Drain),
+                (s(2), Act::Kill(1)),
+                (s(12), Act::Start(1))
+            ]
+        );
+        assert_eq!(
+            mean_acts(Mean::KillLocation, at, down),
+            vec![
+                (s(0), Act::Drain),
+                (s(2), Act::Kill(2)),
+                (s(12), Act::Start(2))
+            ]
+        );
+        assert_eq!(
+            mean_acts(Mean::BothDown, at, down),
+            vec![
+                (s(0), Act::Kill(0)),
+                (s(0), Act::Kill(1)),
+                (s(10), Act::Start(0)),
+                (s(10), Act::Start(1))
+            ],
+            "both at the drain's time, whatever `at`"
+        );
+        assert_eq!(
+            mean_acts(Mean::NatReboot, at, down),
+            vec![(s(2), Act::Rebind)],
+            "no drain"
+        );
+        assert_eq!(
+            mean_acts(Mean::SilentB, at, down),
+            vec![(s(0), Act::Drain), (s(2), Act::Silent(1))],
+            "the handshakes last `down`"
+        );
+        for word in [
+            "drain",
+            "kill-a",
+            "kill-b",
+            "kill-location",
+            "both-down",
+            "nat-reboot",
+            "silent-b",
+        ] {
+            assert_eq!(Mean::parse(word).unwrap().name(), word);
+        }
+        assert!(Mean::parse("kill-c").is_err());
+    }
+
+    #[test]
+    fn a_step_is_whole_once_every_device_has_a_session_and_none_is_lost_again() {
+        // Second, at A, at B, then cut; 10 devices, the drain at 100.
+        let timeline = |points: &[(u64, u64, u64, u64)]| -> BTreeMap<u64, [u64; 7]> {
+            points
+                .iter()
+                .map(|(second, a, b, cut)| (*second, [*a, *b, 0, 0, 0, 0, *cut]))
+                .collect()
+        };
+        // Sessions dead since 101 still count until their idle time runs
+        // out at 104: lost there, back at 106.
+        let crash = timeline(&[
+            (99, 10, 0, 0),
+            (100, 10, 0, 0),
+            (101, 10, 0, 0),
+            (104, 4, 0, 6),
+            (105, 4, 3, 6),
+            (106, 4, 6, 6),
+            (107, 4, 6, 6),
+        ]);
+        assert_eq!(whole_from(&crash, 100, 10), Some(6));
+        // Every device there, but one lost in the last second.
+        let late = timeline(&[(100, 10, 0, 0), (101, 0, 10, 0), (102, 0, 10, 1)]);
+        assert_eq!(whole_from(&late, 100, 10), None);
+        // Nothing lost: whole from the drain on.
+        let calm = timeline(&[(99, 10, 0, 0), (100, 5, 5, 0), (101, 0, 10, 0)]);
+        assert_eq!(whole_from(&calm, 100, 10), Some(0));
     }
 
     #[test]
