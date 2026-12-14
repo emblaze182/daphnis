@@ -121,6 +121,50 @@ impl CheckingRelay {
             .map_err(|error| error.to_string())
     }
 
+    /// The code the relay closes a session with that it refuses. The
+    /// relay answers SETUP and closes right after, so the close can come
+    /// before the answer is read and the session never starts here: that
+    /// is a race, the code is not.
+    async fn refusal(&self, config: ClientConfig, mut options: Vec<moqt::SetupOption>) -> u64 {
+        let connection = self
+            .endpoint
+            .connect_with(config, self.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        options.push(implementation_option());
+        // Kept until the relay has closed the connection.
+        let _started = within(Session::start(connection.clone(), Role::Client, options)).await;
+        match within(connection.closed()).await {
+            ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+            other => panic!("closed otherwise: {other}"),
+        }
+    }
+
+    /// A certificate of `role` named `name` from the relay's issuer.
+    fn server_identity(&self, role: ServerRole, name: &str) -> ClientConfig {
+        let leaf = self.issuer.server_role(role, name, "localhost").unwrap();
+        let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
+        server_client_config(
+            self.roots(),
+            limits,
+            leaf.certificate.clone(),
+            leaf.private_key(),
+        )
+        .unwrap()
+    }
+
+    /// No certificate.
+    fn no_identity(&self) -> ClientConfig {
+        let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
+        client_config(self.roots(), limits).unwrap()
+    }
+
+    /// A device's certificate for `device` from the relay's issuer.
+    fn device_identity(&self, device: &str) -> ClientConfig {
+        self.device_config(&self.issuer.client(device).unwrap())
+    }
+
     /// A server's session, with a certificate of `role` named `name` from
     /// the relay's issuer, and these SETUP options.
     async fn server(
@@ -129,45 +173,25 @@ impl CheckingRelay {
         name: &str,
         options: Vec<moqt::SetupOption>,
     ) -> Session {
-        let leaf = self.issuer.server_role(role, name, "localhost").unwrap();
-        let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
-        let config = server_client_config(
-            self.roots(),
-            limits,
-            leaf.certificate.clone(),
-            leaf.private_key(),
-        )
-        .unwrap();
-        self.session_with(config, options).await.unwrap()
-    }
-
-    /// A session without a certificate.
-    async fn plain(&self, options: Vec<moqt::SetupOption>) -> Session {
-        let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
-        let config = client_config(self.roots(), limits).unwrap();
+        let config = self.server_identity(role, name);
         self.session_with(config, options).await.unwrap()
     }
 
     /// A device with a certificate for `device` from the relay's issuer,
     /// sending only its connect count in SETUP.
     async fn device(&self, device: &str, connect_count: u64) -> Session {
-        let leaf = self.issuer.client(device).unwrap();
-        let options = vec![moqt::KeyValue::Int(
-            moqt_location::CONNECT_COUNT_OPTION,
-            connect_count,
-        )];
-        self.session_with(self.device_config(&leaf), options)
+        self.session_with(self.device_identity(device), counted(connect_count))
             .await
             .unwrap()
     }
 }
 
-/// The code the relay closed the session with, once it has.
-async fn closed_with(session: &Session) -> u64 {
-    match within(session.connection().closed()).await {
-        ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
-        other => panic!("closed otherwise: {other}"),
-    }
+/// SETUP options with only a connect count.
+fn counted(connect_count: u64) -> Vec<moqt::SetupOption> {
+    vec![moqt::KeyValue::Int(
+        moqt_location::CONNECT_COUNT_OPTION,
+        connect_count,
+    )]
 }
 
 fn checking_relay() -> CheckingRelay {
@@ -285,15 +309,23 @@ async fn a_certificate_from_another_issuer_fails_the_handshake() {
 async fn a_session_without_a_certificate_is_refused() {
     run(async {
         let relay = checking_relay();
-        let pretending = relay.plain(device_options(b"xx/acme/4711", 1)).await;
-        assert_eq!(closed_with(&pretending).await, session_error::UNAUTHORIZED);
+        let pretending = device_options(b"xx/acme/4711", 1);
+        assert_eq!(
+            relay.refusal(relay.no_identity(), pretending).await,
+            session_error::UNAUTHORIZED
+        );
         let stats = relay.relay.stats();
         assert_eq!((stats.devices_refused, stats.located), (1, 0));
         // Servers carry certificates too: none, no session.
-        let unnamed = relay.plain(Vec::new()).await;
-        assert_eq!(closed_with(&unnamed).await, session_error::UNAUTHORIZED);
-        let pretending = relay.plain(moqt_location::relay_options(b"l3", 1)).await;
-        assert_eq!(closed_with(&pretending).await, session_error::UNAUTHORIZED);
+        assert_eq!(
+            relay.refusal(relay.no_identity(), Vec::new()).await,
+            session_error::UNAUTHORIZED
+        );
+        let pretending = moqt_location::relay_options(b"l3", 1);
+        assert_eq!(
+            relay.refusal(relay.no_identity(), pretending).await,
+            session_error::UNAUTHORIZED
+        );
         assert_eq!(relay.relay.stats().devices_refused, 3);
     })
     .await;
@@ -318,19 +350,18 @@ async fn servers_are_let_in_by_the_role_in_their_certificate() {
         let issuer = relay.server(ServerRole::Enroll, "e1", Vec::new()).await;
         assert!(stays(&issuer).await);
         // A location server has nothing to do at a relay.
-        let location = relay
-            .server(ServerRole::LocationServer, "ls1", Vec::new())
-            .await;
-        assert_eq!(closed_with(&location).await, session_error::UNAUTHORIZED);
+        let location = relay.server_identity(ServerRole::LocationServer, "ls1");
+        assert_eq!(
+            relay.refusal(location, Vec::new()).await,
+            session_error::UNAUTHORIZED
+        );
         // A server is no device.
-        let pretending = relay
-            .server(
-                ServerRole::CallServer,
-                "s2",
-                device_options(b"xx/acme/4711", 1),
-            )
-            .await;
-        assert_eq!(closed_with(&pretending).await, session_error::UNAUTHORIZED);
+        let server = relay.server_identity(ServerRole::CallServer, "s2");
+        let pretending = device_options(b"xx/acme/4711", 1);
+        assert_eq!(
+            relay.refusal(server, pretending).await,
+            session_error::UNAUTHORIZED
+        );
     })
     .await;
 }
@@ -343,30 +374,33 @@ async fn a_relay_links_up_only_with_a_relay_certificate_of_its_name() {
         let linked = relay.server(ServerRole::Relay, "l3", below(b"l3")).await;
         assert!(stays(&linked).await);
         // Its relay entry comes with its feed, which it would serve.
-        let other_name = relay.server(ServerRole::Relay, "l3", below(b"l4")).await;
-        assert_eq!(closed_with(&other_name).await, session_error::UNAUTHORIZED);
-        let wrong_role = relay
-            .server(ServerRole::CoreRelay, "l4", below(b"l4"))
-            .await;
-        assert_eq!(closed_with(&wrong_role).await, session_error::UNAUTHORIZED);
+        let l3 = relay.server_identity(ServerRole::Relay, "l3");
+        assert_eq!(
+            relay.refusal(l3, below(b"l4")).await,
+            session_error::UNAUTHORIZED
+        );
+        let wrong_role = relay.server_identity(ServerRole::CoreRelay, "l4");
+        assert_eq!(
+            relay.refusal(wrong_role, below(b"l4")).await,
+            session_error::UNAUTHORIZED
+        );
         // A device with a valid certificate is no relay, and no peer.
-        let leaf = relay.issuer.client("xx/acme/4711").unwrap();
         let mut options = below(b"l5");
         options.extend(device_options(b"xx/acme/4711", 1));
-        let device = relay
-            .session_with(relay.device_config(&leaf), options)
-            .await
-            .unwrap();
-        assert_eq!(closed_with(&device).await, session_error::UNAUTHORIZED);
+        let device = relay.device_identity("xx/acme/4711");
+        assert_eq!(
+            relay.refusal(device, options).await,
+            session_error::UNAUTHORIZED
+        );
         let peer = vec![moqt::KeyValue::Bytes(
             moqt_location::PEER_OPTION,
             b"c9".to_vec(),
         )];
-        let device = relay
-            .session_with(relay.device_config(&leaf), peer)
-            .await
-            .unwrap();
-        assert_eq!(closed_with(&device).await, session_error::UNAUTHORIZED);
+        let device = relay.device_identity("xx/acme/4711");
+        assert_eq!(
+            relay.refusal(device, peer).await,
+            session_error::UNAUTHORIZED
+        );
     })
     .await;
 }
@@ -383,13 +417,22 @@ async fn only_a_core_relay_of_that_name_is_a_peer() {
         };
         let core = relay.server(ServerRole::CoreRelay, "c2", peer(b"c2")).await;
         assert!(stays(&core).await);
-        let other_name = relay.server(ServerRole::CoreRelay, "c2", peer(b"c3")).await;
-        assert_eq!(closed_with(&other_name).await, session_error::UNAUTHORIZED);
-        let local = relay.server(ServerRole::Relay, "l3", peer(b"l3")).await;
-        assert_eq!(closed_with(&local).await, session_error::UNAUTHORIZED);
+        let c2 = relay.server_identity(ServerRole::CoreRelay, "c2");
+        assert_eq!(
+            relay.refusal(c2, peer(b"c3")).await,
+            session_error::UNAUTHORIZED
+        );
+        let local = relay.server_identity(ServerRole::Relay, "l3");
+        assert_eq!(
+            relay.refusal(local, peer(b"l3")).await,
+            session_error::UNAUTHORIZED
+        );
         // A core relay connecting without saying it is a peer is refused.
-        let unsaid = relay.server(ServerRole::CoreRelay, "c4", Vec::new()).await;
-        assert_eq!(closed_with(&unsaid).await, session_error::UNAUTHORIZED);
+        let c4 = relay.server_identity(ServerRole::CoreRelay, "c4");
+        assert_eq!(
+            relay.refusal(c4, Vec::new()).await,
+            session_error::UNAUTHORIZED
+        );
     })
     .await;
 }
@@ -400,11 +443,8 @@ async fn a_name_other_than_the_certificates_is_refused() {
         let relay = checking_relay();
         let leaf = relay.issuer.client("xx/acme/4711").unwrap();
         let options = device_options(b"xx/acme/4712", 1);
-        let session = relay
-            .session_with(relay.device_config(&leaf), options)
-            .await
-            .unwrap();
-        assert_eq!(closed_with(&session).await, session_error::UNAUTHORIZED);
+        let refused = relay.refusal(relay.device_config(&leaf), options).await;
+        assert_eq!(refused, session_error::UNAUTHORIZED);
         // The same name as the certificate is fine.
         let options = device_options(b"xx/acme/4711", 2);
         let session = relay
@@ -421,12 +461,11 @@ async fn a_name_other_than_the_certificates_is_refused() {
 async fn a_device_without_a_connect_count_is_refused() {
     run(async {
         let relay = checking_relay();
-        let leaf = relay.issuer.client("xx/acme/4711").unwrap();
-        let session = relay
-            .session_with(relay.device_config(&leaf), Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(closed_with(&session).await, session_error::UNAUTHORIZED);
+        let device = relay.device_identity("xx/acme/4711");
+        assert_eq!(
+            relay.refusal(device, Vec::new()).await,
+            session_error::UNAUTHORIZED
+        );
     })
     .await;
 }
@@ -521,8 +560,11 @@ async fn a_verified_device_is_refused_outside_its_namespace() {
 async fn a_device_whose_name_is_no_namespace_is_refused() {
     run(async {
         let relay = checking_relay();
-        let device = relay.device("xx//4711", 1).await;
-        assert_eq!(closed_with(&device).await, session_error::UNAUTHORIZED);
+        let device = relay.device_identity("xx//4711");
+        assert_eq!(
+            relay.refusal(device, counted(1)).await,
+            session_error::UNAUTHORIZED
+        );
         assert_eq!(relay.relay.stats().located, 0);
     })
     .await;
@@ -715,8 +757,11 @@ async fn an_older_connect_of_a_connected_device_is_refused() {
         let relay = checking_relay();
         let newer = relay.device("xx/acme/4711", 5).await;
         until(|| relay.relay.stats().devices_verified == 1).await;
-        let older = relay.device("xx/acme/4711", 4).await;
-        assert_eq!(closed_with(&older).await, session_error::UNAUTHORIZED);
+        let older = relay.device_identity("xx/acme/4711");
+        assert_eq!(
+            relay.refusal(older, counted(4)).await,
+            session_error::UNAUTHORIZED
+        );
         assert!(closed_within(&newer, Duration::from_millis(100))
             .await
             .is_none());
