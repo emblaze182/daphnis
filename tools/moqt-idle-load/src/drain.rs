@@ -140,10 +140,16 @@ pub enum Mean {
     /// handshakes a second for `--mean-down` s, none ever finished, as a
     /// flood that holds the places for handshakes in progress.
     SilentB,
+    /// No drain: `--mean-at` s in, the network between A and B is cut,
+    /// every packet between their addresses lost, and joined again
+    /// `--mean-down` s later. Each relay's host routes the other's address
+    /// nowhere, so each relay needs an address of its own: not on
+    /// loopback.
+    CutCores,
 }
 
 impl Mean {
-    const ALL: [Mean; 7] = [
+    const ALL: [Mean; 8] = [
         Mean::Drain,
         Mean::KillA,
         Mean::KillB,
@@ -151,6 +157,7 @@ impl Mean {
         Mean::BothDown,
         Mean::NatReboot,
         Mean::SilentB,
+        Mean::CutCores,
     ];
 
     pub fn parse(word: &str) -> Result<Mean, Failure> {
@@ -169,6 +176,7 @@ impl Mean {
             Mean::BothDown => "both-down",
             Mean::NatReboot => "nat-reboot",
             Mean::SilentB => "silent-b",
+            Mean::CutCores => "cut-cores",
         }
     }
 }
@@ -186,6 +194,10 @@ enum Act {
     Rebind,
     /// Silent handshakes at the relay, `--mean-down` s long.
     Silent(usize),
+    /// The network between A and B cut.
+    Cut,
+    /// And joined again.
+    Join,
 }
 
 /// A step's acts, each with its time from the step's drain.
@@ -212,6 +224,7 @@ fn mean_acts(mean: Mean, at: Duration, down: Duration) -> Vec<(Duration, Act)> {
         ],
         Mean::NatReboot => vec![(at, Act::Rebind)],
         Mean::SilentB => vec![(now, Act::Drain), (at, Act::Silent(1))],
+        Mean::CutCores => vec![(at, Act::Cut), (at + down, Act::Join)],
     }
 }
 
@@ -1665,6 +1678,9 @@ struct StepTimes {
 
 /// Runs the whole measurement as the conductor.
 pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
+    if plan.mean == Mean::CutCores && plan.relays[0].ip() == plan.relays[1].ip() {
+        return Err("cut-cores needs each relay on an address of its own".into());
+    }
     let issuer =
         Arc::new(device_auth::pki::Issuer::new(ISSUER).map_err(|error| error.to_string())?);
     let role = |role, name: &str| {
@@ -1966,6 +1982,30 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
                     );
                     continue;
                 }
+                if let Act::Cut | Act::Join = act {
+                    // Each side routes the other's address nowhere, so
+                    // neither sends the other anything.
+                    let (command, wanted, verb) = match act {
+                        Act::Cut => ("cut", "CUT", "cut"),
+                        _ => ("join", "JOINED", "join"),
+                    };
+                    for (host, other) in [(0, 1), (1, 0)] {
+                        let line = format!("{command} {}", plan.relays[other].ip());
+                        let answer = hosts.ask(host, &line)?;
+                        if !answer.starts_with(wanted) {
+                            return Err(
+                                format!("host {host} answered {answer:?} to {command}").into()
+                            );
+                        }
+                    }
+                    last_act = begun.elapsed();
+                    done.push(format!("{:.1}:{verb}-cores", last_act.as_secs_f64()));
+                    eprintln!(
+                        "progress: {verb} between the cores at {:.1} s",
+                        last_act.as_secs_f64()
+                    );
+                    continue;
+                }
                 if let Act::Silent(at) = act {
                     let leaf = issuer.client("silent").map_err(|error| error.to_string())?;
                     let config = moqt_quic::device_client_config(
@@ -1994,7 +2034,9 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
                 }
                 let (host, command, wanted, verb) = match act {
                     Act::Drain => (0, "drain".to_string(), "DRAINING", "drain"),
-                    Act::Rebind | Act::Silent(_) => unreachable!("done above"),
+                    Act::Rebind | Act::Silent(_) | Act::Cut | Act::Join => {
+                        unreachable!("done above")
+                    }
                     Act::Kill(host) => (host, "stop".to_string(), "STOPPED", "kill"),
                     Act::Start(2) => (2, location_start.clone(), "READY", "start"),
                     Act::Start(host) => (host, relay_start(host), "READY", "start"),
@@ -2553,6 +2595,11 @@ mod tests {
             vec![(s(0), Act::Drain), (s(2), Act::Silent(1))],
             "the handshakes last `down`"
         );
+        assert_eq!(
+            mean_acts(Mean::CutCores, at, down),
+            vec![(s(2), Act::Cut), (s(12), Act::Join)],
+            "no drain"
+        );
         for word in [
             "drain",
             "kill-a",
@@ -2561,6 +2608,7 @@ mod tests {
             "both-down",
             "nat-reboot",
             "silent-b",
+            "cut-cores",
         ] {
             assert_eq!(Mean::parse(word).unwrap().name(), word);
         }

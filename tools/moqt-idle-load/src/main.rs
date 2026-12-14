@@ -64,7 +64,7 @@
 //!                    [--devices N] [--calls N,N,...] [--steady S] [--after S]
 //!                    [--pace N] [--within S] [--home-pace N] [--servers N]
 //!                    [--signal 0|1]
-//!                    [--mean drain|kill-a|kill-b|kill-location|both-down|nat-reboot|silent-b]
+//!                    [--mean drain|kill-a|kill-b|kill-location|both-down|nat-reboot|silent-b|cut-cores]
 //!                    [--mean-at S] [--mean-down S] [--mean-rate N] and the
 //!                    options above
 

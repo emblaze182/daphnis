@@ -63,6 +63,14 @@
 #                  the relay's own)
 #   RELAY_HANDSHAKES_PER_SECOND  the relays' new connections a second on
 #                  each core (default: the relay's own)
+#   MEANS          what goes wrong, case after case on the same servers,
+#                  each a run of the conductor of its own: the drain tool's
+#                  --mean, with :SECONDS for its own --mean-down, such as
+#                  "kill-a kill-b cut-cores:45" (default: drain, the plain
+#                  run). cut-cores routes each relay's address nowhere on
+#                  the other's server for --mean-down seconds.
+#   MEAN_AT, MEAN_DOWN, MEAN_RATE  the cases' --mean-at, --mean-down and
+#                  --mean-rate (default: the tool's own, 5, 30 and 400)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -96,6 +104,10 @@ WINDOW_RESET_AFTER=${WINDOW_RESET_AFTER:-60}
 HANDSHAKE_LIMIT_MS=${HANDSHAKE_LIMIT_MS:-10000}
 RELAY_HANDSHAKES=${RELAY_HANDSHAKES:-0}
 RELAY_HANDSHAKES_PER_SECOND=${RELAY_HANDSHAKES_PER_SECOND:-0}
+MEANS=${MEANS:-drain}
+MEAN_AT=${MEAN_AT:-5}
+MEAN_DOWN=${MEAN_DOWN:-30}
+MEAN_RATE=${MEAN_RATE:-400}
 
 A_IP=10.77.0.11
 B_IP=10.77.0.12
@@ -162,9 +174,13 @@ fleet_script() { # ip
   prologue
   cat <<EOF
 BIN=/bench/target/release/moqt-idle-load
-step "fleet starting"
-\$BIN --part fleet --control $1:$CONTROL_PORT 2> >(while read -r line; do step "\$line"; done)
-step "fleet ended with status \$?"
+# Started again after each run of the conductor, which ends it.
+while :; do
+  step "fleet starting"
+  \$BIN --part fleet --control $1:$CONTROL_PORT 2> >(while read -r line; do step "\$line"; done)
+  step "fleet ended with status \$?"
+  sleep 1
+done
 EOF
 }
 
@@ -176,19 +192,23 @@ conductor_script() {
   cat <<EOF
 set +x
 BIN=/bench/target/release/moqt-idle-load
-for target in $A_IP $B_IP $L_IP ${fleet_ips[*]}; do
-  for attempt in \$(seq 480); do
-    timeout 1 bash -c "</dev/tcp/\$target/$CONTROL_PORT" 2>/dev/null && break
-    [ \$attempt = 480 ] && fail "no host on \$target:$CONTROL_PORT within 40 minutes"
-    sleep 5
+wait_hosts() {
+  for target in $A_IP $B_IP $L_IP ${fleet_ips[*]}; do
+    for attempt in \$(seq 480); do
+      timeout 1 bash -c "</dev/tcp/\$target/$CONTROL_PORT" 2>/dev/null && break
+      [ \$attempt = 480 ] && fail "no host on \$target:$CONTROL_PORT within 40 minutes"
+      sleep 5
+    done
   done
-done
+}
+wait_hosts
 step "all hosts reached"
 {
   echo "RELAY TYPE: $RELAY_TYPE, $RELAY_CPUS CPUs online, --cores $CORES"
   echo "LOCATION TYPE: $LOCATION_TYPE; LOAD TYPE: $LOAD_TYPE; FLEETS: $FLEETS of $FLEET_TYPE"
   echo "DEVICES: $DEVICES; CALLS: $CALLS; STEADY: $STEADY; AFTER: $AFTER; PACE: $PACE; WITHIN: $WITHIN"
   echo "KEEPALIVE: $KEEPALIVE; IDLE: $IDLE; SIGNAL: $SIGNAL; SERVERS: $SERVERS; RATE: $RATE"
+  echo "MEANS: $MEANS; MEAN_AT: $MEAN_AT; MEAN_DOWN: $MEAN_DOWN; MEAN_RATE: $MEAN_RATE"
   echo "KERNEL: \$(uname -r)"
   lscpu | grep -E 'Model name|^CPU\\(s\\)'
   grep MemTotal /proc/meminfo
@@ -209,7 +229,20 @@ print_part() {
   } > /dev/console
   printed=\$last
 }
-timeout $(((MAX_MINUTES - 15) * 60)) \$BIN --part drain \\
+end=\$((\$(date +%s) + $(((MAX_MINUTES - 15) * 60))))
+status=0
+for spec in $MEANS; do
+  mean=\${spec%%:*}
+  down=$MEAN_DOWN
+  [ "\$spec" = "\$mean" ] || down=\${spec#*:}
+  left=\$((end - \$(date +%s)))
+  [ \$left -gt 60 ] || { step "no time left for \$mean"; status=1; break; }
+  # The fleets start again when a run ends.
+  sleep 5
+  wait_hosts
+  echo "CASE \$mean down \$down" >> /bench/result.txt
+  step "case \$mean, --mean-down \$down"
+  timeout \$left \$BIN --part drain \\
   --hosts $A_IP:$CONTROL_PORT,$B_IP:$CONTROL_PORT,$L_IP:$CONTROL_PORT \\
   --relays $A_IP:17443,$B_IP:17443 --location $L_IP:17443 --lookup $L_IP:4461 \\
   --fleets "$fleets" --devices $DEVICES --calls $CALLS --steady $STEADY --after $AFTER \\
@@ -219,11 +252,15 @@ timeout $(((MAX_MINUTES - 15) * 60)) \$BIN --part drain \\
   --reconnect-max-ms $RECONNECT_MAX_MS --window-reset-after $WINDOW_RESET_AFTER \\
   --handshake-limit-ms $HANDSHAKE_LIMIT_MS --relay-handshakes $RELAY_HANDSHAKES \\
   --relay-handshakes-per-second $RELAY_HANDSHAKES_PER_SECOND \\
+  --mean \$mean --mean-at $MEAN_AT --mean-down \$down --mean-rate $MEAN_RATE \\
   >> /bench/result.txt 2> >(while read -r line; do step "\$line"; echo "\$line" >> /bench/progress.txt; done) &
-drain=\$!
-while kill -0 \$drain 2>/dev/null; do sleep 20; print_part; done
-wait \$drain
-status=\$?
+  drain=\$!
+  while kill -0 \$drain 2>/dev/null; do sleep 20; print_part; done
+  wait \$drain
+  case_status=\$?
+  echo "CASE-END \$mean status \$case_status" >> /bench/result.txt
+  [ \$case_status = 0 ] || status=\$case_status
+done
 sleep 2
 print_part
 {

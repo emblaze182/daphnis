@@ -193,14 +193,45 @@ pub fn relay_host(control: SocketAddr, listen: SocketAddr) -> Result<(), Failure
     Ok(())
 }
 
+/// Routes `address` nowhere (`cut`) or takes that route away (`join`):
+/// nothing this server sends reaches it.
+fn route_nowhere(add: bool, address: std::net::IpAddr) -> Result<(), Failure> {
+    let route = match address {
+        std::net::IpAddr::V4(_) => format!("{address}/32"),
+        std::net::IpAddr::V6(_) => format!("{address}/128"),
+    };
+    let verb = if add { "add" } else { "del" };
+    let status = std::process::Command::new("ip")
+        .args(["route", verb, "blackhole", &route])
+        .status()?;
+    if !status.success() {
+        return Err(format!("ip route {verb} blackhole {route}: {status}").into());
+    }
+    Ok(())
+}
+
 fn serve(stream: TcpStream, listen: SocketAddr, files: &std::path::Path) -> Result<(), Failure> {
     let mut reply = stream.try_clone()?;
     let mut running: Option<Running> = None;
+    // Addresses routed nowhere: joined again when the conductor goes.
+    let mut cut: Vec<std::net::IpAddr> = Vec::new();
     let result = (|| -> Result<(), Failure> {
         for line in BufReader::new(stream).lines() {
             let line = line?;
             let mut words = line.split_whitespace();
             match words.next() {
+                Some("cut") => {
+                    let address = words.next().ok_or("cut without an address")?.parse()?;
+                    route_nowhere(true, address)?;
+                    cut.push(address);
+                    writeln!(reply, "CUT")?;
+                }
+                Some("join") => {
+                    let address = words.next().ok_or("join without an address")?.parse()?;
+                    route_nowhere(false, address)?;
+                    cut.retain(|other| *other != address);
+                    writeln!(reply, "JOINED")?;
+                }
                 Some("file") => {
                     let name = words.next().ok_or("file without a name")?;
                     if name.contains('/') || name.starts_with('.') {
@@ -287,6 +318,11 @@ fn serve(stream: TcpStream, listen: SocketAddr, files: &std::path::Path) -> Resu
     })();
     if let Some(old) = running {
         old.stop();
+    }
+    for address in cut {
+        if let Err(error) = route_nowhere(false, address) {
+            eprintln!("control: {error}");
+        }
     }
     result
 }
