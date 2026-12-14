@@ -2391,3 +2391,266 @@ async fn a_server_that_moves_during_a_call_is_taken_once_its_old_track_ends() {
     })
     .await;
 }
+
+/// A path between two core relays: UDP passed through, or dropped while
+/// `cut`.
+struct Path {
+    address: SocketAddr,
+    cut: Rc<Cell<bool>>,
+}
+
+fn path(to: SocketAddr) -> Path {
+    let bind = || {
+        let socket = std::net::UdpSocket::bind(loopback()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Rc::new(tokio::net::UdpSocket::from_std(socket).unwrap())
+    };
+    let (front, back) = (bind(), bind());
+    let address = front.local_addr().unwrap();
+    let cut = Rc::new(Cell::new(false));
+    let client: Rc<Cell<Option<SocketAddr>>> = Rc::new(Cell::new(None));
+    {
+        let (front, back, client, cut) = (front.clone(), back.clone(), client.clone(), cut.clone());
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, from)) = front.recv_from(&mut buffer).await {
+                client.set(Some(from));
+                if !cut.get() {
+                    let _ = back.send_to(&buffer[..length], to).await;
+                }
+            }
+        });
+    }
+    {
+        let cut = cut.clone();
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, _)) = back.recv_from(&mut buffer).await {
+                if let Some(client) = client.get().filter(|_| !cut.get()) {
+                    let _ = front.send_to(&buffer[..length], client).await;
+                }
+            }
+        });
+    }
+    Path { address, cut }
+}
+
+/// How long a link between the core relays here may be silent: short, so
+/// a cut outlasts it in a test.
+const LINK_IDLE: Duration = Duration::from_secs(1);
+
+/// A call across two core relays whose links to each other cross paths
+/// that can be cut: a device at c1 offers its own track, which a server
+/// at c2 watching the devices takes, and holds a waiting subscription to
+/// the track the server sends after it. Voice has gone each way once.
+/// With `listener`, a second session at c2 takes the server's track too.
+struct CallAcross {
+    to_c1: Path,
+    to_c2: Path,
+    device: Session,
+    device_publication: moqt_quic::Publication,
+    server: Session,
+    _kept: Vec<Box<dyn std::any::Any>>,
+}
+
+/// Takes every track offered to `session`, and keeps it.
+fn take_every_track(session: &Session) {
+    let session = session.clone();
+    spawn_local(async move {
+        let mut taken = Vec::new();
+        while let Ok(incoming) = session.accept_request().await {
+            let Ok(Some(request)) = incoming.request().await else {
+                continue;
+            };
+            if let Message::Publish { .. } = request.message {
+                if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                    taken.push(subscription);
+                }
+            }
+        }
+    });
+}
+
+async fn call_across(listener: bool) -> CallAcross {
+    let pki = Pki::new();
+    let locations = location_server(&pki);
+    let c1 = relay(&pki, Some(&locations), "c1");
+    let c2 = relay(&pki, Some(&locations), "c2");
+    let (to_c1, to_c2) = (path(c1.address), path(c2.address));
+    let config = client_config(
+        pki.roots(),
+        transport(64, 64, LINK_IDLE, Some(Duration::from_millis(50))).unwrap(),
+    )
+    .unwrap();
+    for (core, peer, address) in [(&c1, "c2", to_c2.address), (&c2, "c1", to_c1.address)] {
+        core.relay.set_locator(Locator {
+            lookups: LookupClient::new(
+                Endpoint::client(loopback()).unwrap(),
+                lookup::client_config(pki.roots()).unwrap(),
+                vec![locations.lookups],
+                "localhost",
+            ),
+            peers: HashMap::from([(peer.to_string(), address)]),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: config.clone(),
+            server_name: "localhost".to_string(),
+        });
+    }
+    let call_server = server(&pki, &c2).await;
+    let watch = within(call_server.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+        .await
+        .unwrap();
+    take_every_track(&call_server);
+    let device = device(&pki, &c1, TARGET, moqt_location::next_connect_count(0)).await;
+    until(|| {
+        locations
+            .server
+            .locate(TARGET.as_bytes())
+            .is_some_and(|located| &*located.relay == "c1")
+    })
+    .await;
+    let device_publication = offer_out(&device, TARGET).await;
+    signal(&device, 6, 0, b"up before").await;
+    assert_eq!(received(&call_server).await, b"up before");
+
+    let mut kept: Vec<Box<dyn std::any::Any>> = Vec::new();
+    if listener {
+        let listener = server(&pki, &c2).await;
+        let watch = within(listener.subscribe_tracks(ns(TARGET), Parameters::default()))
+            .await
+            .unwrap();
+        take_every_track(&listener);
+        kept.push(Box::new(listener));
+        kept.push(Box::new(watch));
+    }
+    let held = waiting_for(&device, TARGET, b"in");
+    until(|| c1.relay.stats().waiting == 1).await;
+    let publication = within(call_server.publish(
+        ns(TARGET),
+        b"in".to_vec(),
+        9,
+        Parameters::default(),
+        properties(),
+    ))
+    .await
+    .unwrap();
+    let subscription = within(held).await.unwrap().unwrap();
+    signal(&call_server, 9, 0, b"down before").await;
+    assert_eq!(received(&device).await, b"down before");
+    kept.extend([
+        Box::new(pki) as Box<dyn std::any::Any>,
+        Box::new(locations),
+        Box::new(c1),
+        Box::new(c2),
+        Box::new(watch),
+        Box::new(publication),
+        Box::new(subscription),
+    ]);
+    CallAcross {
+        to_c1,
+        to_c2,
+        device,
+        device_publication,
+        server: call_server,
+        _kept: kept,
+    }
+}
+
+/// The network between c1 and c2 cut for three times their links' idle
+/// time, so each finds its links to the other dead, then joined.
+async fn cut_and_join(paths: [&Path; 2]) {
+    for path in paths {
+        path.cut.set(true);
+    }
+    tokio::time::sleep(LINK_IDLE * 3).await;
+    for path in paths {
+        path.cut.set(false);
+    }
+}
+
+/// Whether `payload` reaches `session` within `wait`, past anything
+/// else that does.
+async fn hears_within(session: &Session, payload: &[u8], wait: Duration) -> bool {
+    tokio::time::timeout(wait, async { while received(session).await != payload {} })
+        .await
+        .is_ok()
+}
+
+/// Sends `payload` from `from` on `alias` every 100 ms, a group each,
+/// until `to` hears it: how long that took, if within 10 s.
+async fn heard_again(from: &Session, alias: u64, to: &Session, payload: &[u8]) -> Option<Duration> {
+    let started = tokio::time::Instant::now();
+    for group in 1..=100 {
+        signal(from, alias, group, payload).await;
+        if hears_within(to, payload, Duration::from_millis(100)).await {
+            return Some(started.elapsed());
+        }
+    }
+    None
+}
+
+/// A device's voice toward a server at another core relay comes back
+/// after a cut between the two longer than their links' idle time. Its
+/// relay ends the device's PUBLISH when the link, the track's only
+/// subscriber, goes; the device offers its track again a second later,
+/// and each second while it is refused, as the device does, and is heard
+/// soon after the join.
+#[tokio::test]
+async fn a_devices_voice_to_a_peer_core_relay_comes_back_after_a_cut_between_them() {
+    run(async {
+        let call = call_across(false).await;
+        let (device, mut publication) = (call.device.clone(), call.device_publication);
+        spawn_local(async move {
+            loop {
+                publication.ended().await;
+                publication = loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let again = device
+                        .publish(
+                            ns(TARGET),
+                            b"out".to_vec(),
+                            6,
+                            Parameters::default(),
+                            properties(),
+                        )
+                        .await;
+                    if let Ok(again) = again {
+                        break again;
+                    }
+                };
+            }
+        });
+        cut_and_join([&call.to_c1, &call.to_c2]).await;
+        let heard = heard_again(&call.device, 6, &call.server, b"up after").await;
+        assert!(
+            heard.is_some_and(|after| after < Duration::from_secs(4)),
+            "the server heard the device after the join: {heard:?}"
+        );
+    })
+    .await;
+}
+
+/// The other way: the server's voice toward the device, a track sent
+/// after it, comes back too: kept while the device cannot be reached.
+#[tokio::test]
+async fn a_servers_voice_to_a_device_at_a_peer_core_relay_comes_back_after_a_cut_between_them() {
+    run(server_voice_comes_back(false)).await;
+}
+
+/// As above, with a second session at the server's core relay taking
+/// the server's track too: the track keeps a subscriber there, and its
+/// device is followed all the same.
+#[tokio::test]
+async fn a_servers_voice_also_taken_where_it_is_sent_comes_back_after_a_cut_between_them() {
+    run(server_voice_comes_back(true)).await;
+}
+
+async fn server_voice_comes_back(listener: bool) {
+    let call = call_across(listener).await;
+    cut_and_join([&call.to_c1, &call.to_c2]).await;
+    let heard = heard_again(&call.server, 9, &call.device, b"down after").await;
+    assert!(
+        heard.is_some_and(|after| after < Duration::from_secs(4)),
+        "the device heard the server after the join: {heard:?}"
+    );
+}

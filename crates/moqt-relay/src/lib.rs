@@ -3043,17 +3043,22 @@ impl Hub {
 
     /// Removes a subscriber. When the last one leaves, the track goes and
     /// its upstream subscription is cancelled; one sent after a device is
-    /// kept for it instead (`Limits::follow_hold`).
+    /// kept for it instead (`Limits::follow_hold`). One sent after a
+    /// device that others take too has its follower told all the same, as
+    /// the one that left may have been the way to the device.
     fn leave(&self, track_id: u64, session_id: u64) {
         let mut state = self.state.borrow_mut();
-        let empty = {
+        let (empty, follower) = {
             let Some(mut track) = state.tracks.get_mut(&track_id) else {
                 return;
             };
+            let before = track.subscribers.len();
             track
                 .subscribers
                 .retain(|subscriber| subscriber.session_id != session_id);
-            track.subscribers.is_empty() && track.offers == 0
+            let left = track.subscribers.len() < before;
+            let empty = track.subscribers.is_empty() && track.offers == 0;
+            (empty, left.then(|| track.follows.clone()).flatten())
         };
         if empty && !kept_for_device(&state, track_id) {
             if let Some(track) = state.remove_track(track_id) {
@@ -3062,6 +3067,8 @@ impl Hub {
                 track.status.send_replace(Status::Gone);
                 track.cancel.notify_one();
             }
+        } else if let Some(follower) = follower.filter(|_| !empty) {
+            follower.notify_one();
         }
     }
 
@@ -6313,6 +6320,21 @@ impl Hub {
         answer.await.unwrap_or(false)
     }
 
+    /// Whether a track sent after a device still goes to its place: here,
+    /// where the device or the relay below takes it by itself; at a peer
+    /// core relay, while our link to it takes it.
+    fn reaches(&self, track_id: u64, place: &Place) -> bool {
+        if self.own_place().as_ref() == Some(place) {
+            return true;
+        }
+        let peer = self
+            .peers
+            .borrow()
+            .get(&peer_key(&place.0, place.1))
+            .map(|(peer_id, _)| *peer_id);
+        peer.is_some_and(|peer_id| self.subscribes(track_id, peer_id))
+    }
+
     /// Whether a session subscribes to a track.
     fn subscribes(&self, track_id: u64, session_id: u64) -> bool {
         let state = self.state.borrow();
@@ -6349,7 +6371,9 @@ fn kept_for_device(state: &State, track_id: u64) -> bool {
 /// Left with nobody, as when the device's session or relay was lost
 /// without a move, the track is kept for `Limits::follow_hold`: the
 /// device is looked up anew and the track offered where it is found,
-/// until taken; past the hold with nobody, it goes.
+/// until taken; past the hold with nobody, it goes. Left by the link to
+/// the device's place while others take it, as when the network to that
+/// peer failed, it is offered there again the same way.
 async fn follow_device(
     hub: Rc<Hub>,
     track_id: u64,
@@ -6404,8 +6428,11 @@ async fn follow_device(
             answer = asking => answer,
             _ = track_over(&mut status) => return,
             () = alone.notified() => {
-                if alone_since.is_none() && hub.is_alone(track_id) {
+                let alone_now = hub.is_alone(track_id);
+                if alone_now && alone_since.is_none() {
                     alone_since = Some(tokio::time::Instant::now());
+                }
+                if taken && (alone_now || !hub.reaches(track_id, &place)) {
                     taken = false;
                     confirmed = false;
                     wait = ASK_AGAIN;

@@ -53,8 +53,9 @@ moqt-relay --network relay-net --name c1 \
 - `--lookup` lets it find a device elsewhere: a subscription nobody here
   serves is looked up, and a device found at core relay `c2` is reached
   over a link to `c2`, at the address `--peer` gives. A track a server
-  publishes into a device's namespace goes there too, and follows the
-  device when it moves to another core relay.
+  publishes into a device's namespace goes there too, follows the
+  device when it moves to another core relay, and goes there again
+  when the link to that relay was lost and is back.
 
 ## A relay below
 

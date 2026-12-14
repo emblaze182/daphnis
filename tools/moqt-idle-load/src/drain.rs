@@ -86,6 +86,9 @@ const GOAWAY_RETRY: Duration = Duration::from_secs(2);
 /// A device in a call closes its old session this long after the server's
 /// voice arrived on its new one.
 const OLD_KEPT: Duration = Duration::from_secs(1);
+/// A device offers its voice again this long after its relay ended it,
+/// and each time this long after a refusal, as the device does.
+const PUBLISH_AGAIN: Duration = Duration::from_secs(1);
 /// How long the loads may take to connect their devices, and to send
 /// them back home.
 const CONNECTED_WITHIN: Duration = Duration::from_secs(900);
@@ -1025,6 +1028,10 @@ struct Leg {
     /// New sessions that ended before the server took the device's voice
     /// on them, each followed by another try.
     ended_early: AtomicU64,
+    /// Times the relay ended the device's voice while its session lasted,
+    /// as when the link to the server's relay was lost, and the device
+    /// had it taken again.
+    published_again: AtomicU64,
 }
 
 /// A step's calls.
@@ -1078,7 +1085,7 @@ impl Book {
 
 /// Sends voice on leg `index` every 20 ms from when the calls go until
 /// they stop, on whatever session and alias `via` holds at the time.
-async fn speak(book: Arc<Book>, index: usize, via: Arc<Mutex<Option<(Session, u64)>>>, up: bool) {
+async fn speak(book: Arc<Book>, index: usize, via: Via, up: bool) {
     while !book.go.load(Ordering::Relaxed) {
         if book.stop.load(Ordering::Relaxed) {
             return;
@@ -1154,9 +1161,40 @@ fn hear(book: Arc<Book>, index: usize, session: Session, generation: u64) {
     });
 }
 
+/// Which session carries a leg's voice now, and on which alias.
+type Via = Arc<Mutex<Option<(Session, u64)>>>;
+
 /// Offers the device's voice on `session` until the server takes it: the
-/// alias, or `None` if the session ends or the calls stop first.
-async fn offer(book: &Book, index: usize, session: &Session, count: u64) -> Option<u64> {
+/// alias, or `None` if the session ends or the calls stop first. Ended
+/// by the relay while the session lasts, it is offered again
+/// (`keep_offered`).
+async fn offer(
+    book: &Arc<Book>,
+    index: usize,
+    session: &Session,
+    count: u64,
+    via: &Via,
+) -> Option<u64> {
+    let (alias, publication) = offered(book, index, session, count).await?;
+    tokio::spawn(keep_offered(
+        book.clone(),
+        index,
+        session.clone(),
+        count,
+        publication,
+        via.clone(),
+    ));
+    Some(alias)
+}
+
+/// The device's voice offered on `session`, again `PUBLISH_AGAIN` after
+/// each refusal, until taken: its alias and publication.
+async fn offered(
+    book: &Book,
+    index: usize,
+    session: &Session,
+    count: u64,
+) -> Option<(u64, moqt_quic::Publication)> {
     let leg = &book.legs[index];
     let namespace = namespace_of(&call_name(leg.number, book.servers));
     let name = format!("audio-out.{count:x}").into_bytes();
@@ -1172,18 +1210,60 @@ async fn offer(book: &Book, index: usize, session: &Session, count: u64) -> Opti
             )
             .await;
         match offered {
-            Ok(publication) => {
-                let held = session.clone();
-                tokio::spawn(async move {
-                    let _publication = publication;
-                    held.connection().closed().await;
-                });
-                return Some(alias);
-            }
+            Ok(publication) => return Some((alias, publication)),
             Err(_) if book.stop.load(Ordering::Relaxed) => return None,
             Err(_) if session.connection().close_reason().is_some() => return None,
-            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Err(_) => tokio::time::sleep(PUBLISH_AGAIN).await,
         }
+    }
+}
+
+/// Holds the device's voice on `session` while the session lasts. Ended
+/// by the relay meanwhile, as when its link to the server's relay was
+/// lost, the voice is offered again `PUBLISH_AGAIN` later, as the device
+/// does, and goes on the new alias; not on a session told GOAWAY or no
+/// longer the one `via` names, as the device offers it only on its
+/// current session.
+async fn keep_offered(
+    book: Arc<Book>,
+    index: usize,
+    session: Session,
+    count: u64,
+    mut publication: moqt_quic::Publication,
+    via: Via,
+) {
+    let id = session.connection().stable_id();
+    let not_ours = |held: &Option<(Session, u64)>| {
+        held.as_ref()
+            .is_none_or(|(held, _)| held.connection().stable_id() != id)
+    };
+    let leaving = || session.goaway().is_some() || not_ours(&via.lock().unwrap());
+    loop {
+        tokio::select! {
+            _ = publication.ended() => {}
+            _ = session.connection().closed() => return,
+        }
+        if leaving() {
+            return;
+        }
+        tokio::time::sleep(PUBLISH_AGAIN).await;
+        if leaving() {
+            return;
+        }
+        let Some((alias, again)) = offered(&book, index, &session, count).await else {
+            return;
+        };
+        {
+            let mut held = via.lock().unwrap();
+            if not_ours(&held) {
+                return;
+            }
+            *held = Some((session.clone(), alias));
+        }
+        book.legs[index]
+            .published_again
+            .fetch_add(1, Ordering::Relaxed);
+        publication = again;
     }
 }
 
@@ -1222,9 +1302,9 @@ async fn call_device(book: Arc<Book>, index: usize, way: CallWay) {
     };
     leg.at.store(at as u8 + 1, Ordering::Relaxed);
     hear(book.clone(), index, session.clone(), generation);
-    let via: Arc<Mutex<Option<(Session, u64)>>> = Arc::new(Mutex::new(None));
+    let via: Via = Arc::new(Mutex::new(None));
     tokio::spawn(speak(book.clone(), index, via.clone(), true));
-    let Some(alias) = offer(&book, index, &session, count).await else {
+    let Some(alias) = offer(&book, index, &session, count, &via).await else {
         return;
     };
     *via.lock().unwrap() = Some((session.clone(), alias));
@@ -1268,7 +1348,7 @@ async fn call_device(book: Arc<Book>, index: usize, way: CallWay) {
                 generation += 1;
                 leg.at.store(0, Ordering::Relaxed);
                 hear(book.clone(), index, new.clone(), generation);
-                let Some(alias) = offer(&book, index, &new, count).await else {
+                let Some(alias) = offer(&book, index, &new, count, &via).await else {
                     if book.stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2210,6 +2290,7 @@ fn report_step(
     let mut by_second = BTreeMap::new();
     let (mut up_sent, mut up_lost, mut down_sent, mut down_lost) = (0, 0, 0, 0);
     let (mut up_twice, mut down_twice, mut lost_sessions, mut failed_tries) = (0, 0, 0, 0);
+    let mut published_again = 0;
     let mut gaps = Vec::new();
     let mut worst: Vec<(u64, String)> = Vec::new();
     let mut moves = Vec::new();
@@ -2238,6 +2319,7 @@ fn report_step(
         down_twice += leg.down_twice.load(Ordering::Relaxed);
         lost_sessions += leg.lost.load(Ordering::Relaxed);
         failed_tries += leg.failed_tries.load(Ordering::Relaxed);
+        published_again += leg.published_again.load(Ordering::Relaxed);
         let gap = gap_up.max(gap_down) * PACKET_INTERVAL.as_millis() as u64;
         gaps.push(gap as f64);
         let (goaway, switched, closed) = (
@@ -2261,7 +2343,7 @@ fn report_step(
             let line = format!(
                 "LEG calls={calls} leg={index} up_sent={sent_up} up_lost={lost_up} down_sent={sent_down} \
                  down_lost={lost_down} gap_ms={gap} goaway={} switched={} heard_new={} closed_old={} \
-                 lost_sessions={} failed_tries={} ended_early={} at={}",
+                 lost_sessions={} failed_tries={} ended_early={} published_again={} at={}",
                 ms_or_dash(goaway),
                 ms_or_dash(switched),
                 ms_or_dash(leg.heard_new.load(Ordering::Relaxed)),
@@ -2269,6 +2351,7 @@ fn report_step(
                 leg.lost.load(Ordering::Relaxed),
                 leg.failed_tries.load(Ordering::Relaxed),
                 leg.ended_early.load(Ordering::Relaxed),
+                leg.published_again.load(Ordering::Relaxed),
                 leg.at.load(Ordering::Relaxed),
             );
             // Unmoved legs first, then by what they lost.
@@ -2314,7 +2397,8 @@ fn report_step(
          up_sent={up_sent} up_lost={up_lost} up_delivered_pct={:.3} down_sent={down_sent} \
          down_lost={down_lost} down_delivered_pct={:.3} up_twice={up_twice} down_twice={down_twice} \
          gap_ms_p50/p99/max={} move_ms_p50/p99/max={} old_closed_ms_p50/p99/max={} \
-         lost_sessions={lost_sessions} failed_tries={failed_tries} legs_at_end_a={} legs_at_end_b={} \
+         lost_sessions={lost_sessions} failed_tries={failed_tries} published_again={published_again} \
+         legs_at_end_a={} legs_at_end_b={} \
          legs_worth_a_line={} \
          steady_s={:.1} drain_to_end_s={:.1} after_s={:.1} relay_said=\"{}\"",
         book.legs.len(),
