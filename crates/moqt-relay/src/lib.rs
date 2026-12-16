@@ -5144,15 +5144,27 @@ impl Allowance {
         }
     }
 
-    /// Counts a stream the peer opened. Returns the new limit when half of
-    /// the old one is in use, so the peer never waits for more.
-    fn opened(&mut self) -> Option<u32> {
+    /// Counts a stream the peer opened, until the `Open` returned is
+    /// dropped. Returns the new limit too when half of the old one is in
+    /// use, so the peer never waits for more.
+    fn opened(&mut self) -> (Open, Option<u32>) {
         self.open.set(self.open.get() + 1);
+        let open = Open(self.open.clone());
         if self.open.get() < self.limit / 2 || self.limit >= self.max {
-            return None;
+            return (open, None);
         }
         self.limit = self.limit.saturating_mul(2).min(self.max);
-        Some(self.limit)
+        (open, Some(self.limit))
+    }
+}
+
+/// A stream counted in an allowance while it is served: the task serving
+/// it holds this, and the count goes down when the task ends.
+struct Open(Rc<Cell<u32>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
 }
 
@@ -5703,35 +5715,30 @@ async fn run_session(
                     break;
                 }
             }
+            // Each task is spawned as it is: a future wrapped in another
+            // is held twice in the task.
             incoming = session.accept_request() => {
                 let Ok(incoming) = incoming else { break };
-                if let Some(limit) = requests.opened() {
+                let (open, limit) = requests.opened();
+                if let Some(limit) = limit {
                     connection.set_max_concurrent_bi_streams(limit.into());
                 }
-                let handling = request(
+                spawn_local(request(
                     hub.clone(),
                     session_id,
                     session.clone(),
                     incoming,
                     grants.clone(),
-                );
-                let open = requests.open.clone();
-                spawn_local(async move {
-                    handling.await;
-                    open.set(open.get() - 1);
-                });
+                    open,
+                ));
             }
             stream = session.accept_subgroup() => {
                 let Ok(stream) = stream else { break };
-                if let Some(limit) = streams.opened() {
+                let (open, limit) = streams.opened();
+                if let Some(limit) = limit {
                     connection.set_max_concurrent_uni_streams(limit.into());
                 }
-                let handling = subgroup(hub.clone(), session_id, stream);
-                let open = streams.open.clone();
-                spawn_local(async move {
-                    handling.await;
-                    open.set(open.get() - 1);
-                });
+                spawn_local(subgroup(hub.clone(), session_id, stream, open));
             }
         }
     }
@@ -5892,6 +5899,7 @@ async fn request(
     session: Session,
     incoming: Incoming,
     grants: Option<GrantsWatch>,
+    _open: Open,
 ) {
     let Ok(Some(request)) = incoming.request().await else {
         return;
@@ -5955,15 +5963,23 @@ async fn request(
             return;
         }
     }
+    // A request's task is as large as the largest kind of request it
+    // serves inline. The kinds larger than a SUBSCRIBE, which devices hold
+    // for their whole session, are kept on the heap for as long as they
+    // last.
     match request.kind() {
         RequestKind::Subscribe => subscribe(hub, session_id, session, request, guard).await,
-        RequestKind::PublishNamespace => announce(hub, session_id, session, request, guard).await,
-        RequestKind::SubscribeNamespace => watch_namespaces(hub, session_id, request, guard).await,
-        RequestKind::Publish => publish(hub, session_id, session, request, guard).await,
+        RequestKind::PublishNamespace => {
+            Box::pin(announce(hub, session_id, session, request, guard)).await
+        }
+        RequestKind::SubscribeNamespace => {
+            Box::pin(watch_namespaces(hub, session_id, request, guard)).await
+        }
+        RequestKind::Publish => Box::pin(publish(hub, session_id, session, request, guard)).await,
         RequestKind::SubscribeTracks => {
             watch_tracks(hub, session_id, session, request, guard).await
         }
-        RequestKind::Fetch => fetch::fetch(hub, session_id, request, guard).await,
+        RequestKind::Fetch => Box::pin(fetch::fetch(hub, session_id, request, guard)).await,
     }
 }
 
@@ -6966,7 +6982,7 @@ async fn watch_tracks(
 }
 
 /// One subgroup stream from a publisher, passed to the track's subscribers.
-async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream) {
+async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _open: Open) {
     add(&hub.streams_in, 1);
     // Counted for the track's end. Nothing below waits before the stream
     // is passed on, so a task waiting for this count sees it passed on.
@@ -7951,6 +7967,30 @@ async fn take_over_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size of what an async function of five arguments returns.
+    fn returned_size5<A, B, C, D, E, R>(_: fn(A, B, C, D, E) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+
+    /// The same, of six.
+    fn returned_size6<A, B, C, D, E, F, R>(_: fn(A, B, C, D, E, F) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+
+    /// A request is served in a task of its own for as long as it lasts, a
+    /// device's SUBSCRIBE for the device's whole session: the task holds
+    /// what a SUBSCRIBE needs and the request's own few hundred bytes, never
+    /// what a larger kind of request would need.
+    #[test]
+    fn a_request_holds_no_more_than_a_subscribe_needs() {
+        let request = returned_size6(request);
+        let subscribe = returned_size5(subscribe);
+        assert!(
+            request <= subscribe + 1024,
+            "a request holds {request} B, a SUBSCRIBE needs {subscribe} B"
+        );
+    }
 
     /// At 1,000 new connections a second: 100 at once at most, then one a
     /// millisecond; idle seconds give back no more than the 100. At 5 a
