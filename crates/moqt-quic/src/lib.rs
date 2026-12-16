@@ -79,6 +79,12 @@ const READ_CHUNK: usize = 16 * 1024;
 /// Subgroup streams waiting for the application before new ones wait too.
 const SUBGROUP_BACKLOG: usize = 256;
 
+/// A subgroup stream waiting for the application.
+type Waiting = Box<SubgroupStream>;
+// The channel of waiting streams makes room for 32 of them in every
+// session from its start, waiting or not: each is a pointer.
+const _: () = assert!(std::mem::size_of::<Waiting>() == std::mem::size_of::<usize>());
+
 /// Why a session operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -195,7 +201,7 @@ struct Inner {
     shared: Arc<Shared>,
     /// Our control stream. Closing it would end the session (3.3).
     control: tokio::sync::Mutex<SendStream>,
-    subgroups: tokio::sync::Mutex<mpsc::Receiver<SubgroupStream>>,
+    subgroups: tokio::sync::Mutex<mpsc::Receiver<Waiting>>,
     peer_setup: Vec<SetupOption>,
 }
 
@@ -505,7 +511,10 @@ impl Session {
     /// Waits for the next subgroup stream the peer opens. Cancel-safe.
     pub async fn accept_subgroup(&self) -> Result<SubgroupStream, Error> {
         let mut subgroups = self.inner.subgroups.lock().await;
-        subgroups.recv().await.ok_or_else(|| self.shared().lost())
+        match subgroups.recv().await {
+            Some(stream) => Ok(*stream),
+            None => Err(self.shared().lost()),
+        }
     }
 }
 
@@ -517,7 +526,7 @@ fn payload_len(object: &ObjectDatagram<'_>) -> usize {
 }
 
 /// Accepts the peer's unidirectional streams for the life of the session.
-async fn accept_uni(shared: Arc<Shared>, subgroups: mpsc::Sender<SubgroupStream>) {
+async fn accept_uni(shared: Arc<Shared>, subgroups: mpsc::Sender<Waiting>) {
     while let Ok(recv) = shared.connection.accept_uni().await {
         tokio::spawn(uni_stream(shared.clone(), recv, subgroups.clone()));
     }
@@ -549,11 +558,7 @@ async fn read_start(
 }
 
 /// Finds what a unidirectional stream is by its type (3.4) and handles it.
-async fn uni_stream(
-    shared: Arc<Shared>,
-    mut recv: RecvStream,
-    subgroups: mpsc::Sender<SubgroupStream>,
-) {
+async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::Sender<Waiting>) {
     let mut buffer = MessageBuffer::new();
     let kind = loop {
         if let Some(kind) = buffer.peek_type() {
@@ -599,7 +604,7 @@ async fn uni_stream(
         };
         let stream = SubgroupStream::new(shared, header, recv, bytes);
         // If the session handle is gone, the stream is dropped and stopped.
-        let _ = subgroups.send(stream).await;
+        let _ = subgroups.send(Box::new(stream)).await;
     } else if kind == rules::FETCH_STREAM {
         let mut bytes = buffer.take();
         let header = loop {
