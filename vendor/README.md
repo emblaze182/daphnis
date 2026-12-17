@@ -24,3 +24,34 @@ changes nothing else.
 Find the change with `grep -n "upstream 0f9432f" -r vendor/`. Once a
 `quinn-proto` release contains it, update `quinn` and delete this copy
 and the `[patch.crates-io]` entry.
+
+## quinn 0.11.12
+
+Licence: MIT OR Apache-2.0 (unchanged).
+
+Our own changes, not proposed upstream: they shrink what quinn keeps for
+each connection, which a relay with many idle connections pays once per
+connection. Find them with `grep -rn "daphnis:" vendor/quinn`. The copy
+leaves out the crate's examples, benches and integration tests (its
+`examples/`, `benches/` and `tests/` folders), and its manifest no longer
+names them as targets. Its unit tests, `src/tests.rs`, are kept, with the
+dev-dependencies they need; they are not built with the workspace.
+
+- `src/connection.rs`: one send buffer per thread, shared by the
+  connections driven on it, in place of one per connection. A transmit is
+  built in it and sent at once; one that must wait for the socket is
+  copied into its connection until it went. A buffer per connection kept
+  the size of its largest burst, the handshake's, for the connection's
+  whole life.
+- `src/events.rs`, used in `src/endpoint.rs` and `src/connection.rs`: the
+  events the endpoint passes to a connection go through a queue of our
+  own, in place of an unbounded tokio channel, which took a block of 32
+  events, 6,688 bytes, at once for the connection's whole life. The queue
+  takes room as events come, and an emptied one keeps room for four. It
+  needs only `std`, so its tests run with the workspace, from
+  `crates/moqt-quic/tests/quinn_events.rs`. A connection's driver takes
+  at most 160 events at a time and then yields, as tokio's channel made
+  it do through the task's budget.
+
+When quinn is updated, carry these changes over or drop them, and measure
+`crates/moqt-quic/tests/footprint.rs` before and after.
