@@ -2046,6 +2046,9 @@ struct Hub {
     own_names: RefCell<HashMap<u64, Namespace>>,
     /// Older sessions left behind by devices that moved.
     devices_moved: Cell<u64>,
+    /// The core's buffer for rewriting datagrams, one for all its
+    /// sessions: each datagram is rewritten in it and copied out at once.
+    scratch: RefCell<Vec<u8>>,
 }
 
 /// Whole milliseconds, as REACH carries them.
@@ -2560,8 +2563,15 @@ impl Relay {
                         incoming.refuse();
                     }
                     Some(incoming) => {
+                        // Taken before the spawn, so the session's task
+                        // holds a connecting handshake, not the whole
+                        // incoming connection. One that cannot be taken
+                        // now ends here: nothing is spawned, nothing counted.
+                        let Ok(connecting) = incoming.accept() else {
+                            continue;
+                        };
                         let place = Handshake::begin(&self.hub);
-                        spawn_local(session(self.hub.clone(), incoming, place));
+                        spawn_local(session(self.hub.clone(), connecting, place));
                     }
                     None => return,
                 },
@@ -2862,16 +2872,21 @@ impl Relay {
     }
 }
 
+/// The bytes of a datagram to send, built in `scratch`, the core's buffer.
+/// Copied out at their exact size, they take one allocation: bytes taken
+/// over from a vector with room to spare would take another for their
+/// count of owners.
+fn rewrite(scratch: &mut Vec<u8>, object: ObjectDatagram<'_>) -> Result<Bytes, moqt::Error> {
+    scratch.clear();
+    object.encode(scratch)?;
+    Ok(Bytes::copy_from_slice(scratch))
+}
+
 impl Hub {
     /// Passes one datagram from a publisher to the track's subscribers. An
     /// error means the datagram broke the draft's rules: the publisher's
     /// session must close, and nothing was passed on (9.5).
-    fn datagram(
-        &self,
-        session_id: u64,
-        datagram: &[u8],
-        scratch: &mut Vec<u8>,
-    ) -> Result<(), moqt::Error> {
+    fn datagram(&self, session_id: u64, datagram: &[u8]) -> Result<(), moqt::Error> {
         let object = ObjectDatagram::decode(datagram)?;
         add(&self.datagrams_in, 1);
         let mut state = self.state.borrow_mut();
@@ -2908,13 +2923,13 @@ impl Hub {
         };
         // Every subscriber knows the track by our ID, so one rewrite
         // serves them all.
-        scratch.clear();
-        ObjectDatagram {
-            track_alias: found.unwrap_or_default(),
-            ..object
-        }
-        .encode(scratch)?;
-        let out = Bytes::copy_from_slice(scratch);
+        let out = rewrite(
+            &mut self.scratch.borrow_mut(),
+            ObjectDatagram {
+                track_alias: found.unwrap_or_default(),
+                ..object
+            },
+        )?;
         for subscriber in &track.subscribers {
             if subscriber.live && subscriber.forward {
                 match subscriber.session.send_datagram(out.clone()) {
@@ -5223,21 +5238,18 @@ impl Drop for Handshake {
 }
 
 /// One session, from its handshake to its end.
-async fn session(hub: Rc<Hub>, incoming: quinn::Incoming, place: Handshake) {
+async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) {
     // The QUIC handshake and the SETUP within one time: a device that
     // gave up its try holds no place.
     let deadline = tokio::time::Instant::now() + hub.limits.handshake_within;
-    let connection =
-        match tokio::time::timeout_at(deadline, std::future::IntoFuture::into_future(incoming))
-            .await
-        {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(_)) => return,
-            Err(_) => {
-                add(&hub.handshakes_late, 1);
-                return;
-            }
-        };
+    let connection = match tokio::time::timeout_at(deadline, connecting).await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            add(&hub.handshakes_late, 1);
+            return;
+        }
+    };
     // A NAT probe on the same port, told apart by its ALPN: no session.
     if moqt_quic::probe::is_probe(&connection) {
         drop(place);
@@ -5288,7 +5300,9 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming, place: Handshake) {
     };
     if limited && hub.sessions.get() >= hub.limits.sessions_max {
         add(&hub.redirected, 1);
-        send_elsewhere(&hub, &session, &hub.limits.elsewhere).await;
+        // The rare redirect keeps its state on the heap, so the task of
+        // every session is not sized for it.
+        Box::pin(send_elsewhere(&hub, &session, &hub.limits.elsewhere)).await;
         return;
     }
     // A draining relay takes no new devices.
@@ -5298,7 +5312,7 @@ async fn session(hub: Rc<Hub>, incoming: quinn::Incoming, place: Handshake) {
     };
     if let Some(elsewhere) = elsewhere {
         add(&hub.drained, 1);
-        send_elsewhere(&hub, &session, &elsewhere).await;
+        Box::pin(send_elsewhere(&hub, &session, &elsewhere)).await;
         return;
     }
     let counted = match &who {
@@ -5690,7 +5704,6 @@ async fn run_session(
     grants: Option<GrantsWatch>,
     device: bool,
 ) {
-    let mut scratch = Vec::with_capacity(1500);
     let connection = session.connection().clone();
     let limits = &hub.limits;
     let (requests_max, streams_max) = if device {
@@ -5709,7 +5722,7 @@ async fn run_session(
         tokio::select! {
             datagram = session.read_datagram() => {
                 let Ok(datagram) = datagram else { break };
-                if let Err(error) = hub.datagram(session_id, &datagram, &mut scratch) {
+                if let Err(error) = hub.datagram(session_id, &datagram) {
                     let close = Close::from(error);
                     session.close(close.code, close.reason);
                     break;
@@ -7978,6 +7991,100 @@ mod tests {
         std::mem::size_of::<R>()
     }
 
+    /// The same, of three.
+    fn returned_size3<A, B, C, R>(_: fn(A, B, C) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+
+    /// The system's allocator, counting the allocations of each thread,
+    /// so a test, which runs on a thread of its own, sees only its own.
+    struct Counting;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn allocations() -> u64 {
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    fn counted() {
+        // A thread that ends may still allocate after its count is gone.
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+
+    // SAFETY: every call goes on to the system allocator unchanged; only
+    // a count is kept, in a thread-local that never allocates.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            counted();
+            // SAFETY: the caller's promises for `layout` hold for System.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: `ptr` came from System with `layout`, as all go there.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            counted();
+            // SAFETY: as in `dealloc`, and the caller's promises for
+            // `new_size` hold for System.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// A datagram is passed on through the core's buffer: once that has
+    /// grown, it takes one allocation, the bytes its subscribers are sent.
+    #[test]
+    fn a_datagram_is_passed_on_with_one_allocation() {
+        let hub = Hub::default();
+        let uplink = (1, 5);
+        {
+            let mut state = hub.state.borrow_mut();
+            let name = (
+                Namespace::new(["xx", "acme", "call", "b"]),
+                b"talk".to_vec(),
+            );
+            let id = state.add_track(name, Status::Pending);
+            state.tracks.get_mut(&id).unwrap().uplink = Some(uplink);
+            state.uplinks.insert(uplink, id);
+        }
+        let payload = [7; 160];
+        let datagrams: Vec<Vec<u8>> = (0..2)
+            .map(|group| {
+                let mut datagram = Vec::new();
+                ObjectDatagram {
+                    track_alias: uplink.1,
+                    group,
+                    object: 0,
+                    priority: Some(128),
+                    properties: None,
+                    end_of_group: false,
+                    content: moqt::ObjectContent::Payload(&payload),
+                }
+                .encode(&mut datagram)
+                .unwrap();
+                datagram
+            })
+            .collect();
+        // The first begins the track's voice, and the buffer grows.
+        hub.datagram(uplink.0, &datagrams[0]).unwrap();
+        let before = allocations();
+        hub.datagram(uplink.0, &datagrams[1]).unwrap();
+        assert_eq!(allocations() - before, 1);
+        assert_eq!(hub.datagrams_in.get(), 2);
+    }
+
     /// A request is served in a task of its own for as long as it lasts, a
     /// device's SUBSCRIBE for the device's whole session: the task holds
     /// what a SUBSCRIBE needs and the request's own few hundred bytes, never
@@ -7989,6 +8096,19 @@ mod tests {
         assert!(
             request <= subscribe + 1024,
             "a request holds {request} B, a SUBSCRIBE needs {subscribe} B"
+        );
+    }
+
+    /// A session's task lasts as long as the device stays: it holds what a
+    /// running session needs and the session's own few hundred bytes, never
+    /// what a rare path, as a redirect, would need.
+    #[test]
+    fn a_session_holds_little_more_than_its_run() {
+        let session = returned_size3(session);
+        let run = returned_size5(run_session);
+        assert!(
+            session <= run + 1024,
+            "a session holds {session} B, its run needs {run} B"
         );
     }
 
