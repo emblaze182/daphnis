@@ -7,10 +7,12 @@ use director::report::Reports;
 use director::state::State;
 use director::{Director, Plan};
 use issuer::Authority;
+use moqt_quic::KeyExchange;
 use quinn::rustls;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +24,10 @@ const PLAN: &str = "
 
 /// How often the test relays report.
 const FAST: Duration = Duration::from_millis(100);
+
+/// What a relay offers when it asks, as our own ends do; [`ask`] offers
+/// P-256 alone, as a device does today.
+const RELAY_OFFERS: KeyExchange = KeyExchange::HybridOrP256;
 
 /// The director's name, which relays check.
 const DIRECTOR: &str = "d1.director.relay-net";
@@ -41,7 +47,14 @@ fn start(clock: moqt_quic::Clock) -> Fixture {
 fn start_with(clock: moqt_quic::Clock, limits: director::Limits) -> Fixture {
     let factory = Authority::new("test factory CA", 30).unwrap();
     let issuer = Authority::new("test issuer", 20).unwrap();
-    let d1 = director_of(&factory, &issuer, "d1", clock, limits);
+    let d1 = director_of(
+        &factory,
+        &issuer,
+        "d1",
+        clock,
+        limits,
+        KeyExchange::HybridOrP256,
+    );
     Fixture {
         factory,
         issuer,
@@ -57,14 +70,15 @@ struct Started {
     credentials: moqt_quic::Credentials,
 }
 
-/// The director `name` with the issuer and factory given. Must be called
-/// inside a `LocalSet`.
+/// The director `name` with the issuer and factory given, taking
+/// `key_exchange`. Must be called inside a `LocalSet`.
 fn director_of(
     factory: &Authority,
     issuer: &Authority,
     name: &str,
     clock: moqt_quic::Clock,
     limits: director::Limits,
+    key_exchange: KeyExchange,
 ) -> Started {
     let full = device_auth::server_name(ServerRole::Director, name);
     let (certificate, key) = issuer
@@ -80,6 +94,7 @@ fn director_of(
         &credentials,
         CertificateDer::from(issuer.der().to_vec()),
         CertificateDer::from(factory.der().to_vec()),
+        key_exchange,
     )
     .unwrap();
     let endpoint = quinn::Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -105,6 +120,7 @@ fn joining(fixture: &Fixture, name: &str, role: ServerRole) -> Started {
         name,
         moqt_quic::Clock::Synchronised,
         director::Limits::default(),
+        KeyExchange::HybridOrP256,
     );
     let credentials = match role {
         ServerRole::Director => other.credentials.clone(),
@@ -357,7 +373,7 @@ async fn answer_at(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let shown = Some(enrolled(fixture));
-        let answered = ask_at(fixture, at, shown, [127, 0, 0, 3].into()).await;
+        let answered = ask_at(fixture, at, shown, [127, 0, 0, 3].into(), RELAY_OFFERS).await;
         if let Ok(answer) = &answered {
             if until(answer) {
                 return answer.clone();
@@ -418,9 +434,15 @@ async fn none_known(fixture: &Fixture) {
 /// [`none_known`] for the director at `at`.
 async fn none_known_at(fixture: &Fixture, at: SocketAddr) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while ask_at(fixture, at, Some(enrolled(fixture)), [127, 0, 0, 3].into())
-        .await
-        .is_ok()
+    while ask_at(
+        fixture,
+        at,
+        Some(enrolled(fixture)),
+        [127, 0, 0, 3].into(),
+        RELAY_OFFERS,
+    )
+    .await
+    .is_ok()
     {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -430,8 +452,8 @@ async fn none_known_at(fixture: &Fixture, at: SocketAddr) {
     }
 }
 
-/// Asks the director, showing `shown` if given: the answer as JSON, or
-/// why there is none.
+/// Asks the director as a device does today, offering P-256 alone and
+/// showing `shown` if given: the answer as JSON, or why there is none.
 async fn ask(
     fixture: &Fixture,
     shown: Option<(Vec<u8>, Vec<u8>)>,
@@ -445,17 +467,18 @@ async fn ask_from(
     shown: Option<(Vec<u8>, Vec<u8>)>,
     from: IpAddr,
 ) -> Result<serde_json::Value, String> {
-    ask_at(fixture, fixture.address, shown, from).await
+    ask_at(fixture, fixture.address, shown, from, KeyExchange::P256).await
 }
 
-/// [`ask_from`] the director at `at`.
+/// [`ask_from`] the director at `at`, offering `offered`.
 async fn ask_at(
     fixture: &Fixture,
     at: SocketAddr,
     shown: Option<(Vec<u8>, Vec<u8>)>,
     from: IpAddr,
+    offered: KeyExchange,
 ) -> Result<serde_json::Value, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = moqt_quic::provider(offered);
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(fixture.issuer.der().to_vec()))
@@ -606,10 +629,11 @@ fn no_time_is_given_while_the_clock_is_not_synchronised() {
     });
 }
 
-#[test]
-fn the_program_answers_from_its_plan_file() {
+/// The director program started on loopback with the test plan and
+/// `options`, a fixture for it and its folder, which the caller removes.
+fn program(test: &str, options: &[&str]) -> (std::process::Child, Fixture, std::path::PathBuf) {
     use std::io::{BufRead, BufReader};
-    let dir = std::env::temp_dir().join(format!("director-program-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("director-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let factory = Authority::new("test factory CA", 30).unwrap();
@@ -639,8 +663,7 @@ fn the_program_answers_from_its_plan_file() {
         .args(["--factory", &file("factory.der", factory.der())])
         .args(["--plan", &file("plan.txt", PLAN.as_bytes())])
         .args(["--announce", "203.0.113.2:17443"])
-        .args(["--out-above", "85", "--penalty-from", "60"])
-        .args(["--penalty-max", "300", "--near", "10"])
+        .args(options)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -657,6 +680,24 @@ fn the_program_answers_from_its_plan_file() {
         issuer,
         address,
     };
+    (program, fixture, dir)
+}
+
+#[test]
+fn the_program_answers_from_its_plan_file() {
+    let (mut program, fixture, dir) = program(
+        "plan",
+        &[
+            "--out-above",
+            "85",
+            "--penalty-from",
+            "60",
+            "--penalty-max",
+            "300",
+            "--near",
+            "10",
+        ],
+    );
     run(async {
         let _relays = report_all(&fixture);
         all_known(&fixture).await;
@@ -671,6 +712,110 @@ fn the_program_answers_from_its_plan_file() {
         let answer = answer.unwrap();
         assert_eq!(answer["enroll"]["name"], "e1.enroll.relay-net");
         assert!(three(&answer).contains(&HOME[0].to_string()), "{answer}");
+    });
+}
+
+#[test]
+fn the_program_takes_only_the_key_exchange_it_is_told_to() {
+    let (mut program, fixture, dir) = program("key-exchange", &["--key-exchange", "hybrid"]);
+    run(async {
+        let _relays = report_all(&fixture);
+        // The relays, our own ends, ask with the hybrid and are answered.
+        all_known(&fixture).await;
+        let born = || {
+            fixture
+                .factory
+                .birth_certificate("0000000000a1", None, 30)
+                .unwrap()
+        };
+        let on_p256 = ask(&fixture, Some(born())).await;
+        let at = fixture.address;
+        let from = [127, 0, 0, 1].into();
+        let on_hybrid = ask_at(&fixture, at, Some(born()), from, RELAY_OFFERS).await;
+        let _ = program.kill();
+        let _ = program.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let refused = on_p256.expect_err("a device on P-256 is not taken");
+        assert!(refused.starts_with("handshake"), "{refused}");
+        assert_eq!(on_hybrid.unwrap()["enroll"]["name"], "e1.enroll.relay-net");
+    });
+}
+
+#[test]
+fn an_asker_gets_the_key_exchange_it_offers_and_each_is_counted() {
+    run(async {
+        let factory = Authority::new("test factory CA", 30).unwrap();
+        let issuer = Authority::new("test issuer", 20).unwrap();
+        let d1 = director_of(
+            &factory,
+            &issuer,
+            "d1",
+            moqt_quic::Clock::Synchronised,
+            director::Limits::default(),
+            KeyExchange::HybridOrP256,
+        );
+        let fixture = Fixture {
+            factory,
+            issuer,
+            address: d1.address,
+        };
+        let _relays = report_all(&fixture);
+        let counted = || {
+            let handshakes = &d1.director.handshakes;
+            (
+                handshakes.hybrid.load(Ordering::Relaxed),
+                handshakes.p256.load(Ordering::Relaxed),
+            )
+        };
+        // The eight relays' sessions, the only connections yet, all up
+        // before the counts are taken: no later one adds to them.
+        until("every relay connected", || counted().0 >= 8).await;
+        all_known(&fixture).await;
+        let (hybrid, p256) = counted();
+        let at = fixture.address;
+        let from = [127, 0, 0, 1].into();
+        ask_at(
+            &fixture,
+            at,
+            Some(enrolled(&fixture)),
+            from,
+            KeyExchange::P256,
+        )
+        .await
+        .unwrap();
+        assert_eq!(counted(), (hybrid, p256 + 1));
+        ask_at(&fixture, at, Some(enrolled(&fixture)), from, RELAY_OFFERS)
+            .await
+            .unwrap();
+        assert_eq!(counted(), (hybrid + 1, p256 + 1));
+    });
+}
+
+#[test]
+fn a_director_that_takes_only_the_hybrid_refuses_an_asker_on_p256() {
+    run(async {
+        let factory = Authority::new("test factory CA", 30).unwrap();
+        let issuer = Authority::new("test issuer", 20).unwrap();
+        let d1 = director_of(
+            &factory,
+            &issuer,
+            "d1",
+            moqt_quic::Clock::Synchronised,
+            director::Limits::default(),
+            KeyExchange::Hybrid,
+        );
+        let fixture = Fixture {
+            factory,
+            issuer,
+            address: d1.address,
+        };
+        let _relays = report_all(&fixture);
+        all_known(&fixture).await;
+        let refused = ask(&fixture, Some(enrolled(&fixture)))
+            .await
+            .expect_err("P-256 alone is not taken");
+        assert!(refused.starts_with("handshake"), "{refused}");
+        assert_eq!(d1.director.handshakes.p256.load(Ordering::Relaxed), 0);
     });
 }
 
@@ -1136,6 +1281,7 @@ fn a_relay_cores_round_trip_times_are_kept_by_network() {
             "d1",
             moqt_quic::Clock::Synchronised,
             director::Limits::default(),
+            KeyExchange::HybridOrP256,
         );
         let fixture = Fixture {
             factory,

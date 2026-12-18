@@ -858,6 +858,7 @@ async fn a_device_gets_the_directors_its_core_relay_holds() {
             &credentials,
             relay.issuer.certificate(),
             factory.certificate(),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let endpoint = Endpoint::server(config, loopback()).unwrap();

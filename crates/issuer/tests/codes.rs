@@ -11,6 +11,7 @@ use quinn::rustls::RootCertStore;
 use rcgen::{CertificateParams, DnType, KeyPair};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -151,6 +152,11 @@ async fn a_new_server_enrolls_once_with_a_code_from_the_provisioner() {
         .enrollment
         .renew_server(device_auth::ServerRole::Relay, "l1", &sealed, "c1");
     assert!(renewed.is_ok(), "{renewed:?}");
+    // Our own ends ask the door with the hybrid: the provisioner once,
+    // the new server twice.
+    let handshakes = &door.enrollment.handshakes;
+    assert_eq!(handshakes.hybrid.load(Ordering::Relaxed), 3);
+    assert_eq!(handshakes.p256.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

@@ -20,7 +20,8 @@ pub fn alpn() -> Vec<u8> {
 }
 
 /// Sends `request` to the door at `to`, whose certificate must name
-/// `server_name` and come from `roots`, showing `identity` if given.
+/// `server_name` and come from `roots`, showing `identity` if given, and
+/// offering the hybrid key exchange first, as our own ends do.
 /// Gives the answer, or the reason it was refused.
 pub async fn ask(
     to: SocketAddr,
@@ -29,7 +30,7 @@ pub async fn ask(
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
     request: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = moqt_quic::provider(moqt_quic::KeyExchange::HybridOrP256);
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| error.to_string())?

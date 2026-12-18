@@ -45,6 +45,7 @@ director --network relay-net \
 | `--reload SECONDS` | `10` | How often the plan file is read again when it has changed |
 | `--per-address N` | `60` | New connections a minute from one address; more are refused before the handshake |
 | `--per-second N` | `1000` | New connections a second in all; more are refused before the handshake |
+| `--key-exchange NAME` | `hybrid-or-p256` | The key exchanges it takes, as the relay does ([Key exchange](relay-options.md#key-exchange)): `hybrid-or-p256`, `hybrid` or `p256` |
 | `--silent-after SECONDS` | `15` | A relay core that has reported nothing for this long is given to no asker |
 | `--out-above PERCENT` | `90` | A relay whose least-loaded core is above this load is given to no asker |
 | `--penalty-from PERCENT` | `70` | Load above this adds to a relay's score |
@@ -67,10 +68,17 @@ connection lasts one answer, so none outlives a certificate.
 
 It prints `director listening on ADDRESS`, its name and announced
 addresses, one line about the plan, and
-`plan: N regions` whenever a changed plan is taken. A plan with a mistake
-is not taken: it prints `plan not changed: line N: ...` and keeps the
-one it has. If its output goes away, as when the program reading its log
-ends, the director goes on without it.
+`plan: N regions` whenever a changed plan is taken. Once a minute, when
+they have changed, it prints its handshakes since the start by the key
+exchange they chose, askers', relays' and other directors' together:
+`handshakes_hybrid=N handshakes_p256=N`. A device asks a director only
+on its first connect and when every relay it keeps has failed, so these
+counts do not show when every device has moved; the relays' do. With
+`--key-exchange hybrid` a device that offers P-256 alone, such as one
+long kept in its box, gets no answer. A plan with a mistake is not
+taken: it prints `plan not changed: line N: ...` and keeps the one it
+has. If its output goes away, as when the program reading its log ends,
+the director goes on without it.
 
 Give the director a time service, such as chrony or systemd-timesyncd:
 it puts its clock in every answer only while the kernel says the clock

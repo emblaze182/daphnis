@@ -23,6 +23,7 @@ Runs the door and the renewals.
 | `--server-days N` | `7` | Every other server's certificate's life |
 | `--door-per-address N` | `30` | Most connections a minute from one address. The rest are refused before the handshake |
 | `--door-per-second N` | `100` | Most connections a second in all. Reaching it raises an alert, at most once a minute |
+| `--key-exchange NAME` | `hybrid-or-p256` | The key exchanges the door takes, as the relay does ([Key exchange](../relay/relay-options.md#key-exchange)): `hybrid-or-p256`, `hybrid` or `p256` |
 | `--relay NAME=ADDRESS` | none | A core relay to watch for renewals. Repeat for each |
 | `--watch PREFIX` | none | A prefix to watch there. Repeat for each. Goes with `--relay` |
 

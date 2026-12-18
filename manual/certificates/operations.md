@@ -20,9 +20,16 @@ There is no database. Everything the issuer keeps is in these files.
 ## Its output
 
 The service notes every certificate it gives and every refusal on
-stderr. If that output goes away, as when the program reading its log
-ends, it goes on without it. The commands below fail instead when they
-cannot write their output.
+stderr. Once a minute, when they have changed, it prints the door's
+handshakes since the start by the key exchange they chose, on stdout:
+`handshakes_hybrid=N handshakes_p256=N`. Our own servers come with the
+hybrid, a device with what it offers. A device comes to the door only
+to enroll first and when its certificate has run out, so these counts do
+not show when every device has moved; the relays' do. With
+`--key-exchange hybrid` a device that offers P-256 alone, such as one
+long kept in its box, cannot enroll. If that output goes away, as when
+the program reading its log ends, it goes on without it. The commands
+below fail instead when they cannot write their output.
 
 ## Checking with status
 

@@ -10,6 +10,7 @@
 //!                 [--renew SECONDS --renew-at ADDRESS --renew-name NAME]
 //!                 [--enroll-code FILE --enroll-at ADDRESS
 //!                  --enroll-name NAME --name NAME]
+//!                 [--key-exchange NAME]
 //!
 //! Answers on `--listen` (`[::]:17443`, the one port) with the
 //! protocol `<network>-direct-1`. `--cert` and `--key` are its own
@@ -31,6 +32,14 @@
 //! kernel says this host's clock is synchronised. New
 //! connections beyond `--per-address` (60) a minute from one address or
 //! `--per-second` (1000) in all are refused before the handshake.
+//!
+//! `--key-exchange` is what it takes, as a relay does: `hybrid-or-p256`
+//! (the default), ML-KEM-768 with P-256, which is post-quantum, and P-256
+//! alone, so devices not yet moved to the hybrid are answered;
+//! `hybrid`, P-256 turned off; or `p256`. Once a minute, when they have
+//! changed, it says its handshakes since the start by the key exchange they
+//! chose, askers', relays' and other directors' together, as
+//! `handshakes_hybrid=N handshakes_p256=N`.
 //!
 //! Its certificate is renewed as every server's is: a `--cert`
 //! file written anew is taken while it runs, looked at every `--reload`
@@ -96,6 +105,7 @@ fn main() -> Result<(), Failure> {
     let mut name = None;
     let mut announce: Vec<SocketAddr> = Vec::new();
     let mut join: Vec<SocketAddr> = Vec::new();
+    let mut key_exchange = moqt_quic::KeyExchange::HybridOrP256;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -126,6 +136,7 @@ fn main() -> Result<(), Failure> {
             "--name" => name = Some(value.clone()),
             "--announce" => announce.push(value.parse()?),
             "--join" => join.push(value.parse()?),
+            "--key-exchange" => key_exchange = value.parse()?,
             _ => return Err(format!("unknown option {option}").into()),
         }
         Ok(())
@@ -236,6 +247,7 @@ fn main() -> Result<(), Failure> {
         &credentials,
         CertificateDer::from(issuer),
         CertificateDer::from(factory.clone()),
+        key_exchange,
     )?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
@@ -246,6 +258,10 @@ fn main() -> Result<(), Failure> {
         moqt_quic::say!("{own_name} at {announce:?}");
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         tokio::task::spawn_local(director.clone().serve(endpoint.clone()));
+        {
+            let director = director.clone();
+            tokio::task::spawn_local(async move { director.handshakes.say_each_minute().await });
+        }
         if let Some(config) = joining {
             for at in &join {
                 moqt_quic::say!("joining the director at {at}");

@@ -6,6 +6,7 @@
 //!                     [--birth-name TEMPLATE] [--days N]
 //!                     [--relay-days N] [--server-days N]
 //!                     [--door-per-address N] [--door-per-second N]
+//!                     [--key-exchange NAME]
 //!        issuer birth --network NAME --factory-dir DIR [--force]
 //!                     SERIAL[/UNIQUE-ID] ...
 //!        issuer server --network NAME --dir DIR --role ROLE
@@ -45,6 +46,14 @@
 //! from one address and `--door-per-second` (100) in all; the
 //! rest are refused before the handshake, and reaching the total raises
 //! an alert for `status`, at most once a minute.
+//!
+//! `--key-exchange` is what the door takes, as a relay does:
+//! `hybrid-or-p256` (the default), ML-KEM-768 with P-256, which is
+//! post-quantum, and P-256 alone, so devices not yet moved to the hybrid
+//! enroll; `hybrid`, P-256 turned off; or `p256`. Once a minute, when they
+//! have changed, it says the door's handshakes since the start by the key
+//! exchange they chose, as `handshakes_hybrid=N handshakes_p256=N`, on
+//! standard output.
 //!
 //! `--relay` and `--watch` serve renewal over MoQT: the
 //! issuer connects to each core relay given (every core relay of its
@@ -181,6 +190,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             "--server-days" => rules.server_lifetime = days(value)?,
             "--door-per-address" => rules.door_per_address = value.parse()?,
             "--door-per-second" => rules.door_per_second = value.parse()?,
+            "--key-exchange" => rules.door_key_exchange = value.parse()?,
             "--relay" => {
                 let (relay, address) = value.split_once('=').ok_or("--relay NAME=ADDRESS")?;
                 relays.push((relay.to_string(), address.parse()?));
@@ -222,6 +232,10 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             name,
             hosts,
         ));
+        {
+            let enrollment = enrollment.clone();
+            tokio::task::spawn_local(async move { enrollment.handshakes.say_each_minute().await });
+        }
         issuer::serve(endpoint, enrollment).await;
         Ok(())
     })

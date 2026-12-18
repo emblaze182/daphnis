@@ -1,11 +1,13 @@
 //! The init method, over real QUIC on loopback: what must be given, and what must be refused.
 
 use issuer::{Authority, Enrollment, Rules};
+use moqt_quic::KeyExchange;
 use quinn::rustls;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rcgen::{CertificateParams, DnType, KeyPair};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ struct Fixture {
     factory: Authority,
     issuer_der: Vec<u8>,
     address: SocketAddr,
-    _enrollment: Arc<Enrollment>,
+    enrollment: Arc<Enrollment>,
     _dir: TempDir,
 }
 
@@ -72,7 +74,7 @@ fn start_with(test: &str, rules: Rules) -> Fixture {
         factory,
         issuer_der,
         address,
-        _enrollment: enrollment,
+        enrollment,
         _dir: dir,
     }
 }
@@ -87,14 +89,26 @@ fn key_pair(pkcs8: &[u8]) -> KeyPair {
     KeyPair::try_from(&PrivatePkcs8KeyDer::from(pkcs8.to_vec())).unwrap()
 }
 
-/// One enrollment over QUIC: the certificate, or why not.
+/// One enrollment over QUIC, offering P-256 alone as a device does
+/// today: the certificate, or why not.
 async fn enroll(
     fixture: &Fixture,
     shown: &[u8],
     shown_key: &[u8],
     request: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    enroll_offering(fixture, shown, shown_key, request, KeyExchange::P256).await
+}
+
+/// [`enroll`] offering `offered`.
+async fn enroll_offering(
+    fixture: &Fixture,
+    shown: &[u8],
+    shown_key: &[u8],
+    request: Vec<u8>,
+    offered: KeyExchange,
+) -> Result<Vec<u8>, String> {
+    let provider = moqt_quic::provider(offered);
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(fixture.issuer_der.clone()))
@@ -199,6 +213,61 @@ async fn a_birth_certificate_gets_the_name_of_its_serial_and_no_other() {
     )
     .await;
     assert!(same_key.unwrap_err().contains("new key"));
+}
+
+#[tokio::test]
+async fn a_device_gets_the_key_exchange_it_offers_and_each_is_counted() {
+    let fixture = start("key-exchange");
+    let handshakes = &fixture.enrollment.handshakes;
+    let counted = || {
+        (
+            handshakes.hybrid.load(Ordering::Relaxed),
+            handshakes.p256.load(Ordering::Relaxed),
+        )
+    };
+    let (birth, birth_key) = fixture.factory.birth_certificate(A, None, 20).unwrap();
+    let name = "xx/acme/0000000000a1";
+    let new_key = || KeyPair::generate().unwrap();
+    enroll(&fixture, &birth, &birth_key, request(name, &new_key()))
+        .await
+        .unwrap();
+    assert_eq!(counted(), (0, 1));
+    let (birth, birth_key) = fixture.factory.birth_certificate(B, None, 20).unwrap();
+    let name = "xx/acme/0000000000b2";
+    let offered = KeyExchange::HybridOrP256;
+    enroll_offering(
+        &fixture,
+        &birth,
+        &birth_key,
+        request(name, &new_key()),
+        offered,
+    )
+    .await
+    .unwrap();
+    assert_eq!(counted(), (1, 1));
+}
+
+#[tokio::test]
+async fn a_door_that_takes_only_the_hybrid_refuses_a_device_on_p256() {
+    let rules = Rules {
+        birth_name: NAME.to_string(),
+        door_key_exchange: KeyExchange::Hybrid,
+        ..Rules::default()
+    };
+    let fixture = start_with("hybrid-only", rules);
+    let (birth, birth_key) = fixture.factory.birth_certificate(A, None, 20).unwrap();
+    let asks = || request("xx/acme/0000000000a1", &KeyPair::generate().unwrap());
+    let refused = enroll(&fixture, &birth, &birth_key, asks())
+        .await
+        .unwrap_err();
+    assert!(refused.starts_with("handshake"), "{refused}");
+    let offered = KeyExchange::HybridOrP256;
+    enroll_offering(&fixture, &birth, &birth_key, asks(), offered)
+        .await
+        .unwrap();
+    let handshakes = &fixture.enrollment.handshakes;
+    assert_eq!(handshakes.hybrid.load(Ordering::Relaxed), 1);
+    assert_eq!(handshakes.p256.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -335,7 +404,7 @@ fn a_device_gets_no_name_that_reads_as_a_servers() {
 
 /// The certificate the door shows now, and when it ends (Unix seconds).
 async fn door_certificate(fixture: &Fixture) -> (Vec<u8>, i64) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = moqt_quic::provider(KeyExchange::HybridOrP256);
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(fixture.issuer_der.clone()))

@@ -244,6 +244,9 @@ pub struct Rules {
     /// room for a site's devices behind one address, and a second in all.
     pub door_per_address: u32,
     pub door_per_second: u32,
+    /// The key exchanges the door takes, as a relay does: the hybrid
+    /// and P-256 until every device has moved.
+    pub door_key_exchange: moqt_quic::KeyExchange,
 }
 
 impl Default for Rules {
@@ -258,6 +261,7 @@ impl Default for Rules {
             code_validity: Duration::from_secs(15 * 60),
             door_per_address: 30,
             door_per_second: 100,
+            door_key_exchange: moqt_quic::KeyExchange::HybridOrP256,
         }
     }
 }
@@ -296,6 +300,9 @@ pub struct Enrollment {
     used: Mutex<HashMap<String, i64>>,
     /// The door's counts against its limits (`moqt_quic::gate`).
     gate: Mutex<moqt_quic::gate::Gate>,
+    /// The door's handshakes since the start, by the key exchange they
+    /// chose.
+    pub handshakes: moqt_quic::KeyExchangeCounts,
 }
 
 /// The shortest time between two renewals of one name.
@@ -314,6 +321,7 @@ impl Enrollment {
             code_key: code_key(&dir),
             used: Mutex::new(HashMap::new()),
             gate: Mutex::new(gate),
+            handshakes: moqt_quic::KeyExchangeCounts::default(),
             dir,
         }
     }
@@ -983,14 +991,15 @@ impl Enrollment {
     /// The enrollment service's QUIC configuration: its own certificate
     /// from the working issuer, `<name>.enroll.<network>` and `hosts`,
     /// made now and valid for the door's lifetime, and a birth
-    /// certificate from the factory CA required of every client.
+    /// certificate from the factory CA required of every client; it takes
+    /// the key exchanges of the rules.
     pub fn server_config(
         &self,
         name: &str,
         hosts: &[String],
     ) -> Result<quinn::ServerConfig, String> {
         use quinn::rustls;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = moqt_quic::provider(self.rules.door_key_exchange);
         // Birth certificates from the factory CA; the provisioner's from
         // the working issuer; a new server with a code shows none.
         let mut roots = rustls::RootCertStore::empty();
@@ -1080,7 +1089,10 @@ pub async fn serve(endpoint: quinn::Endpoint, enrollment: Arc<Enrollment>) {
         tokio::spawn(async move {
             let from = incoming.remote_address();
             match incoming.await {
-                Ok(connection) => answer(&enrollment, connection).await,
+                Ok(connection) => {
+                    enrollment.handshakes.count(&connection);
+                    answer(&enrollment, connection).await
+                }
                 Err(error) => moqt_quic::esay!("enrollment handshake from {from} failed: {error}"),
             }
         });

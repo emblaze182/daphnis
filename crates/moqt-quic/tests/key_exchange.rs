@@ -2,10 +2,12 @@
 //! between our own ends and with a device that offers it, P-256 for a
 //! device that offers only that, again when it resumes and when it is
 //! asked again for its key share, and no connection for such a device at
-//! a relay that takes only the hybrid.
+//! a relay that takes only the hybrid; and the handshakes counted by the
+//! key exchange they chose.
 
 use moqt_quic::{
     client_config, device_client_config, key_exchange, relay_server_config, transport, KeyExchange,
+    KeyExchangeCounts,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::rustls::crypto::ring::kx_group;
@@ -205,4 +207,39 @@ fn a_key_exchange_is_shown_as_its_setting_is_written() {
         assert_eq!(setting.to_string(), name);
     }
     assert!("x25519".parse::<KeyExchange>().is_err());
+}
+
+/// Connects once with each of `configs`, counting each handshake at the
+/// relay's end in `counts`.
+async fn connect_counted(relay: &Relay, counts: &KeyExchangeCounts, configs: &[ClientConfig]) {
+    for config in configs {
+        let connecting = relay
+            .client
+            .connect_with(config.clone(), relay.address, "localhost")
+            .unwrap();
+        let accepting = async { relay.server.accept().await.unwrap().await };
+        let (client, server) = tokio::join!(connecting, accepting);
+        counts.count(&server.unwrap());
+        client.unwrap().close(0u32.into(), b"done");
+    }
+}
+
+#[tokio::test]
+async fn the_handshakes_are_counted_by_the_key_exchange_they_chose() {
+    let relay = relay(KeyExchange::HybridOrP256);
+    let counts = KeyExchangeCounts::default();
+    assert_eq!(counts.changed(), None, "nothing to say before a handshake");
+    let p256 = || device(&relay, KeyExchange::P256);
+    connect_counted(&relay, &counts, &[ours(&relay), p256(), p256()]).await;
+    assert_eq!(
+        counts.changed().as_deref(),
+        Some("handshakes_hybrid=1 handshakes_p256=2")
+    );
+    assert_eq!(counts.changed(), None, "said once until they change");
+    connect_counted(&relay, &counts, &[p256()]).await;
+    assert_eq!(
+        counts.changed().as_deref(),
+        Some("handshakes_hybrid=1 handshakes_p256=3"),
+        "and again when they have"
+    );
 }

@@ -18,11 +18,15 @@
 //! are measured; the reports that go on meanwhile are taken out of the
 //! director's CPU at the cost just measured. With `--mode plan` the relays
 //! are lines of the plan file, as a director before relays reported took
-//! them, for the answers' before.
+//! them, for the answers' before. The askers offer `--key-exchange`:
+//! `p256` (the default, as a device does today), `hybrid-or-p256` (as
+//! our own ends do and the device will) or `hybrid`; the director takes
+//! its default, the hybrid or P-256.
 //!
 //! Usage: director-load [--program PATH] [--mode report|plan] [--relays N]
 //!                      [--every MS] [--seconds S] [--asks N]
 //!                      [--concurrency N] [--networks N] [--times-every MS]
+//!                      [--key-exchange NAME]
 //!
 //! Prints one RESULT line.
 
@@ -51,6 +55,8 @@ struct Options {
     concurrency: u32,
     networks: u32,
     times_every: Duration,
+    /// What the askers offer.
+    key_exchange: moqt_quic::KeyExchange,
 }
 
 fn main() -> Result<(), Failure> {
@@ -64,6 +70,7 @@ fn main() -> Result<(), Failure> {
         concurrency: 8,
         networks: 0,
         times_every: Duration::from_millis(6000),
+        key_exchange: moqt_quic::KeyExchange::P256,
     };
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
@@ -78,6 +85,7 @@ fn main() -> Result<(), Failure> {
             "--concurrency" => options.concurrency = value.parse()?,
             "--networks" => options.networks = value.parse()?,
             "--times-every" => options.times_every = Duration::from_millis(value.parse()?),
+            "--key-exchange" => options.key_exchange = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -305,14 +313,14 @@ async fn run(
     let PrivateKeyDer::Pkcs8(key) = key else {
         return Err("not PKCS#8".into());
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            vec![CertificateDer::from(certificate.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.secret_pkcs8_der().to_vec())),
-        )?;
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(moqt_quic::provider(options.key_exchange))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(certificate.to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.secret_pkcs8_der().to_vec())),
+            )?;
     tls.alpn_protocols = vec![director::alpn()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))?;
     let config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -347,13 +355,14 @@ async fn run(
     let answered = times.len().max(1) as f64;
     times.sort_unstable();
     println!(
-        "RESULT mode={} relays={} every_ms={} networks={} director_us_per_report={:.1} \
+        "RESULT mode={} relays={} every_ms={} networks={} key_exchange={} director_us_per_report={:.1} \
          relay_side_us_per_report={:.1} director_kb_per_relay={:.2} asks={} failed={} \
          director_us_per_answer={:.1} answer_p50_ms={:.3} answer_p99_ms={:.3}",
         if options.report { "report" } else { "plan" },
         options.relays,
         options.every.as_millis(),
         options.networks,
+        options.key_exchange,
         us_per_report,
         tool_us_per_report,
         kb_per_relay,

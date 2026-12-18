@@ -770,6 +770,9 @@ pub struct Director {
     /// The relay cores' round-trip times, by network.
     times: RefCell<times::Store>,
     leaving: Cell<bool>,
+    /// The handshakes since the start, askers', relays' and other
+    /// directors', by the key exchange they chose.
+    pub handshakes: moqt_quic::KeyExchangeCounts,
 }
 
 impl Director {
@@ -800,6 +803,7 @@ impl Director {
             places: RefCell::new(Rc::new(Vec::new())),
             times: RefCell::new(times::Store::default()),
             leaving: Cell::new(false),
+            handshakes: moqt_quic::KeyExchangeCounts::default(),
         }))
     }
 
@@ -1335,6 +1339,7 @@ impl Director {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                director.handshakes.count(&connection);
                 let protocol = connection
                     .handshake_data()
                     .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
@@ -1493,13 +1498,15 @@ fn now_ms() -> u64 {
 /// `credentials` hold at each handshake, so a renewed one is shown at once,
 /// and a certificate required of every asker, from the working
 /// issuer or, for a device or relay not yet enrolled, from the factory CA.
-/// It speaks its own protocol and MoQT, for the relays' states.
+/// It speaks its own protocol and MoQT, for the relays' states, and takes
+/// the key exchanges in `key_exchange`, as a relay does.
 pub fn server_config(
     credentials: &moqt_quic::Credentials,
     issuer: CertificateDer<'static>,
     factory: CertificateDer<'static>,
+    key_exchange: moqt_quic::KeyExchange,
 ) -> Result<quinn::ServerConfig, ConfigError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = moqt_quic::provider(key_exchange);
     let mut roots = rustls::RootCertStore::empty();
     roots.add(issuer)?;
     roots.add(factory)?;

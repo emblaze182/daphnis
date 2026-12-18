@@ -1904,7 +1904,7 @@ async fn ask_director_named(
     key: Vec<u8>,
 ) -> Result<String, String> {
     use quinn::rustls;
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = moqt_quic::provider(moqt_quic::KeyExchange::HybridOrP256);
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(issuer.to_vec())).unwrap();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -1973,6 +1973,7 @@ async fn reporting_to_d1(given: &str) -> ReportingToD1 {
         &credentials,
         CertificateDer::from(issuer.der().to_vec()),
         CertificateDer::from(factory.der().to_vec()),
+        moqt_quic::KeyExchange::HybridOrP256,
     )
     .unwrap();
     let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -2169,6 +2170,7 @@ async fn the_relay_finds_the_directors_by_a_dns_name() {
             &credentials,
             CertificateDer::from(issuer.der().to_vec()),
             CertificateDer::from(factory.der().to_vec()),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -2300,6 +2302,7 @@ async fn the_relay_reports_to_a_director_that_joined() {
                 &credentials,
                 CertificateDer::from(issuer.der().to_vec()),
                 CertificateDer::from(factory.der().to_vec()),
+                moqt_quic::KeyExchange::HybridOrP256,
             )
             .unwrap();
             let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -2424,6 +2427,7 @@ async fn the_relay_reports_its_round_trip_times_by_network() {
             &credentials,
             CertificateDer::from(issuer.der().to_vec()),
             CertificateDer::from(factory.der().to_vec()),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -2541,6 +2545,7 @@ async fn a_relay_below_takes_its_link_from_a_director() {
             &d1_credentials,
             issuer_der(),
             CertificateDer::from(factory.der().to_vec()),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
@@ -2668,9 +2673,13 @@ async fn a_reporting_relay_drains_to_the_relays_a_director_names() {
         };
         // d1, which forgets a relay silent for two seconds.
         let d1_credentials = credentials(&leaf(ServerRole::Director, "d1"));
-        let config =
-            director::server_config(&d1_credentials, issuer.certificate(), factory.certificate())
-                .unwrap();
+        let config = director::server_config(
+            &d1_credentials,
+            issuer.certificate(),
+            factory.certificate(),
+            moqt_quic::KeyExchange::HybridOrP256,
+        )
+        .unwrap();
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
         let d1_at = endpoint.local_addr().unwrap();
         let d1 = director::Director::new(

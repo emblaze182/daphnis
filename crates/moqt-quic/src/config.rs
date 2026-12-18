@@ -8,6 +8,7 @@ use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use quinn::rustls::server::WebPkiClientVerifier;
 use quinn::rustls::{self, RootCertStore};
 use quinn::{ClientConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +82,50 @@ pub fn key_exchange(connection: &quinn::Connection) -> Option<KeyExchange> {
         rustls::NamedGroup::secp256r1MLKEM768 => Some(KeyExchange::Hybrid),
         rustls::NamedGroup::secp256r1 => Some(KeyExchange::P256),
         _ => None,
+    }
+}
+
+/// Handshakes since a server started, by the key exchange they chose: for
+/// the servers besides the relay, which show them as its statistics do.
+#[derive(Debug, Default)]
+pub struct KeyExchangeCounts {
+    pub hybrid: AtomicU64,
+    pub p256: AtomicU64,
+    /// Both together when last said.
+    said: AtomicU64,
+}
+
+impl KeyExchangeCounts {
+    /// Counts the handshake of `connection`, which must be up.
+    pub fn count(&self, connection: &quinn::Connection) {
+        let counter = match key_exchange(connection) {
+            Some(KeyExchange::Hybrid) => &self.hybrid,
+            Some(KeyExchange::P256) => &self.p256,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `handshakes_hybrid=N handshakes_p256=N`, as the relay's statistics
+    /// name them, if either has changed since it was last given.
+    pub fn changed(&self) -> Option<String> {
+        let hybrid = self.hybrid.load(Ordering::Relaxed);
+        let p256 = self.p256.load(Ordering::Relaxed);
+        let both = hybrid + p256;
+        (self.said.swap(both, Ordering::Relaxed) != both)
+            .then(|| format!("handshakes_hybrid={hybrid} handshakes_p256={p256}"))
+    }
+
+    /// Says the counts on standard output once a minute when they have
+    /// changed, for as long as it runs.
+    pub async fn say_each_minute(&self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Some(line) = self.changed() {
+                crate::say!("{line}");
+            }
+        }
     }
 }
 

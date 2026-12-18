@@ -89,6 +89,7 @@ fn director(world: &World, name: &str) -> Director {
         &credentials,
         world.issuer.certificate(),
         world.factory.certificate(),
+        moqt_quic::KeyExchange::HybridOrP256,
     )
     .unwrap();
     let endpoint = Endpoint::server(config, loopback()).unwrap();
