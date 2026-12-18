@@ -13,6 +13,8 @@ wherever it connects.
 - [Operations](operations.md): stats, renewal, draining, problems
 - [The director](director.md): where devices and relays connect, and
   where new devices enroll
+- [The post-quantum key exchange](post-quantum.md): where it is used,
+  turning the old one off, and what it costs, measured
 
 ## A relay network
 

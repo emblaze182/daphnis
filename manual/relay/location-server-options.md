@@ -54,4 +54,5 @@ period's figures end with the handshakes on both ports since it
 started, by the key exchange they chose: `handshakes_hybrid=N
 handshakes_p256=N`. A `handshakes_p256` that rises means a server of an
 older build; once it stays where it is, `--key-exchange hybrid` turns
-P-256 off.
+P-256 off. What a lookup costs on the hybrid:
+[The post-quantum key exchange](post-quantum.md#the-location-server).

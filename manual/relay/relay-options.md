@@ -204,7 +204,8 @@ the handshakes of each since the relay started, `handshakes_hybrid` and
 `handshakes_p256`, a device's NAT probes with its sessions: once
 `handshakes_p256` stays at zero on every relay over a time in which
 every device has connected again, every device has moved, and
-`--key-exchange hybrid` turns P-256 off.
+`--key-exchange hybrid` turns P-256 off. What the hybrid costs a relay,
+measured: [The post-quantum key exchange](post-quantum.md).
 
 ## Devices' rights
 
