@@ -71,7 +71,7 @@ use moqt::session::Role;
 use moqt::{Message, Namespace, ObjectContent, ObjectDatagram, Parameters};
 use moqt_quic::shared_port::{self, CoreCids};
 use moqt_quic::{client_config, device_client_config, server_config, transport, Session};
-use moqt_relay::{Relay, Stats};
+use moqt_relay::{Limits, Relay, Stats};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
@@ -576,7 +576,14 @@ fn start_relays(
                             None => (socket_at(address, options.buffer)?, Arc::new(TokioRuntime)),
                         };
                     let endpoint = Endpoint::new(endpoint_config, Some(config), socket, sockets)?;
-                    let relay = Relay::new();
+                    // Named, the lower one is a relay below to the upper, as
+                    // in a network.
+                    let relay = if options.below {
+                        let name = if above.is_some() { "lower" } else { "upper" };
+                        Relay::with_locations(Limits::default(), name)
+                    } else {
+                        Relay::new()
+                    };
                     if let Some(above) = above {
                         let mut roots = RootCertStore::empty();
                         roots.add(relay_certificate_up.clone())?;

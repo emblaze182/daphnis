@@ -191,6 +191,7 @@ pub mod links;
 mod probe;
 pub mod renewal;
 pub mod rules;
+mod turns;
 
 use bytes::Bytes;
 use links::{Health, HopRules, Link, LinkStatus, Sample};
@@ -5630,7 +5631,19 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
         session.clone(),
         is_relay_below,
     ));
-    run_session(&hub, session_id, &session, grants, is_device).await;
+    if is_relay_below {
+        // Its requests, thousands, share one turn on the thread; those its
+        // end wakes run on after it. Boxed, so that a device's task has no
+        // room for it.
+        let requests = tokio::task::LocalSet::new();
+        Box::pin(turns::in_turns(requests.run_until(run_session(
+            &hub, session_id, &session, grants, is_device,
+        ))))
+        .await;
+        spawn_local(turns::in_turns(requests));
+    } else {
+        run_session(&hub, session_id, &session, grants, is_device).await;
+    }
     winding.abort();
     hub.reach_below.borrow_mut().remove(&session_id);
     hub.devices.borrow_mut().remove(&session_id);

@@ -84,9 +84,12 @@ datagrams late and then loses the oldest, or loses streams, a slow peer holds up
 only what it serves, a location server that falls behind gets a new snapshot.
 Work over very many devices, such as a whole location list that is sent, taken
 or dropped, is done in portions, and everything else on the thread has its turn
-after each. The relay also has the system's allocator (glibc's) join small
-pieces of freed memory at once; left alone, it joins them all in one go some time
-later, which took 30 ms after a million devices had gone.
+after each. The requests of a relay below, thousands on one session and a task
+each, have one turn together (`turns.rs`): when its link closes they all wake at
+once, and voice does not wait behind them. The relay also has the system's
+allocator (glibc's) join small pieces of freed memory at once; left alone, it
+joins them all in one go some time later, which took 30 ms after a million
+devices had gone.
 QUIC keeps no order between streams, so a track's first stream can come before
 the SUBSCRIBE_OK that names its alias. While a session still owes the relay an
 answer, a stream with an alias nobody knows is held for it, 10 s at most;

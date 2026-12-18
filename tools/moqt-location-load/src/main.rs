@@ -31,12 +31,15 @@
 //!    then also over a second, as while the relay below changes links; then
 //!    the first link closes, then the second. For each, the core relay's
 //!    CPU, and the longest its thread was away from a 1 ms timer.
+//! 7. A relay below links to that core relay and passes on the waiting
+//!    subscriptions of W devices, each a request of its own, for each W of
+//!    `--waiting`; then its link closes. The same figures for both.
 //!
 //! Usage: moqt-location-load [--devices N] [--rates R,R,...] [--seconds S]
-//!                           [--lookup-windows W,W,...]
+//!                           [--lookup-windows W,W,...] [--waiting W,W,...]
 
 use moqt::session::Role;
-use moqt::Message;
+use moqt::{Message, Parameters};
 use moqt_location::{Feed, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
 use moqt_relay::{Limits, Relay};
@@ -65,6 +68,8 @@ struct Gauge {
     changes: AtomicU64,
     snapshots: AtomicU64,
     older_ignored: AtomicU64,
+    /// Subscriptions waiting at a core relay.
+    waiting: AtomicU64,
     /// The longest time between two turns of a 1 ms timer on the thread:
     /// now, and while it connected last, and was idle after.
     gap_us: AtomicU64,
@@ -95,6 +100,9 @@ enum RelayCommand {
     /// Link to a core relay as a relay below it, and give it the track
     /// after a while of nothing; its gap is measured from then on.
     Link(SocketAddr, Arc<Gauge>),
+    /// Link to a core relay as a relay below without a list, and ask it
+    /// for the tracks of this many devices, which wait there.
+    Wait(SocketAddr, u64),
     /// Close the oldest link.
     Unlink,
     Moves {
@@ -259,6 +267,35 @@ fn relay_thread(
                             .await;
                     });
                 }
+                RelayCommand::Wait(address, count) => {
+                    let connection = endpoint
+                        .connect_with(config.clone(), address, "localhost")
+                        .expect("connect")
+                        .await
+                        .expect("connected");
+                    let mut options = vec![implementation_option()];
+                    options.extend(moqt_location::relay_options(b"waits", next_session));
+                    next_session += 1;
+                    let session = Session::start(connection, Role::Client, options)
+                        .await
+                        .expect("session");
+                    links.push_back(session.clone());
+                    for index in 0..count {
+                        let session = session.clone();
+                        spawn_local(async move {
+                            let namespace = moqt_location::device_namespace(&device(index))
+                                .expect("a device's name");
+                            let waiting = Parameters {
+                                rendezvous_timeout: Some(u64::from(u32::MAX)),
+                                ..Parameters::default()
+                            };
+                            let _ = session.subscribe(namespace, b"in".to_vec(), waiting).await;
+                        });
+                        if index % 250 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
                 RelayCommand::Unlink => {
                     let link: Session = links.pop_front().expect("a link");
                     link.close(moqt::session_error::NO_ERROR, "link over");
@@ -349,9 +386,9 @@ fn core_thread(
                     gauge
                         .cpu_ns
                         .store(thread_cpu().as_nanos() as u64, Ordering::Relaxed);
-                    gauge
-                        .devices
-                        .store(relay.stats().located, Ordering::Relaxed);
+                    let stats = relay.stats();
+                    gauge.devices.store(stats.located, Ordering::Relaxed);
+                    gauge.waiting.store(stats.waiting, Ordering::Relaxed);
                 }
             });
         }
@@ -496,6 +533,7 @@ fn main() -> Result<(), Failure> {
     let mut rates: Vec<u64> = vec![1_000, 5_000, 20_000, 50_000];
     let mut seconds = 10u64;
     let mut lookup_windows: Vec<usize> = vec![1, 64];
+    let mut waiting: Vec<u64> = vec![10_000, 50_000];
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
@@ -506,6 +544,7 @@ fn main() -> Result<(), Failure> {
             "--lookup-windows" => {
                 lookup_windows = value.split(',').map(str::parse).collect::<Result<_, _>>()?
             }
+            "--waiting" => waiting = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             other => return Err(format!("unknown option {other}").into()),
         }
     }
@@ -761,6 +800,28 @@ fn main() -> Result<(), Failure> {
             idle_gap as f64 / 1e3,
             (core.cpu() - cpu).as_secs_f64(),
         );
+    }
+
+    // 7. Waiting subscriptions of devices below.
+    for count in waiting {
+        for (step, command, known) in [
+            ("wait", RelayCommand::Wait(core_at, count), count),
+            ("wait-lost", RelayCommand::Unlink, 0),
+        ] {
+            let cpu = core.cpu();
+            core.gap_us.store(0, Ordering::Relaxed);
+            relay_commands.send(command)?;
+            wait_until(step, Duration::from_secs(60), || {
+                core.waiting.load(Ordering::Relaxed) == known
+            });
+            settled(&core);
+            println!(
+                "RESULT phase=waiting step={step}-{count} core_gap_ms={:.1} idle_gap_ms={:.1} core_cpu_s={:.3}",
+                core.gap_us.load(Ordering::Relaxed) as f64 / 1e3,
+                idle_gap as f64 / 1e3,
+                (core.cpu() - cpu).as_secs_f64(),
+            );
+        }
     }
     Ok(())
 }

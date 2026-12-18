@@ -124,6 +124,19 @@ and then closes both. The longest the core relay's thread was away from the
 | The first link closes, the second takes over | 2.7 ms | 3.1 ms |
 | The last link closes, every device goes | 2.9 ms | 3.7 ms |
 
+A relay below also passes on the waiting subscription of every device it has.
+When its link closes they all end. The same timer in the same test, with
+`--waiting 10000,50000,100000`, 5 runs, median:
+
+| Waiting subscriptions over one link | The thread is away for | Its CPU |
+|---|---|---|
+| 10,000 | 3.1 ms | 0.04 s |
+| 50,000 | 9.3 ms | 0.21 s |
+| 100,000 | 20 ms | 0.47 s |
+
+What is left grows with their number: a QUIC connection that ends wakes all its
+open streams in one go.
+
 A million devices fit in the memory of any server. Lookups are asked when a
 subscription or a track wants a device the relay does not have, so their rate
 follows calls and watches, not devices.

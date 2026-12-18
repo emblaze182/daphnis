@@ -1469,6 +1469,66 @@ async fn a_long_list_from_below_comes_and_goes_in_portions() {
     .await
 }
 
+/// A relay below passes on a waiting subscription of every device it has.
+/// When its link closes they all end, and the core relay's thread, which
+/// also carries voice, does everything else between a few of them.
+#[tokio::test]
+async fn the_many_subscriptions_of_a_relay_below_end_a_few_at_a_time() {
+    run(async {
+        // Not more: a debug build counts all tracks again at every change.
+        const DEVICES: u64 = 1_000;
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let connection = Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(pki.client(WAIT / 5), core.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut options = vec![implementation_option()];
+        options.extend(moqt_location::relay_options(b"l", 1));
+        let link = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        let waiting = {
+            let relay = core.relay.clone();
+            move || relay.stats().waiting
+        };
+        for number in 0..DEVICES {
+            let link = link.clone();
+            spawn_local(async move {
+                let device = Namespace::new(["xx", "acme", &format!("{number:07}")]);
+                let waiting = Parameters {
+                    rendezvous_timeout: Some(1 << 40),
+                    ..Parameters::default()
+                };
+                let _ = link.subscribe(device, b"in".to_vec(), waiting).await;
+            });
+        }
+        until(|| waiting() == DEVICES).await;
+
+        // The most that end between two turns of this task.
+        let largest = Rc::new(Cell::new(0));
+        spawn_local({
+            let (waiting, largest) = (waiting.clone(), largest.clone());
+            async move {
+                let mut last = waiting();
+                loop {
+                    tokio::task::yield_now().await;
+                    let now = waiting();
+                    largest.set(largest.get().max(last.saturating_sub(now)));
+                    last = now;
+                }
+            }
+        });
+        link.close(moqt::session_error::NO_ERROR, "over");
+        until(|| waiting() == 0).await;
+        let went = largest.get();
+        assert!(went <= 250, "{went} subscriptions ended at once");
+    })
+    .await
+}
+
 /// QUIC keeps no order between streams: when the packet with the answer to
 /// the core relay's SUBSCRIBE is lost, the list comes before the answer. It
 /// is taken all the same.
