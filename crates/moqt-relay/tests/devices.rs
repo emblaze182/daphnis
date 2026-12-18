@@ -67,6 +67,7 @@ impl CheckingRelay {
             key,
             limits,
             Some(issuer.certificate()),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let server = Endpoint::server(config, loopback()).unwrap();
@@ -95,8 +96,8 @@ impl CheckingRelay {
         device_client_config(
             self.roots(),
             limits,
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            moqt_quic::KeyExchange::P256,
         )
         .unwrap()
     }
@@ -215,7 +216,13 @@ async fn a_probe_needs_a_device_certificate_where_the_relay_checks_them() {
         let relay = checking_relay();
         let limits = || transport(8, 8, Duration::from_secs(10), None).unwrap();
         let probe = |identity| async {
-            let config = moqt_quic::probe_client_config(relay.roots(), limits(), identity).unwrap();
+            let config = moqt_quic::probe_client_config(
+                relay.roots(),
+                limits(),
+                identity,
+                moqt_quic::KeyExchange::P256,
+            )
+            .unwrap();
             relay
                 .endpoint
                 .connect_with(config, relay.address, "localhost")

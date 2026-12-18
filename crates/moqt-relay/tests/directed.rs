@@ -432,8 +432,8 @@ async fn device(world: &World, core: &Core, name: &str) -> Session {
     let config = device_client_config(
         world.roots(),
         transport(8, 8, WAIT, None).unwrap(),
-        leaf.certificate.clone(),
-        leaf.private_key(),
+        Some((leaf.certificate.clone(), leaf.private_key())),
+        moqt_quic::KeyExchange::P256,
     )
     .unwrap();
     let connection = within(

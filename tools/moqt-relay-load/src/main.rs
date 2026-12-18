@@ -13,6 +13,7 @@
 //!                        [--ack-every N] [--device-threads N]
 //!                        [--relays N] [--shared-port 1] [--pin 1]
 //!                        [--below 1]
+//!                        [--key-exchange p256|hybrid-or-p256|hybrid]
 //!
 //! `--relays N` runs N relays, each on a thread and core of its own, on the
 //! same port at 127.0.0.1, 127.0.0.2 and so on, sharing nothing. Devices
@@ -43,6 +44,11 @@
 //! of the device threads and of the subscriber thread is reported too
 //! (`devices_cpu`, `subscribers_cpu`, in cores), to show which side limits.
 //!
+//! `--key-exchange` is what the devices offer: P-256 alone, as the device
+//! does today (the default), the post-quantum hybrid first, as it will,
+//! or the hybrid alone. The subscribers, our own servers, offer the hybrid
+//! first.
+//!
 //! `--ack-every N` makes every side ask its peer to acknowledge once per N
 //! packets or 200 ms, with the QUIC acknowledgement frequency extension.
 //! Zero, the default, leaves QUIC's usual every second packet.
@@ -64,11 +70,11 @@
 use moqt::session::Role;
 use moqt::{Message, Namespace, ObjectContent, ObjectDatagram, Parameters};
 use moqt_quic::shared_port::{self, CoreCids};
-use moqt_quic::{client_config, server_config, transport, Session};
+use moqt_quic::{client_config, device_client_config, server_config, transport, Session};
 use moqt_relay::{Relay, Stats};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
-use quinn::{Endpoint, EndpointConfig, TokioRuntime};
+use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
 use socket2::{Domain, Socket, Type};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -105,6 +111,8 @@ struct Options {
     pin: bool,
     /// The address the load side's sockets are bound to.
     client_ip: IpAddr,
+    /// What the devices offer for the key exchange.
+    key_exchange: moqt_quic::KeyExchange,
 }
 
 /// Which part of the test this process runs.
@@ -255,18 +263,15 @@ fn device_namespace(number: usize) -> Namespace {
     Namespace::new(["rs", "load", &format!("dev{number}")])
 }
 
-/// A session to the relay at `relay`; with a shared port, to its core
-/// `core`.
+/// A session to the relay at `relay` with `config`; with a shared port,
+/// to its core `core`.
 async fn connect(
     options: Options,
     endpoint: &Endpoint,
     relay: SocketAddr,
     core: usize,
-    certificate: &CertificateDer<'static>,
+    mut config: ClientConfig,
 ) -> Result<Session, Failure> {
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.clone())?;
-    let mut config = client_config(roots, limits(options)?)?;
     if options.shared_port {
         shared_port::to_core(&mut config, core);
     }
@@ -399,6 +404,7 @@ fn main() -> Result<(), Failure> {
         shared_port: false,
         pin: false,
         client_ip: [127, 0, 0, 1].into(),
+        key_exchange: moqt_quic::KeyExchange::P256,
     };
     let mut part = Part::Whole;
     let mut control: Option<SocketAddr> = None;
@@ -416,6 +422,7 @@ fn main() -> Result<(), Failure> {
             "--device-threads" => options.device_threads = value.parse::<usize>()?.max(1),
             "--relays" => options.relays = value.parse::<usize>()?.clamp(1, 200),
             "--below" => options.below = value.parse::<u8>()? != 0,
+            "--key-exchange" => options.key_exchange = value.parse()?,
             "--shared-port" => options.shared_port = value.parse::<u8>()? != 0,
             "--pin" => options.pin = value.parse::<u8>()? != 0,
             "--part" => {
@@ -647,6 +654,8 @@ fn run_load(
             move || -> Result<(), Failure> {
                 runtime()?.block_on(async move {
                     let endpoint = client_endpoint(options)?;
+                    let mut roots = RootCertStore::empty();
+                    roots.add(device_certificate)?;
                     tokio::spawn(sample_thread(
                         device_shared.clone(),
                         LoadThread::Devices(thread),
@@ -658,14 +667,17 @@ fn run_load(
                         } else {
                             number % options.relays
                         };
-                        let session = connect(
-                            options,
-                            &endpoint,
-                            relays[index],
-                            index,
-                            &device_certificate,
-                        )
-                        .await?;
+                        // A configuration, and so a ticket store, of its own,
+                        // as each device has: shared, it would resume every
+                        // connection after the first.
+                        let config = device_client_config(
+                            roots.clone(),
+                            limits(options)?,
+                            None,
+                            options.key_exchange,
+                        )?;
+                        let session =
+                            connect(options, &endpoint, relays[index], index, config).await?;
                         tasks.push(tokio::spawn(device(
                             number,
                             options,
@@ -695,6 +707,8 @@ fn run_load(
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let endpoint = client_endpoint(options)?;
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate)?;
             tokio::spawn(sample_thread(
                 subscriber_shared.clone(),
                 LoadThread::Subscribers,
@@ -703,7 +717,8 @@ fn run_load(
             let above = if options.below { 1 } else { relays.len() };
             for _ in 0..options.subscribers {
                 for (index, relay) in relays.iter().take(above).enumerate() {
-                    let session = connect(options, &endpoint, *relay, index, &certificate).await?;
+                    let config = client_config(roots.clone(), limits(options)?)?;
+                    let session = connect(options, &endpoint, *relay, index, config).await?;
                     tasks.push(tokio::spawn(subscriber(
                         options,
                         subscriber_shared.clone(),
@@ -783,7 +798,7 @@ fn run_load(
          relay_dropped={dropped} received={} delivered={:.4} in_per_s={:.0} \
          relay_cpu={:.3} us_per_in={:.2} us_per_out={:.2} p50_ms={:.2} p99_ms={:.2} \
          max_ms={:.2} device_threads={} devices_cpu={:.3} subscribers_cpu={:.3} relays={} \
-         relay_cpu_max={:.3} relay_cpus={} below={} shared_port={} valid={}",
+         relay_cpu_max={:.3} relay_cpus={} below={} shared_port={} valid={} key_exchange={}",
         options.devices,
         options.subscribers,
         options.payload,
@@ -810,6 +825,7 @@ fn run_load(
         u8::from(options.below),
         u8::from(options.shared_port),
         sent as f64 >= wanted * 0.98,
+        options.key_exchange,
     );
     Ok(())
 }

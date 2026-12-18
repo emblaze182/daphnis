@@ -100,9 +100,10 @@ async fn pair(
 #[tokio::test(flavor = "current_thread")]
 async fn an_idle_session_pair_keeps_little() {
     const SESSIONS: usize = 100;
-    // Measured 63,440, steady within 15 bytes. The room left is less
+    // Measured 67,221 with the post-quantum hybrid our ends choose
+    // (63,440 with X25519), steady within 15 bytes. The room left is less
     // than the 2,400 bytes a send buffer kept by either side would add.
-    const BOUND: isize = 65_000;
+    const BOUND: isize = 69_000;
 
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let certificate = CertificateDer::from(generated.cert.der().to_vec());

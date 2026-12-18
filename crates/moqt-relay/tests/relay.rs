@@ -8,7 +8,7 @@ use moqt::{
 };
 use moqt_quic::{
     client_config, implementation_option, probe, probe_client_config, refusal, relay_server_config,
-    transport, Error, NamespaceEvent, Request, RequestEnd, Responder, Session,
+    transport, Error, KeyExchange, NamespaceEvent, Request, RequestEnd, Responder, Session,
 };
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -63,8 +63,14 @@ impl Fixture {
         // The relay starts every session at 8 requests and 8 subgroup
         // streams, as its program does, and raises them with use.
         let relay_start = transport(8, 8, Duration::from_secs(10), None).unwrap();
-        let config =
-            relay_server_config(vec![certificate.clone()], key, relay_start, None).unwrap();
+        let config = relay_server_config(
+            vec![certificate.clone()],
+            key,
+            relay_start,
+            None,
+            KeyExchange::HybridOrP256,
+        )
+        .unwrap();
         let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
         let server = Endpoint::server(config, loopback).unwrap();
         let address = server.local_addr().unwrap();
@@ -87,7 +93,7 @@ impl Fixture {
     async fn probe(&self) -> quinn::Connection {
         let mut roots = RootCertStore::empty();
         roots.add(self.certificate.clone()).unwrap();
-        let config = probe_client_config(roots, limits(), None).unwrap();
+        let config = probe_client_config(roots, limits(), None, KeyExchange::P256).unwrap();
         self.endpoint
             .connect_with(config, self.address, "localhost")
             .unwrap()
@@ -226,6 +232,45 @@ async fn a_connection_beyond_the_handshakes_in_progress_is_refused_at_once() {
         let _second = within(fixture.client()).await;
         until(&fixture.relay, |stats| stats.sessions == 2).await;
         assert_eq!(fixture.relay.stats().handshakes_refused, 1);
+    })
+    .await
+}
+
+/// The relay counts the handshakes of each key exchange, so it shows when
+/// no device uses P-256 any more: our own client takes the post-quantum
+/// hybrid, a device that offers only P-256 gets P-256. A device's NAT
+/// probe offers what the device does, and is counted too: P-256 turned
+/// off would close it as well.
+#[tokio::test]
+async fn the_handshakes_are_counted_by_key_exchange() {
+    run(async {
+        let fixture = Fixture::start();
+        let _ours = within(fixture.quic()).await.unwrap();
+
+        let generated = rcgen::generate_simple_self_signed(vec!["device".to_string()]).unwrap();
+        let certificate = CertificateDer::from(generated.cert.der().to_vec());
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+        let mut roots = RootCertStore::empty();
+        roots.add(fixture.certificate.clone()).unwrap();
+        let offered = KeyExchange::P256;
+        let config =
+            moqt_quic::device_client_config(roots, limits(), Some((certificate, key)), offered)
+                .unwrap();
+        let connecting = fixture
+            .endpoint
+            .connect_with(config, fixture.address, "localhost");
+        let _device = within(connecting.unwrap()).await.unwrap();
+
+        until(&fixture.relay, |stats| {
+            stats.handshakes_hybrid == 1 && stats.handshakes_p256 == 1
+        })
+        .await;
+        let _probe = within(fixture.probe()).await;
+        until(&fixture.relay, |stats| {
+            stats.handshakes_hybrid == 1 && stats.handshakes_p256 == 2
+        })
+        .await;
     })
     .await
 }

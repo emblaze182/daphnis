@@ -315,8 +315,8 @@ impl Pki {
         device_client_config(
             self.roots(),
             self.limits(),
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            moqt_quic::KeyExchange::P256,
         )
         .unwrap()
     }

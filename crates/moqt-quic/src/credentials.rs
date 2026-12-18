@@ -11,7 +11,7 @@
 //! and the client's stored tickets are dropped. The next connection after
 //! a swap is a full handshake, once.
 
-use crate::config::{provider, ConfigError};
+use crate::config::{provider, ConfigError, KeyExchange};
 use quinn::rustls::client::{ClientSessionMemoryCache, ClientSessionStore, ResolvesClientCert};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use quinn::rustls::server::{ClientHello, ProducesTickets, ResolvesServerCert};
@@ -141,10 +141,11 @@ impl Credentials {
         &self,
         roots: rustls::RootCertStore,
     ) -> Result<rustls::ClientConfig, ConfigError> {
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_client_cert_resolver(self.resolver());
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(provider(KeyExchange::HybridOrP256))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_client_cert_resolver(self.resolver());
         tls.resumption = rustls::client::Resumption::store(self.session_store());
         Ok(tls)
     }
@@ -157,7 +158,7 @@ impl Credentials {
         roots: rustls::RootCertStore,
         role: device_auth::ServerRole,
     ) -> Result<rustls::ClientConfig, ConfigError> {
-        let provider = provider();
+        let provider = provider(KeyExchange::HybridOrP256);
         let verifier = Arc::new(crate::any_of_role::AnyOfRole::new(roots, role, &provider));
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -201,7 +202,8 @@ fn certified(
 ) -> Result<(Arc<CertifiedKey>, i64), ConfigError> {
     let (_, not_after) =
         device_auth::validity(&certificate).ok_or("a certificate whose validity cannot be read")?;
-    let certified = CertifiedKey::from_der(vec![certificate], key, &provider())?;
+    // The key exchange plays no part in loading a key.
+    let certified = CertifiedKey::from_der(vec![certificate], key, &provider(KeyExchange::P256))?;
     Ok((Arc::new(certified), not_after))
 }
 

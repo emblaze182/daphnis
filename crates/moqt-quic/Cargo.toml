@@ -16,7 +16,10 @@ getrandom = "0.2"
 moqt = { path = "../moqt" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 # The connection IDs a server started again still takes for its own.
-quinn-proto = { version = "0.11", default-features = false }
+# The key exchange a handshake chose, in its handshake data.
+quinn-proto = { version = "0.11", default-features = false, features = ["__rustls-post-quantum-test"] }
+# The post-quantum hybrid key exchange; ring does the rest of TLS.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 # Stateless reset keys that outlast the process, as quinn's own are made.
 ring = "0.17"
 # The configuration file given with -f.

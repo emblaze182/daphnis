@@ -158,8 +158,11 @@ async fn device(net: &Net, serial: &str) -> (Session, KeyPair, Vec<u8>) {
     let config = device_client_config(
         net.roots.clone(),
         transport(64, 64, Duration::from_secs(10), None).unwrap(),
-        CertificateDer::from(working.certificate.clone()),
-        pkcs8(&key),
+        Some((
+            CertificateDer::from(working.certificate.clone()),
+            pkcs8(&key),
+        )),
+        moqt_quic::KeyExchange::P256,
     )
     .unwrap();
     let connection = Endpoint::client(loopback())

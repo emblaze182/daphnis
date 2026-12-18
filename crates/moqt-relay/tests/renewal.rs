@@ -167,8 +167,8 @@ impl Net {
         let config = device_client_config(
             self.roots(),
             limits(),
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            moqt_quic::KeyExchange::P256,
         )
         .unwrap();
         self.session_with(config, name).await
@@ -904,8 +904,8 @@ async fn a_device_that_can_moves_its_call_to_a_new_session_at_the_same_relay() {
             device_client_config(
                 net.roots(),
                 limits(),
-                leaf.certificate.clone(),
-                leaf.private_key(),
+                Some((leaf.certificate.clone(), leaf.private_key())),
+                moqt_quic::KeyExchange::P256,
             )
             .unwrap()
         };
@@ -1086,8 +1086,8 @@ async fn an_older_session_left_behind_is_closed_once_it_carries_no_call() {
             device_client_config(
                 net.roots(),
                 limits(),
-                leaf.certificate.clone(),
-                leaf.private_key(),
+                Some((leaf.certificate.clone(), leaf.private_key())),
+                moqt_quic::KeyExchange::P256,
             )
             .unwrap()
         };

@@ -213,8 +213,8 @@ async fn device_session(
     let config = device_client_config(
         pki.roots(),
         limits,
-        leaf.certificate.clone(),
-        leaf.private_key(),
+        Some((leaf.certificate.clone(), leaf.private_key())),
+        moqt_quic::KeyExchange::P256,
     )
     .unwrap();
     let any: SocketAddr = match address {
@@ -632,13 +632,9 @@ async fn measure_finding_a_local_relay() {
             let leaf = net.pki.issuer.client(&name).unwrap();
             let count = moqt_location::next_connect_count(0);
             let limits = transport(8, 8, WAIT, None).unwrap();
-            let config = device_client_config(
-                net.pki.roots(),
-                limits,
-                leaf.certificate.clone(),
-                leaf.private_key(),
-            )
-            .unwrap();
+            let identity = Some((leaf.certificate.clone(), leaf.private_key()));
+            let offered = moqt_quic::KeyExchange::P256;
+            let config = device_client_config(net.pki.roots(), limits, identity, offered).unwrap();
             let connect = |address: SocketAddr, server_name: String, count: u64| {
                 let config = config.clone();
                 async move {

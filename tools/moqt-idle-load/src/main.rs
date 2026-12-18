@@ -20,6 +20,7 @@
 //!                       [--relay-handshakes-per-second N]
 //!                       [--relay-buffer BYTES]
 //!                       [--located 0|1] [--auth 0|1]
+//!                       [--key-exchange p256|hybrid-or-p256|hybrid]
 //!                       [--drain PACE [--drain-window S]]
 //!
 //! `--subscribe 0` leaves the SUBSCRIBE out: a session and nothing else,
@@ -28,7 +29,10 @@
 //! see whether the relay's memory grows with use. `--located 1` gives the
 //! relay a name, and each device names itself in its SETUP, so the relay
 //! keeps its location-update track. `--auth 1` gives every device its own
-//! certificate from an issuer the relay checks. `--drain PACE`
+//! certificate from an issuer the relay checks. `--key-exchange` is what
+//! the devices offer, here and over a network: P-256 alone, as the device
+//! does today, the post-quantum hybrid first, as it will, or the hybrid
+//! alone. `--drain PACE`
 //! measures a drain instead of reaching devices: after the quiet
 //! window the relay is sent SIGTERM and drains at PACE devices a second,
 //! and its CPU is measured over `--drain-window` seconds of the drain.
@@ -138,6 +142,8 @@ struct Options {
     sockets: usize,
     rate: u64,
     threads: usize,
+    /// What the devices offer for the key exchange.
+    key_exchange: moqt_quic::KeyExchange,
     /// The idle time of both ends, in seconds; zero for three keep-alives.
     idle: u64,
 }
@@ -405,6 +411,7 @@ fn main() -> Result<(), Failure> {
         rate: 0,
         threads: 0,
         idle: 0,
+        key_exchange: moqt_quic::KeyExchange::P256,
     };
     let mut plan = network::Plan::default();
     let (mut calls, mut call_seconds) = ("0".to_string(), "20".to_string());
@@ -462,6 +469,7 @@ fn main() -> Result<(), Failure> {
             "--subscribe" => options.subscribe = value.parse::<u8>()? != 0,
             "--window" => options.window = value.parse()?,
             "--keepalive" => options.keepalive = value.parse()?,
+            "--key-exchange" => options.key_exchange = value.parse()?,
             "--idle" => options.idle = value.parse()?,
             "--window-reset-after" => plan.window_reset_after = Duration::from_secs(value.parse()?),
             "--handshake-limit-ms" => {
@@ -559,6 +567,7 @@ fn main() -> Result<(), Failure> {
                 mean_rate,
             };
             let rule = drain::Rule {
+                key_exchange: options.key_exchange,
                 keepalive: Duration::from_secs(options.keepalive),
                 idle: Duration::from_secs(options.idle_seconds()),
                 window_start: plan_rule.window_start,
@@ -742,7 +751,12 @@ async fn run(
     let idle = Duration::from_secs(options.idle_seconds());
     // The device sends the keep-alives: only its packets keep a NAT open.
     let keepalive = Some(Duration::from_secs(options.keepalive));
-    let device_config = client_config(roots.clone(), transport(4, 4, idle, keepalive)?)?;
+    let device_config = moqt_quic::device_client_config(
+        roots.clone(),
+        transport(4, 4, idle, keepalive)?,
+        None,
+        options.key_exchange,
+    )?;
     // With certificates, each device its own configuration, made before
     // the clock starts.
     let mut device_configs = Vec::new();
@@ -754,8 +768,8 @@ async fn run(
             device_configs.push(moqt_quic::device_client_config(
                 roots.clone(),
                 transport(4, 4, idle, keepalive)?,
-                leaf.certificate.clone(),
-                leaf.private_key(),
+                Some((leaf.certificate.clone(), leaf.private_key())),
+                options.key_exchange,
             )?);
         }
     }
@@ -928,7 +942,7 @@ async fn run(
          reached={reach} rounds={} down_p50_ms={:.2} down_p99_ms={:.2} down_cpu_us={:.0} \
          up_p50_ms={:.2} up_p99_ms={:.2} up_cpu_us={:.0} \
          waiting_after={} relay_kb_per_device_after={:.2} relay_requests={} relay_streams={} \
-         relay_drops={}",
+         relay_drops={} key_exchange={}",
         options.devices,
         u8::from(options.subscribe),
         options.keepalive,
@@ -952,6 +966,7 @@ async fn run(
         options.relay_requests,
         options.relay_streams,
         relay_drops(relay.port()),
+        options.key_exchange,
     );
     Ok(())
 }

@@ -25,7 +25,13 @@ fn device_config(issuer: &Issuer, leaf: &Leaf) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(issuer.certificate()).unwrap();
     let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
-    device_client_config(roots, limits, leaf.certificate.clone(), leaf.private_key()).unwrap()
+    device_client_config(
+        roots,
+        limits,
+        Some((leaf.certificate.clone(), leaf.private_key())),
+        moqt_quic::KeyExchange::P256,
+    )
+    .unwrap()
 }
 
 async fn connect(

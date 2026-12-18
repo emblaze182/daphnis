@@ -366,6 +366,8 @@ fn goaway_address(uri: &[u8]) -> Option<SocketAddr> {
 /// How the devices connect and come back, for every load.
 #[derive(Clone, Copy, Debug)]
 pub struct Rule {
+    /// What the devices offer for the key exchange.
+    pub key_exchange: moqt_quic::KeyExchange,
     pub keepalive: Duration,
     pub idle: Duration,
     pub window_start: Duration,
@@ -396,8 +398,8 @@ impl FleetPlan {
         let rule = &self.rule;
         format!(
             "fleet first={} count={} a={} b={} rate={} concurrency={} sockets={} cores={} \
-             buffer={} signal={} keepalive_ms={} idle_ms={} window_start_ms={} \
-             window_max_ms={} reset_ms={} handshake_ms={}",
+             buffer={} signal={} key_exchange={} keepalive_ms={} idle_ms={} \
+             window_start_ms={} window_max_ms={} reset_ms={} handshake_ms={}",
             self.first,
             self.count,
             self.relays[0],
@@ -408,6 +410,7 @@ impl FleetPlan {
             self.cores,
             self.buffer,
             u8::from(self.signal),
+            rule.key_exchange,
             rule.keepalive.as_millis(),
             rule.idle.as_millis(),
             rule.window_start.as_millis(),
@@ -442,6 +445,7 @@ impl FleetPlan {
             buffer: get("buffer")?.parse()?,
             signal: get("signal")? == "1",
             rule: Rule {
+                key_exchange: get("key_exchange")?.parse()?,
                 keepalive: ms("keepalive_ms")?,
                 idle: ms("idle_ms")?,
                 window_start: ms("window_start_ms")?,
@@ -576,8 +580,8 @@ impl Fleet {
         let mut config = moqt_quic::device_client_config(
             self.roots.clone(),
             transport(8, 8, rule.idle, Some(rule.keepalive))?,
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            rule.key_exchange,
         )?;
         if self.plan.cores > 1 {
             shared_port::to_core(&mut config, device_core(number, self.plan.cores));
@@ -1984,8 +1988,8 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
             let mut config = moqt_quic::device_client_config(
                 roots.clone(),
                 device_transport()?,
-                leaf.certificate.clone(),
-                leaf.private_key(),
+                Some((leaf.certificate.clone(), leaf.private_key())),
+                rule.key_exchange,
             )?;
             if plan.cores > 1 {
                 shared_port::to_core(&mut config, device_core(number, plan.cores));
@@ -2091,8 +2095,8 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
                     let config = moqt_quic::device_client_config(
                         roots.clone(),
                         transport(4, 4, SILENT_GIVEN_UP, None)?,
-                        leaf.certificate.clone(),
-                        leaf.private_key(),
+                        Some((leaf.certificate.clone(), leaf.private_key())),
+                        rule.key_exchange,
                     )?;
                     let (relay, rate, lasting) = (plan.relays[at], plan.mean_rate, plan.mean_down);
                     tokio::spawn(async move {
@@ -2744,6 +2748,7 @@ mod tests {
             buffer: 8 << 20,
             signal: true,
             rule: Rule {
+                key_exchange: moqt_quic::KeyExchange::HybridOrP256,
                 keepalive: Duration::from_secs(25),
                 idle: Duration::from_secs(75),
                 window_start: Duration::from_secs(5),

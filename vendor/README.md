@@ -25,6 +25,16 @@ Find the change with `grep -n "upstream 0f9432f" -r vendor/`. Once a
 `quinn-proto` release contains it, update `quinn` and delete this copy
 and the `[patch.crates-io]` entry.
 
+`moqt-quic` turns on the crate's feature `__rustls-post-quantum-test`,
+which adds the key exchange a handshake chose to its handshake data
+(`negotiated_key_exchange_group`); the relay counts its handshakes by
+it. The feature's name marks it as upstream's own, for its tests: on
+any update, check that the field is still there, or that a release has
+made it public. With the feature on, the handshake data panics if it is
+asked for while a server waits for the key share it asked again for:
+read it only from a connection that is up, as `moqt_quic::key_exchange`
+says.
+
 ## quinn 0.11.12
 
 Licence: MIT OR Apache-2.0 (unchanged).

@@ -60,7 +60,7 @@ use crate::{
 };
 use moqt::session::Role;
 use moqt::{Namespace, ObjectContent, ObjectDatagram, Parameters};
-use moqt_quic::{client_config, shared_port, transport, Session, TrackWatch};
+use moqt_quic::{shared_port, transport, Session, TrackWatch};
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::RootCertStore;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
@@ -741,8 +741,8 @@ fn device_config(
         moqt_quic::device_client_config(
             roots.clone(),
             transport(8, 8, idle, keepalive)?,
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            options.key_exchange,
         )?
     } else {
         shared.clone()
@@ -1356,7 +1356,12 @@ async fn measure(
     roots.add(CertificateDer::from(issuer.certificate().to_vec()))?;
     let idle = Duration::from_secs(options.idle_seconds());
     let keepalive = Some(Duration::from_secs(options.keepalive));
-    let shared = client_config(roots.clone(), transport(8, 8, idle, keepalive)?)?;
+    let shared = moqt_quic::device_client_config(
+        roots.clone(),
+        transport(8, 8, idle, keepalive)?,
+        None,
+        options.key_exchange,
+    )?;
     let endpoints = (0..options.sockets.max(1))
         .map(|_| endpoint(options.buffer))
         .collect::<Result<Vec<_>, _>>()?;

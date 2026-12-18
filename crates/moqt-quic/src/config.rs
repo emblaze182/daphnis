@@ -3,6 +3,7 @@
 
 use crate::Credentials;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use quinn::rustls::server::WebPkiClientVerifier;
 use quinn::rustls::{self, RootCertStore};
@@ -12,8 +13,82 @@ use std::time::Duration;
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
 
-pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// The key exchanges an end offers, or a server accepts, in order of
+/// preference. The hybrid joins ML-KEM-768 to P-256, so a key stays safe
+/// even if a flaw is found in ML-KEM; P-256 alone is what devices use
+/// until they move to the hybrid, and is turned off once they have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyExchange {
+    /// The post-quantum hybrid only.
+    Hybrid,
+    /// The hybrid first, and P-256 alone.
+    HybridOrP256,
+    /// P-256 alone: the device's today.
+    P256,
+}
+
+impl KeyExchange {
+    fn groups(self) -> Vec<&'static dyn SupportedKxGroup> {
+        let hybrid = rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768;
+        let p256 = rustls::crypto::ring::kx_group::SECP256R1;
+        match self {
+            KeyExchange::Hybrid => vec![hybrid],
+            KeyExchange::HybridOrP256 => vec![hybrid, p256],
+            KeyExchange::P256 => vec![p256],
+        }
+    }
+}
+
+/// Each key exchange's name, as a setting is written and shown.
+const KEY_EXCHANGE_NAMES: [(KeyExchange, &str); 3] = [
+    (KeyExchange::Hybrid, "hybrid"),
+    (KeyExchange::HybridOrP256, "hybrid-or-p256"),
+    (KeyExchange::P256, "p256"),
+];
+
+impl std::str::FromStr for KeyExchange {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        KEY_EXCHANGE_NAMES
+            .iter()
+            .find(|(_, known)| *known == name)
+            .map(|(key_exchange, _)| *key_exchange)
+            .ok_or_else(|| format!("no key exchange {name}: hybrid, hybrid-or-p256 or p256"))
+    }
+}
+
+impl std::fmt::Display for KeyExchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (_, name) = KEY_EXCHANGE_NAMES
+            .iter()
+            .find(|(key_exchange, _)| key_exchange == self)
+            .expect("every key exchange is named");
+        f.write_str(name)
+    }
+}
+
+/// The key exchange a connection's handshake chose, the hybrid or P-256;
+/// `None` for any other, which none of our ends offers or accepts. Only
+/// for a connection that is up: quinn-proto panics if asked while a
+/// server waits for the key share it asked again for.
+pub fn key_exchange(connection: &quinn::Connection) -> Option<KeyExchange> {
+    let data = connection
+        .handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?;
+    match data.negotiated_key_exchange_group {
+        rustls::NamedGroup::secp256r1MLKEM768 => Some(KeyExchange::Hybrid),
+        rustls::NamedGroup::secp256r1 => Some(KeyExchange::P256),
+        _ => None,
+    }
+}
+
+/// ring's TLS, but for the key exchange.
+pub(crate) fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = key_exchange.groups();
+    Arc::new(provider)
 }
 
 /// Transport settings for a session.
@@ -72,20 +147,22 @@ pub fn server_config_from(
     transport: TransportConfig,
     device_issuer: Option<CertificateDer<'static>>,
 ) -> Result<ServerConfig, ConfigError> {
-    let builder = server_builder(device_issuer)?;
+    let builder = server_builder(device_issuer, KeyExchange::HybridOrP256)?;
     let mut tls = builder.with_cert_resolver(credentials.resolver());
     tls.ticketer = credentials.ticketer();
     finish_server(tls, transport, &[moqt::ALPN])
 }
 
 /// A relay's server configuration, as [`server_config_from`], that also
-/// takes the NAT probe's ALPN ([`crate::probe`]) on the same port.
+/// takes the NAT probe's ALPN ([`crate::probe`]) on the same port, and
+/// only the key exchanges in `key_exchange`.
 pub fn relay_server_config_from(
     credentials: &Credentials,
     transport: TransportConfig,
     device_issuer: Option<CertificateDer<'static>>,
+    key_exchange: KeyExchange,
 ) -> Result<ServerConfig, ConfigError> {
-    let builder = server_builder(device_issuer)?;
+    let builder = server_builder(device_issuer, key_exchange)?;
     let mut tls = builder.with_cert_resolver(credentials.resolver());
     tls.ticketer = credentials.ticketer();
     finish_server(tls, transport, &[moqt::ALPN, crate::probe::ALPN])
@@ -93,14 +170,16 @@ pub fn relay_server_config_from(
 
 /// A relay's server configuration with one certificate, as
 /// [`server_config`] or [`device_server_config`], that also takes the NAT
-/// probe's ALPN.
+/// probe's ALPN, and only the key exchanges in `key_exchange`.
 pub fn relay_server_config(
     certificates: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     transport: TransportConfig,
     device_issuer: Option<CertificateDer<'static>>,
+    key_exchange: KeyExchange,
 ) -> Result<ServerConfig, ConfigError> {
-    let mut tls = server_builder(device_issuer)?.with_single_cert(certificates, key)?;
+    let mut tls =
+        server_builder(device_issuer, key_exchange)?.with_single_cert(certificates, key)?;
     tls.ticketer = rustls::crypto::ring::Ticketer::new()?;
     finish_server(tls, transport, &[moqt::ALPN, crate::probe::ALPN])
 }
@@ -109,15 +188,17 @@ type ServerBuilder = rustls::ConfigBuilder<rustls::ServerConfig, rustls::server:
 
 fn server_builder(
     device_issuer: Option<CertificateDer<'static>>,
+    key_exchange: KeyExchange,
 ) -> Result<ServerBuilder, ConfigError> {
-    let builder = rustls::ServerConfig::builder_with_provider(provider())
+    let provider = provider(key_exchange);
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
     let builder = match device_issuer {
         None => builder.with_no_client_auth(),
         Some(issuer) => {
             let mut roots = RootCertStore::empty();
             roots.add(issuer)?;
-            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .allow_unauthenticated()
                 .build()?;
             builder.with_client_cert_verifier(verifier)
@@ -132,7 +213,8 @@ fn server_config_with(
     transport: TransportConfig,
     device_issuer: Option<CertificateDer<'static>>,
 ) -> Result<ServerConfig, ConfigError> {
-    let mut tls = server_builder(device_issuer)?.with_single_cert(certificates, key)?;
+    let mut tls = server_builder(device_issuer, KeyExchange::HybridOrP256)?
+        .with_single_cert(certificates, key)?;
     // Stateless: the ticket key stays in this process, rotated every 6
     // hours with the previous one kept, and nothing is stored per client.
     tls.ticketer = rustls::crypto::ring::Ticketer::new()?;
@@ -158,7 +240,13 @@ pub fn client_config(
     roots: RootCertStore,
     transport: TransportConfig,
 ) -> Result<ClientConfig, ConfigError> {
-    client_config_with(roots, transport, None)
+    client_config_alpn(
+        roots,
+        transport,
+        None,
+        moqt::ALPN,
+        KeyExchange::HybridOrP256,
+    )
 }
 
 /// A server's client configuration: it shows its certificate,
@@ -170,19 +258,27 @@ pub fn server_client_config(
     certificate: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ClientConfig, ConfigError> {
-    client_config_with(roots, transport, Some((certificate, key)))
+    let identity = Some((certificate, key));
+    client_config_alpn(
+        roots,
+        transport,
+        identity,
+        moqt::ALPN,
+        KeyExchange::HybridOrP256,
+    )
 }
 
-/// A device's client configuration: it shows its certificate and
-/// keeps the tickets it is given, to resume its next connect. Each device
-/// has its own.
+/// A device's client configuration: it shows its certificate, where the
+/// relay checks them, and keeps the tickets it is given, to resume its
+/// next connect. Each device has its own. `key_exchange` is what the
+/// device offers: P-256 alone today, the hybrid once it has moved.
 pub fn device_client_config(
     roots: RootCertStore,
     transport: TransportConfig,
-    certificate: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+    key_exchange: KeyExchange,
 ) -> Result<ClientConfig, ConfigError> {
-    client_config_with(roots, transport, Some((certificate, key)))
+    client_config_alpn(roots, transport, identity, moqt::ALPN, key_exchange)
 }
 
 /// A client configuration that shows `credentials`, whatever they are at
@@ -219,21 +315,15 @@ pub fn client_config_for_any(
 }
 
 /// A NAT probe's client configuration ([`crate::probe`]): the probe's ALPN,
-/// and the device's certificate where the relay checks them.
+/// the device's certificate where the relay checks them, and the key
+/// exchange the device offers.
 pub fn probe_client_config(
     roots: RootCertStore,
     transport: TransportConfig,
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+    key_exchange: KeyExchange,
 ) -> Result<ClientConfig, ConfigError> {
-    client_config_alpn(roots, transport, identity, crate::probe::ALPN)
-}
-
-fn client_config_with(
-    roots: RootCertStore,
-    transport: TransportConfig,
-    identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
-) -> Result<ClientConfig, ConfigError> {
-    client_config_alpn(roots, transport, identity, moqt::ALPN)
+    client_config_alpn(roots, transport, identity, crate::probe::ALPN, key_exchange)
 }
 
 fn client_config_alpn(
@@ -241,8 +331,9 @@ fn client_config_alpn(
     transport: TransportConfig,
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
     alpn: &[u8],
+    key_exchange: KeyExchange,
 ) -> Result<ClientConfig, ConfigError> {
-    let builder = rustls::ClientConfig::builder_with_provider(provider())
+    let builder = rustls::ClientConfig::builder_with_provider(provider(key_exchange))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots);
     let mut tls = match identity {

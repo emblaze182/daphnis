@@ -217,8 +217,8 @@ async fn device(pki: &Pki, at: &Named, name: &str) -> Session {
     let config = device_client_config(
         pki.roots(),
         limits,
-        leaf.certificate.clone(),
-        leaf.private_key(),
+        Some((leaf.certificate.clone(), leaf.private_key())),
+        moqt_quic::KeyExchange::P256,
     )
     .unwrap();
     let connection = Endpoint::client(loopback())

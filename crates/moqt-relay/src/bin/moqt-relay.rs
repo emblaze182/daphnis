@@ -11,7 +11,7 @@
 //!                   [--handshake-within SECONDS] [--probes N]
 //!                   --network NAME
 //!                   [--goaway-timeout SECONDS] [--name NAME]
-//!                   [--device-issuer FILE]
+//!                   [--device-issuer FILE] [--key-exchange NAME]
 //!                   [--count-ahead SECONDS]
 //!                   [--location-server ADDRESS[,ADDRESS]
 //!                    --location-trust FILE [--location-server-name NAME]]
@@ -325,6 +325,12 @@
 //! with TLS tickets. `--count-ahead` is how far ahead of
 //! the relay's clock a device's connect count may be, 600 s by
 //! default.
+//!
+//! `--key-exchange` is what the relay takes in the handshake:
+//! `hybrid-or-p256` (the default) takes the post-quantum hybrid of
+//! ML-KEM-768 and P-256, and P-256 alone, which devices offer until they
+//! move; `hybrid` takes only the hybrid, once no device uses P-256, which
+//! the statistics' `handshakes_p256` shows; `p256` takes only P-256.
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.
@@ -405,6 +411,7 @@ fn main() -> Result<(), Failure> {
     let mut key_file = None;
     let mut limits = Limits::default();
     let mut idle = DEVICE_IDLE.as_secs();
+    let mut key_exchange = moqt_quic::KeyExchange::HybridOrP256;
     let mut stats = 0u64;
     let mut name: Option<String> = None;
     let mut device_issuer = None;
@@ -467,6 +474,7 @@ fn main() -> Result<(), Failure> {
             "--max-sessions" => limits.sessions_max = value.parse()?,
             "--handshakes" => limits.handshakes_max = value.parse()?,
             "--handshakes-per-second" => limits.handshakes_per_second = value.parse()?,
+            "--key-exchange" => key_exchange = value.parse()?,
             "--probes" => limits.probes_max = value.parse()?,
             "--handshake-within" => {
                 limits.handshake_within = Duration::from_secs(value.parse::<u64>()?.max(1))
@@ -1004,7 +1012,8 @@ fn main() -> Result<(), Failure> {
         Some(issuer) => Some(CertificateDer::from(std::fs::read(issuer)?)),
         None => None,
     };
-    let config = relay_server_config_from(&credentials, starting, issuer_certificate)?;
+    let config =
+        relay_server_config_from(&credentials, starting, issuer_certificate, key_exchange)?;
     // Kept in a file, so a relay started again ends the connections it
     // had at their next packet.
     let reset_secret = match &reset_key {

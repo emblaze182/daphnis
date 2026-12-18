@@ -201,8 +201,8 @@ use moqt::{
     Namespace, ObjectDatagram, Parameters, RequestError, SubgroupHeader,
 };
 use moqt_quic::{
-    implementation_option, refusal, Error, Incoming, Request, RequestEnd, Session, SubgroupStream,
-    SubgroupWriter,
+    implementation_option, refusal, Error, Incoming, KeyExchange, Request, RequestEnd, Session,
+    SubgroupStream, SubgroupWriter,
 };
 use rules::{Grants, Limited, RelayScopes, Rules, Serving, Want};
 use std::cell::{Cell, RefCell};
@@ -817,6 +817,10 @@ pub struct Stats {
     /// Connections refused for coming faster than
     /// `Limits::handshakes_per_second`.
     pub handshakes_paced: u64,
+    /// Handshakes done with the post-quantum hybrid, and with P-256
+    /// alone: once no device uses P-256 any more, it can be turned off.
+    pub handshakes_hybrid: u64,
+    pub handshakes_p256: u64,
     /// NAT probes held now, pongs sent, and probes refused for having no
     /// device's certificate where one is needed or for being one too many.
     pub probes: u64,
@@ -1962,6 +1966,8 @@ struct Hub {
     handshakes_refused: Cell<u64>,
     handshakes_late: Cell<u64>,
     handshakes_paced: Cell<u64>,
+    handshakes_hybrid: Cell<u64>,
+    handshakes_p256: Cell<u64>,
     /// New connections under `Limits::handshakes_per_second`.
     pace: RefCell<Pace>,
     probes: Cell<u64>,
@@ -2828,6 +2834,8 @@ impl Relay {
             handshakes_refused: hub.handshakes_refused.get(),
             handshakes_late: hub.handshakes_late.get(),
             handshakes_paced: hub.handshakes_paced.get(),
+            handshakes_hybrid: hub.handshakes_hybrid.get(),
+            handshakes_p256: hub.handshakes_p256.get(),
             probes: hub.probes.get(),
             pongs: hub.pongs.get(),
             probes_refused: hub.probes_refused.get(),
@@ -5250,6 +5258,11 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
             return;
         }
     };
+    match moqt_quic::key_exchange(&connection) {
+        Some(KeyExchange::Hybrid) => add(&hub.handshakes_hybrid, 1),
+        Some(KeyExchange::P256) => add(&hub.handshakes_p256, 1),
+        _ => {}
+    }
     // A NAT probe on the same port, told apart by its ALPN: no session.
     if moqt_quic::probe::is_probe(&connection) {
         drop(place);

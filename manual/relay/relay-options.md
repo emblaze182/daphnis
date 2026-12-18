@@ -190,6 +190,22 @@ With `--device-issuer`:
   `NAME.core-relay.NETWORK`. A connection to a server whose certificate
   names another role or name is closed.
 
+## Key exchange
+
+| Option | Default | What it does |
+|---|---|---|
+| `--key-exchange hybrid-or-p256` | `hybrid-or-p256` | Takes ML-KEM-768 with P-256, which is post-quantum, and P-256 alone |
+| `--key-exchange hybrid` | | Takes only ML-KEM-768 with P-256: a device that offers P-256 alone cannot connect |
+| `--key-exchange p256` | | Takes only P-256 |
+
+Our own ends, and the relay where it connects out, offer ML-KEM-768
+with P-256 first. A device takes what it offers. The statistics count
+the handshakes of each since the relay started, `handshakes_hybrid` and
+`handshakes_p256`, a device's NAT probes with its sessions: once
+`handshakes_p256` stays at zero on every relay over a time in which
+every device has connected again, every device has moved, and
+`--key-exchange hybrid` turns P-256 off.
+
 ## Devices' rights
 
 | Option | Default | What it does |

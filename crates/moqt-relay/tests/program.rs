@@ -346,9 +346,13 @@ async fn the_program_answers_a_probe_on_its_port() {
         roots
             .add(CertificateDer::from(program.certificate.clone()))
             .unwrap();
-        let config =
-            moqt_quic::probe_client_config(roots, transport(8, 8, WAIT, None).unwrap(), None)
-                .unwrap();
+        let config = moqt_quic::probe_client_config(
+            roots,
+            transport(8, 8, WAIT, None).unwrap(),
+            None,
+            moqt_quic::KeyExchange::P256,
+        )
+        .unwrap();
         let probe = within(
             Endpoint::client(([127, 0, 0, 1], 0).into())
                 .unwrap()
@@ -1049,8 +1053,8 @@ async fn a_relay_on_two_cores_checks_devices_and_hands_them_over_between_cores()
             let mut config = moqt_quic::device_client_config(
                 roots,
                 transport(8, 8, WAIT, None).unwrap(),
-                leaf.certificate.clone(),
-                leaf.private_key(),
+                Some((leaf.certificate.clone(), leaf.private_key())),
+                moqt_quic::KeyExchange::P256,
             )
             .unwrap();
             moqt_quic::shared_port::to_core(&mut config, core);
@@ -2763,8 +2767,8 @@ async fn a_reporting_relay_drains_to_the_relays_a_director_names() {
             let mut config = moqt_quic::device_client_config(
                 roots(),
                 transport(8, 8, WAIT, None).unwrap(),
-                device_leaf.certificate.clone(),
-                device_leaf.private_key(),
+                Some((device_leaf.certificate.clone(), device_leaf.private_key())),
+                moqt_quic::KeyExchange::P256,
             )
             .unwrap();
             if fault {

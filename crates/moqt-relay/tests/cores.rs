@@ -88,8 +88,8 @@ impl Server {
         let config = device_client_config(
             roots,
             transport(8, 8, Duration::from_secs(10), None).unwrap(),
-            leaf.certificate.clone(),
-            leaf.private_key(),
+            Some((leaf.certificate.clone(), leaf.private_key())),
+            moqt_quic::KeyExchange::P256,
         )
         .unwrap();
         let connection = within(
