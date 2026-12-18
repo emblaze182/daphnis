@@ -56,8 +56,6 @@ before the latest changes to the memory a connection takes.
 - **A stolen device key can be used to renew** until the name is blocked, and a
   call server's or director's session is held to no list of names at a relay
   ([Security](security.md#where-the-protection-ends)).
-- **A block list the issuer may not open counts as empty,** without an alert:
-  a blocked device or server is then renewed again.
 - **One stall not explained.** In one of the AWS runs of 10 minutes, with
   150,000 devices and 300 calls on one core, about 2 s passed in which 50,353
   datagrams were dropped.

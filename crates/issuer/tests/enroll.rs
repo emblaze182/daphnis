@@ -346,6 +346,93 @@ fn a_birth_certificate_must_name_a_serial() {
     assert!(ours.birth_certificate("xx/acme/x", None, 20).is_err());
 }
 
+/// A block list that is there but cannot be read: who is on it is then
+/// not known, so no one is given a certificate in any way, and an alert
+/// says so once each time that starts, not for each who asks. A list that is not there blocks
+/// no one. (A folder of its name stands for one without the right to read
+/// it, as the tests may run as root.)
+#[test]
+fn a_block_list_that_cannot_be_read_gives_no_certificate() {
+    use device_auth::ServerRole;
+    let dir = temp_dir("block-list");
+    let factory = Authority::new("test factory CA", 30).unwrap();
+    let issuer = Authority::new("test issuer", 20).unwrap();
+    let (provisioner, _) = issuer
+        .server_certificate(ServerRole::Provisioner, "automation", &[], 7)
+        .unwrap();
+    let rules = Rules {
+        birth_name: NAME.to_string(),
+        ..Rules::default()
+    };
+    let enrollment = Enrollment::new(issuer, factory.der().to_vec(), rules, dir.0.clone());
+    std::fs::write(dir.0.join("inventory.txt"), "core-relay c1\n").unwrap();
+    let (birth, _) = factory.birth_certificate(A, None, 20).unwrap();
+    enrollment
+        .issue_server(ServerRole::CoreRelay, "c1", &[], &[], &[])
+        .unwrap();
+    let code = enrollment
+        .enrollment_code(ServerRole::CoreRelay, "c1")
+        .unwrap();
+    let ask = |name: &str| request(name, &KeyPair::generate().unwrap());
+    let device = NAME.replace("{serial}", A);
+    let by_birth = || enrollment.birth(&birth, &ask(&device), "192.0.2.1");
+    let by_code = || {
+        let name = device_auth::server_name(ServerRole::CoreRelay, "c1");
+        enrollment.enroll_with_code(&code, &ask(&name), "192.0.2.1")
+    };
+    let by_provisioner = || {
+        let name = device_auth::server_name(ServerRole::Provisioner, "automation");
+        enrollment.renew_provisioner(&provisioner, &ask(&name), "192.0.2.1")
+    };
+
+    let list = dir.0.join("blocked.txt");
+    let spoils: [fn(&std::path::Path); 2] = [
+        |list| std::fs::create_dir(list).unwrap(),
+        |list| std::fs::write(list, b"\xff\n").unwrap(),
+    ];
+    for spoil in spoils {
+        spoil(&list);
+        let ways = [
+            ("birth", by_birth()),
+            ("code", by_code()),
+            ("provisioner", by_provisioner()),
+            ("renewal", enrollment.renew(&device, &[], "c1")),
+            (
+                "server renewal",
+                enrollment.renew_server(ServerRole::CoreRelay, "c1", &[], "c1"),
+            ),
+        ];
+        let said = ways.map(|(way, given)| (way, given.map(|issued| issued.name)));
+        assert!(
+            said.iter()
+                .all(|(_, why)| *why == Err("the block list cannot be read".to_string())),
+            "{said:#?}"
+        );
+        if list.is_dir() {
+            std::fs::remove_dir(&list).unwrap();
+        } else {
+            std::fs::remove_file(&list).unwrap();
+        }
+    }
+    let alerts = std::fs::read_to_string(dir.0.join("alerts.log")).unwrap();
+    assert_eq!(alerts.matches("block list").count(), 1, "{alerts}");
+
+    // Without a list no one is blocked, and the code was not used up.
+    for (way, given) in [
+        ("birth", by_birth()),
+        ("code", by_code()),
+        ("provisioner", by_provisioner()),
+    ] {
+        assert!(given.is_ok(), "{way}: {:?}", given.err());
+    }
+
+    // Unreadable once more, for another reason: said again at once.
+    spoils[1](&list);
+    assert!(by_birth().is_err());
+    let alerts = std::fs::read_to_string(dir.0.join("alerts.log")).unwrap();
+    assert_eq!(alerts.matches("block list").count(), 2, "{alerts}");
+}
+
 #[test]
 fn a_blocked_serial_and_a_clone_are_refused() {
     let dir = temp_dir("blocked");

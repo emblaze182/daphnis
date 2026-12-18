@@ -39,8 +39,8 @@ logs.
 - **The issuer**: `issuer status` prints how many names have a certificate and
   what needs a look (not renewed with a quarter of its life left, ended, alerts
   of the last day) and exits with 2 when anything does, for a monitoring system
-  to call; `--all yes` lists every one. Alerts (a clone, an inventory that
-  cannot be read) are also written to `alerts.log`.
+  to call; `--all yes` lists every one. Alerts (a clone, an inventory or
+  block list that cannot be read) are also written to `alerts.log`.
 
 ## Certificates while running
 

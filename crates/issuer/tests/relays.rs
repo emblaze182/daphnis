@@ -252,7 +252,7 @@ async fn a_renewal_takes_what_the_inventory_says_now() {
 /// known.
 #[tokio::test]
 async fn an_unreadable_inventory_gives_no_renewal() {
-    no_renewal_from("inventory-bad", |inventory| {
+    no_renewal_from("inventory-bad", "inventory.txt", "inventory", |inventory| {
         std::fs::write(inventory, "relay l1 serves\n").unwrap();
     })
     .await;
@@ -263,15 +263,31 @@ async fn an_unreadable_inventory_gives_no_renewal() {
 /// to read it, as the tests may run as root.)
 #[tokio::test]
 async fn an_inventory_that_cannot_be_opened_gives_no_renewal() {
-    no_renewal_from("inventory-closed", |inventory| {
-        std::fs::create_dir(inventory).unwrap();
+    no_renewal_from(
+        "inventory-closed",
+        "inventory.txt",
+        "inventory",
+        |inventory| {
+            std::fs::create_dir(inventory).unwrap();
+        },
+    )
+    .await;
+}
+
+/// So does a block list that is there but cannot be opened: it does not
+/// count as empty.
+#[tokio::test]
+async fn a_block_list_that_cannot_be_opened_gives_no_renewal() {
+    no_renewal_from("blocked-closed", "blocked.txt", "block list", |list| {
+        std::fs::create_dir(list).unwrap();
     })
     .await;
 }
 
-/// A server asks for its renewal after `spoil` was given the inventory's
-/// path: it keeps its certificate, and an alert names the inventory.
-async fn no_renewal_from(test: &str, spoil: fn(&std::path::Path)) {
+/// A server asks for its renewal after `spoil` was given the path of the
+/// issuer's `file`: it keeps its certificate, and the answer and an alert
+/// say `named`.
+async fn no_renewal_from(test: &str, file: &str, named: &str, spoil: fn(&std::path::Path)) {
     run(async {
         let net = start(test).await;
         let shows = credentials(
@@ -285,16 +301,16 @@ async fn no_renewal_from(test: &str, spoil: fn(&std::path::Path)) {
                 )
                 .unwrap(),
         );
-        spoil(&net.dir.join("inventory.txt"));
+        spoil(&net.dir.join(file));
         let old = shows.certificate();
         let renewed = within(renew_once(&net.renewal("l1", &shows))).await;
-        let why = renewed.expect_err("renewed from an unreadable inventory");
+        let why = renewed.expect_err("renewed with an unreadable file");
         // The server is told why, not where the issuer keeps its files.
-        assert!(why.contains("inventory"), "{why}");
+        assert!(why.contains(named), "{why}");
         assert!(!why.contains(&*net.dir.to_string_lossy()), "{why}");
         assert_eq!(shows.certificate(), old);
         let alerts = std::fs::read_to_string(net.dir.join("alerts.log")).unwrap_or_default();
-        assert!(alerts.contains("inventory"), "{alerts}");
+        assert!(alerts.contains(named), "{alerts}");
     })
     .await;
 }

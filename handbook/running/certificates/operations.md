@@ -47,17 +47,17 @@ and what needs a look:
   and no renewal;
 - one that ended and is not blocked;
 - an alert of the last `--alert-hours` (24): a name renewing from two places, a
-  code used again, the door's limit reached, an inventory that could not be
-  read, the door's own certificate that could not be made anew;
+  code used again, the door's limit reached, an inventory or block list that
+  could not be read, the door's own certificate that could not be made anew;
 - lines of `enrolled.log` it cannot read.
 
 It also lists servers in the inventory with no certificate yet; they do
 not count as needing a look.
 
-Run it from monitoring: exit status `2` means something needs a look. A
-directory or file that is not there reads as empty, so a wrong `--dir`
-gives `0 certificates` and exit status `0`: check that the count is not
-zero.
+Run it from monitoring: exit status `2` means something needs a look, `1` that
+`status` could not read a file itself and says which. A directory or file that
+is not there reads as empty, so a wrong `--dir` gives `0 certificates` and exit
+status `0`: check that the count is not zero.
 
 ## Blocking
 
@@ -75,8 +75,11 @@ issuer block --network relay-net --dir issuer --reason "lost" xx/acme/site1/d7
 - A server is blocked by its short name in every role: `block c1` stops
   the renewal of `c1.core-relay` and of `c1.location-server` alike.
 - To lift a block, delete its line from `blocked.txt`.
-- Keep `blocked.txt` readable for the issuer. One it may not open counts as
-  empty, without an alert, and what is on it is renewed again.
+- A `blocked.txt` the issuer cannot read stops every certificate it would give
+  at the door or by renewal, as who is blocked is then not known, and raises an
+  alert, again every hour while requests come. Nothing is cut: certificates in
+  use go on until they end, and requests succeed again once it can be read. A
+  missing file blocks nobody.
 
 This is also how a server is taken out of service: block it, and its
 certificate runs out.
@@ -88,6 +91,7 @@ certificate runs out.
 | A new server does not get a certificate with its code | The code is used, or older than 15 minutes, or its role and name are not the server's inventory line |
 | `... is not in the inventory` | Add the server's line before asking for its code |
 | Devices are not renewed | The issuer does not watch the core relay they are on (`--relay`), or not their prefix (`--watch`) |
+| `the block list cannot be read` | The issuer may not open `blocked.txt`, or it is not plain text (UTF-8). No one gets a certificate until it can be read |
 | A server's change in the inventory does not show | It takes effect at the server's next renewal, after a third of its certificate's life |
 | `status` shows a name renewing from two places | Two machines use one name, or a key was copied. Block it if in doubt |
 | The door's limit alert | More connections than `--door-per-second`, such as after a large outage, or a flood. The rest are refused before the handshake |

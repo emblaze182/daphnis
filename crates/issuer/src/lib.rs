@@ -309,6 +309,9 @@ pub struct Enrollment {
     code_key: ring::hmac::Key,
     /// The numbers of codes used, until they expire.
     used: Mutex<HashMap<String, i64>>,
+    /// When the last alert of a block list that cannot be read was raised;
+    /// none since it was last read.
+    list_unread: Mutex<Option<Instant>>,
     /// The door's counts against its limits (`moqt_quic::gate`).
     gate: Mutex<moqt_quic::gate::Gate>,
     /// The door's handshakes since the start, by the key exchange they
@@ -318,6 +321,11 @@ pub struct Enrollment {
 
 /// The shortest time between two renewals of one name.
 const RENEW_MIN: Duration = Duration::from_secs(60);
+
+/// How long after an alert that the block list cannot be read the next one
+/// comes, while it stays so: every device that asks is refused then, and
+/// asks again.
+const LIST_ALERT_AGAIN: Duration = Duration::from_secs(3600);
 
 impl Enrollment {
     pub fn new(issuer: Authority, factory: Vec<u8>, rules: Rules, dir: PathBuf) -> Enrollment {
@@ -331,6 +339,7 @@ impl Enrollment {
             keys: Mutex::new(HashMap::new()),
             code_key: code_key(&dir),
             used: Mutex::new(HashMap::new()),
+            list_unread: Mutex::new(None),
             gate: Mutex::new(gate),
             handshakes: moqt_quic::KeyExchangeCounts::default(),
             dir,
@@ -395,9 +404,7 @@ impl Enrollment {
             return Err(format!("birth certificate with a bad serial {serial:?}"));
         }
         let name = self.rules.birth_name.replace("{serial}", &serial);
-        if self.blocked(&serial, &name) {
-            return Err(format!("{name} is blocked"));
-        }
+        self.not_blocked(&serial, &name)?;
         let shown_key = certificate.public_key().subject_public_key.data.to_vec();
         let (asked, key) = self.checked_request(request, &shown_key)?;
         if asked != name {
@@ -418,9 +425,7 @@ impl Enrollment {
         let Some(serial) = self.serial_of(name) else {
             return Err(format!("{name:?} is no name this issuer renews"));
         };
-        if self.blocked(serial, name) {
-            return Err(format!("{name} is blocked"));
-        }
+        self.not_blocked(serial, name)?;
         let request = self.proven(envelope, name)?;
         let last_key = self
             .keys
@@ -596,9 +601,7 @@ impl Enrollment {
         let role = device_auth::ServerRole::from_label(label).ok_or("not a code")?;
         let entry = self.entry(role, name)?;
         let common_name = device_auth::server_name(role, name);
-        if self.blocked(name, &common_name) {
-            return Err(format!("{common_name} is blocked"));
-        }
+        self.not_blocked(name, &common_name)?;
         let (asked, key) = self.checked_request(request, &[])?;
         if asked != common_name {
             return Err(format!(
@@ -670,9 +673,7 @@ impl Enrollment {
             }) if named == name && recorded == role => {}
             _ => return Err(format!("the record of {name:?} is no {}'s", role.label())),
         }
-        if self.blocked(name, &common_name) {
-            return Err(format!("{common_name} is blocked"));
-        }
+        self.not_blocked(name, &common_name)?;
         let request = self.proven(envelope, &common_name)?;
         let last_key = parsed.public_key().subject_public_key.data.to_vec();
         let (asked, key) = self.checked_request(request, &last_key)?;
@@ -757,9 +758,7 @@ impl Enrollment {
         let (_, parsed) =
             x509_parser::parse_x509_certificate(shown).map_err(|_| "certificate unreadable")?;
         let common_name = common_name(parsed.subject());
-        if self.blocked(&name, &common_name) {
-            return Err(format!("{common_name} is blocked"));
-        }
+        self.not_blocked(&name, &common_name)?;
         let shown_key = parsed.public_key().subject_public_key.data.to_vec();
         let (asked, key) = self.checked_request(request, &shown_key)?;
         if asked != common_name {
@@ -938,14 +937,43 @@ impl Enrollment {
         Ok(())
     }
 
-    fn blocked(&self, serial: &str, name: &str) -> bool {
-        fs::read_to_string(self.dir.join("blocked.txt"))
-            .map(|text| {
-                text.lines()
-                    .map(|line| line.split('#').next().unwrap_or("").trim())
-                    .any(|line| !line.is_empty() && (line == serial || line == name))
-            })
-            .unwrap_or(false)
+    /// Refuses a serial or name on the block list. A list that is there but
+    /// cannot be read refuses everyone, with an alert: who is on it is then
+    /// not known. One that is not there blocks no one.
+    fn not_blocked(&self, serial: &str, name: &str) -> Result<(), String> {
+        let read = status::read_optional(&self.dir.join("blocked.txt"));
+        let list = {
+            let mut said = self
+                .list_unread
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match read {
+                Ok(list) => {
+                    *said = None;
+                    list
+                }
+                Err(error) => {
+                    if said.is_none_or(|at| at.elapsed() >= LIST_ALERT_AGAIN) {
+                        *said = Some(Instant::now());
+                        status::alert(
+                            &self.dir,
+                            &format!(
+                                "no certificate for anyone: the block list cannot be read, {error}"
+                            ),
+                        );
+                    }
+                    return Err("the block list cannot be read".into());
+                }
+            }
+        };
+        let on_it = list
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").trim())
+            .any(|line| !line.is_empty() && (line == serial || line == name));
+        if on_it {
+            return Err(format!("{name} is blocked"));
+        }
+        Ok(())
     }
 
     /// Signs the request for `name` alone, whatever else it asks for: no
