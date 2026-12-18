@@ -104,9 +104,10 @@ alike.
 | | Measured |
 |---|---|
 | Memory | 130 to 165 bytes a device: about 150 MB for a million |
-| A location server started empty catches up with a million devices | in 0.15 to 0.19 s, for 0.10 s of its CPU |
+| A location server started empty catches up with a million devices | in 0.12 to 0.16 s, for 0.13 s of its CPU |
+| Meanwhile the relay's thread, which also carries voice, is away from a 1 ms timer | for 3.0 ms (median), 3.5 ms at most; 2.6 ms when idle |
 | 100,000 devices changing relay every second | 18 to 20 % of a core at each location server, about 1 µs a change; 2.1 to 3.3 ms behind at p99, 14 ms at most; none needed a new snapshot |
-| The same at the relay that pushes | 25 % of a core, 2.5 µs a move |
+| The same at the relay that pushes | 32 % of a core, 3.2 µs a move |
 | Finding a device in memory | 63 to 72 ns |
 | Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 51 µs at the median and 74 to 79 µs at p99, 19 µs of the server's CPU each |
 | Lookups over the network, 64 waiting at once | 456,000 to 468,000 a second at 75 % of a core, 1.6 µs each; answered in 134 to 137 µs at the median and 267 to 278 µs at p99 |

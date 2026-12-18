@@ -87,7 +87,7 @@ server, not by replicating another server.
 - In memory the whole table is small: 130 to 165 bytes a device, about
   150 MB for a million.
 - A location server that starts empty is filled again from the relays'
-  snapshots: a million devices in 0.15 to 0.19 s once the relays have
+  snapshots: a million devices in 0.12 to 0.16 s once the relays have
   connected again, which takes seconds (about 11 s in one test). So
   there is no primary, no consensus and no recovery: a broken copy is thrown
   away and started again.

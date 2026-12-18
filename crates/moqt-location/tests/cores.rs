@@ -10,8 +10,10 @@ use moqt_quic::{client_config, implementation_option, server_config, transport, 
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
+use std::cell::Cell;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::task::{spawn_local, LocalSet};
 
@@ -29,17 +31,30 @@ fn loopback() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
 }
 
-/// A location server, the feeds of relay `c1`'s cores pushed to it, and an
-/// asker.
+/// Counts in `turns` how often the future gets its turn on the thread:
+/// between two of them everything else there can run.
+async fn counted<F: Future>(future: F, turns: Rc<Cell<usize>>) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|context| {
+        turns.set(turns.get() + 1);
+        future.as_mut().poll(context)
+    })
+    .await
+}
+
+/// A location server, the feeds of relay `c1`'s cores pushed to it, how
+/// many turns the pushes took, and an asker.
 struct Setup {
     server: LocationServer,
     feeds: Vec<Feed>,
+    turns: Rc<Cell<usize>>,
     pushes: Vec<Session>,
     asker: LookupClient,
 }
 
-/// Must be called inside a `LocalSet`.
-async fn setup(cores: u8) -> Setup {
+/// Each core's feed holds `devices` devices before it is pushed. Must be
+/// called inside a `LocalSet`.
+async fn setup(cores: u8, devices: u64) -> Setup {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let certificate = CertificateDer::from(generated.cert.der().to_vec());
     let key_der = generated.key_pair.serialize_der();
@@ -70,6 +85,7 @@ async fn setup(cores: u8) -> Setup {
     roots.add(certificate).unwrap();
     let relay_end = Endpoint::client(loopback()).unwrap();
     let (mut feeds, mut pushes) = (Vec::new(), Vec::new());
+    let turns = Rc::new(Cell::new(0));
     for core in 0..cores {
         let connection = relay_end
             .connect_with(
@@ -84,10 +100,13 @@ async fn setup(cores: u8) -> Setup {
             .await
             .unwrap();
         let feed = Feed::new();
+        for device in 0..devices {
+            feed.arrived(format!("xx/acme/{core}/{device}").as_bytes(), 1, device);
+        }
         {
-            let (feed, session) = (feed.clone(), session.clone());
+            let (feed, session, turns) = (feed.clone(), session.clone(), turns.clone());
             spawn_local(async move {
-                let _ = feed.push_as(&session, "c1", Some(core)).await;
+                let _ = counted(feed.push_as(&session, "c1", Some(core)), turns).await;
             });
         }
         feeds.push(feed);
@@ -102,6 +121,7 @@ async fn setup(cores: u8) -> Setup {
     Setup {
         server,
         feeds,
+        turns,
         pushes,
         asker,
     }
@@ -133,7 +153,7 @@ fn the_lookup_protocol_is_the_third_version() {
 #[tokio::test]
 async fn a_device_is_found_on_the_core_that_reported_it() {
     run(async {
-        let setup = setup(2).await;
+        let setup = setup(2, 0).await;
         setup.feeds[0].arrived(b"xx/acme/1", 3, 1);
         setup.feeds[1].arrived(b"xx/acme/2", 4, 1);
         until(|| setup.server.stats().devices == 2).await;
@@ -147,7 +167,7 @@ async fn a_device_is_found_on_the_core_that_reported_it() {
 #[tokio::test]
 async fn a_device_below_a_relay_is_reached_on_the_core_that_relay_links_to() {
     run(async {
-        let setup = setup(2).await;
+        let setup = setup(2, 0).await;
         // Relay l3 links up to core 1, and reports its device there.
         let feed = &setup.feeds[1];
         feed.arrived(&relay_entry(b"l3"), 9, 7);
@@ -169,7 +189,7 @@ async fn a_device_below_a_relay_is_reached_on_the_core_that_relay_links_to() {
 #[tokio::test]
 async fn a_core_whose_push_ends_loses_only_its_own_devices() {
     run(async {
-        let setup = setup(2).await;
+        let setup = setup(2, 0).await;
         setup.feeds[0].arrived(b"xx/acme/1", 3, 1);
         setup.feeds[1].arrived(b"xx/acme/2", 4, 1);
         until(|| setup.server.stats().devices == 2).await;
@@ -184,7 +204,7 @@ async fn a_core_whose_push_ends_loses_only_its_own_devices() {
 #[tokio::test]
 async fn a_device_that_moves_to_another_core_is_found_there() {
     run(async {
-        let setup = setup(2).await;
+        let setup = setup(2, 0).await;
         setup.feeds[0].arrived(b"xx/acme/1", 3, 1);
         until(|| setup.server.lookup(b"xx/acme/1").is_some()).await;
         setup.feeds[1].arrived(b"xx/acme/1", 4, 2);
@@ -198,6 +218,61 @@ async fn a_device_that_moves_to_another_core_is_found_there() {
         .await;
         let answer = within(setup.asker.lookup(b"xx/acme/1", Duration::ZERO)).await;
         assert_eq!(answer, Ok(found(None, 4, 1)));
+    })
+    .await;
+}
+
+/// A relay's thread also carries voice. However many devices it has, it
+/// sends its whole list in portions, and everything else on the thread has
+/// its turn after each.
+#[tokio::test]
+async fn a_whole_list_leaves_the_threads_other_work_its_turn() {
+    const DEVICES: u64 = 50_000;
+    run(async {
+        let setup = setup(1, DEVICES).await;
+        until(|| setup.server.stats().devices == DEVICES).await;
+        let turns = setup.turns.get() as u64;
+        assert!(
+            turns >= DEVICES / 1_000,
+            "{DEVICES} devices sent in {turns} turns"
+        );
+    })
+    .await;
+}
+
+/// Devices leave and arrive while the whole list is on its way, in what
+/// has been sent already and in what has not: the location server ends
+/// with the devices the relay has.
+#[tokio::test]
+async fn what_changes_while_a_whole_list_is_sent_arrives_too() {
+    const DEVICES: u64 = 50_000;
+    run(async {
+        let setup = setup(1, DEVICES).await;
+        let feed = &setup.feeds[0];
+        let name = |device: u64| format!("xx/acme/0/{device}").into_bytes();
+        let mut changed = 0;
+        within(async {
+            while setup.server.stats().snapshots == 0 || changed < 1_000 {
+                feed.departed(&name(changed), changed);
+                feed.arrived(&name(DEVICES + changed), 1, DEVICES + changed);
+                changed += 1;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let before_the_end = setup.server.stats().devices;
+        until(|| {
+            let last = setup.server.lookup(&name(DEVICES + changed - 1));
+            last.is_some() && setup.server.lookup(&name(changed - 1)).is_none()
+        })
+        .await;
+        for device in 0..DEVICES + changed {
+            assert_eq!(
+                setup.server.lookup(&name(device)).is_some(),
+                feed.holds(&name(device)),
+                "device {device} of {DEVICES}, {changed} changed, {before_the_end} there at first"
+            );
+        }
     })
     .await;
 }

@@ -13,7 +13,10 @@
 //! 1. The relay's feed is filled with N devices: its memory per device.
 //! 2. Location server A starts, the relay connects to it and pushes, and A
 //!    catches up from the snapshot, as after a restart: time, CPU and
-//!    memory. Then B, the second copy of the region.
+//!    memory, and the longest the relay's thread was away from a 1 ms timer:
+//!    while it connected, over 200 ms of nothing after that, and while it
+//!    sent the snapshot. Voice on that thread waits as long. Then B, the
+//!    second copy of the region.
 //! 3. Devices move, at each rate in turn: a departure and an arrival with a
 //!    higher connect count per move. CPU per change on every thread, and the
 //!    lag from a probe device's arrival at the relay to its lookup answering
@@ -41,6 +44,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::spawn_local;
 
+/// How long the relay waits after it connected, and then again idle, before
+/// it pushes: its gaps are read after each. Not counted as catching up.
+const QUIET: Duration = Duration::from_millis(200);
+
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// One thread's figures, kept current by the thread itself.
@@ -51,6 +58,11 @@ struct Gauge {
     changes: AtomicU64,
     snapshots: AtomicU64,
     older_ignored: AtomicU64,
+    /// The longest time between two turns of a 1 ms timer on the thread:
+    /// now, and while it connected last, and was idle after.
+    gap_us: AtomicU64,
+    gap_connecting_us: AtomicU64,
+    gap_idle_us: AtomicU64,
 }
 
 impl Gauge {
@@ -159,6 +171,18 @@ fn relay_thread(
                 }
             });
         }
+        {
+            let gauge = gauge.clone();
+            spawn_local(async move {
+                let mut last = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let gap = last.elapsed().as_micros() as u64;
+                    gauge.gap_us.fetch_max(gap, Ordering::Relaxed);
+                    last = Instant::now();
+                }
+            });
+        }
         // Each device's connect count and current session number.
         let mut devices: Vec<(u64, u64)> = Vec::new();
         let mut next_session = 1u64;
@@ -166,6 +190,7 @@ fn relay_thread(
         while let Some(command) = commands.recv().await {
             match command {
                 RelayCommand::Push(address) => {
+                    gauge.gap_us.store(0, Ordering::Relaxed);
                     let connection = endpoint
                         .connect_with(config.clone(), address, "localhost")
                         .expect("connect")
@@ -175,6 +200,10 @@ fn relay_thread(
                     let session = Session::start(connection, Role::Client, options)
                         .await
                         .expect("session");
+                    for gap in [&gauge.gap_connecting_us, &gauge.gap_idle_us] {
+                        tokio::time::sleep(QUIET).await;
+                        gap.store(gauge.gap_us.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+                    }
                     let feed = feed.clone();
                     spawn_local(async move {
                         let ended = feed.push(&session, "load").await;
@@ -440,13 +469,16 @@ fn main() -> Result<(), Failure> {
         wait_until("catching up", Duration::from_secs(300), || {
             gauge.devices.load(Ordering::Relaxed) == devices
         });
-        let caught_up = start.elapsed();
+        let caught_up = start.elapsed().saturating_sub(2 * QUIET);
         std::thread::sleep(Duration::from_millis(20));
         println!(
-            "RESULT phase=catch-up server={index} devices={devices} seconds={:.2} server_cpu_s={:.2} relay_cpu_s={:.2} rss_growth_bytes_per_device={:.0}",
+            "RESULT phase=catch-up server={index} devices={devices} seconds={:.2} server_cpu_s={:.2} relay_cpu_s={:.2} relay_gap_ms={:.1} idle_gap_ms={:.1} connecting_gap_ms={:.1} rss_growth_bytes_per_device={:.0}",
             caught_up.as_secs_f64(),
             gauge.cpu().as_secs_f64(),
             (relay_gauge.cpu() - relay_cpu).as_secs_f64(),
+            relay_gauge.gap_us.load(Ordering::Relaxed) as f64 / 1e3,
+            relay_gauge.gap_idle_us.load(Ordering::Relaxed) as f64 / 1e3,
+            relay_gauge.gap_connecting_us.load(Ordering::Relaxed) as f64 / 1e3,
             rss().saturating_sub(before) as f64 / devices as f64
         );
         gauges.push(gauge);

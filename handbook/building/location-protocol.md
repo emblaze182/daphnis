@@ -30,7 +30,7 @@ server's clock is ignored and counted (`counts_ahead`): a device clock far in
 the future must not hold its name for ever.
 
 There is no disk and no list of relays. A location server that starts empty
-is filled again by the relays' snapshots (a million devices in 0.15 to 0.19 s in the
+is filled again by the relays' snapshots (a million devices in 0.12 to 0.16 s in the
 load test).
 
 ## Pushes: core relay to location server, port 4460
@@ -68,10 +68,17 @@ device_len, device the device's name
 [at_len, at]       if bit 1: the relay below it is at
 ```
 
-A snapshot is split into objects of about 32 KiB. "Snapshot end" says the
-snapshot is complete: the server drops every device of this relay that it
+A snapshot is split into objects of at most about 32 KiB. "Snapshot end" says
+the snapshot is complete: the server drops every device of this relay that it
 did not confirm. A payload that cannot be read closes the session with
 PROTOCOL_VIOLATION "bad location update".
+
+The relay writes a snapshot in portions of 250 to 500 devices, about 1,000
+with a million on the core, and everything else on that core, voice too, has
+its turn after each. With nothing else to do, the next portion follows at
+once. The devices may change meanwhile: the changes since the snapshot began
+follow it in order, so a device in a snapshot may already have left, and the
+changes say so.
 
 A core relay's track carries its whole subtree: its own devices, the devices
 of the relays below it (with `at`), and those relays (`relay:<name>`). A relay
