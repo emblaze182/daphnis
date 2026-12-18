@@ -38,7 +38,7 @@ mod stream;
 
 pub use config::{
     client_config, client_config_for_any, client_config_from, device_client_config,
-    device_server_config, key_exchange, probe_client_config, relay_server_config,
+    device_server_config, key_exchange, probe_client_config, provider, relay_server_config,
     relay_server_config_from, server_client_config, server_config, server_config_from, transport,
     ConfigError, KeyExchange,
 };

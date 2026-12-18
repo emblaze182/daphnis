@@ -84,8 +84,10 @@ pub fn key_exchange(connection: &quinn::Connection) -> Option<KeyExchange> {
     }
 }
 
-/// ring's TLS, but for the key exchange.
-pub(crate) fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
+/// ring's TLS with the key exchanges of `key_exchange` (the hybrid's from
+/// aws-lc-rs): what every end of ours builds its TLS on, and what a tool
+/// that builds its own TLS should build on.
+pub fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = key_exchange.groups();
     Arc::new(provider)

@@ -298,7 +298,9 @@ dependencies = [
 name = "device-handshake-bench"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "libc",
+ "moqt-quic",
  "quinn",
  "rcgen",
  "tokio",
