@@ -6,8 +6,8 @@
 //! key exchange they chose.
 
 use moqt_quic::{
-    client_config, device_client_config, key_exchange, relay_server_config, transport, KeyExchange,
-    KeyExchangeCounts,
+    client_config, device_client_config, key_exchange, provider, relay_server_config, transport,
+    KeyExchange, KeyExchangeCounts,
 };
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::rustls::crypto::ring::kx_group;
@@ -161,11 +161,11 @@ async fn a_device_that_resumes_on_p256_still_gets_p256() {
     );
 }
 
-/// A client of ring's groups, in the order given.
+/// A client that lists these groups, in this order.
 fn offering(relay: &Relay, groups: Vec<&'static dyn SupportedKxGroup>) -> ClientConfig {
-    let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = groups;
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut provider = provider(KeyExchange::P256);
+    Arc::make_mut(&mut provider).kx_groups = groups;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(relay.roots.clone())
@@ -194,6 +194,19 @@ async fn a_device_asked_again_for_its_key_share_gets_p256() {
     assert_eq!((direct.client, direct.server), (both, both));
     assert_eq!((asked_again.client, asked_again.server), (both, both));
     assert_eq!(asked_again.crypto_sent, direct.crypto_sent + 1);
+}
+
+/// The relay takes the hybrid from any client that knows it, also one that
+/// lists P-256 first.
+#[tokio::test]
+async fn a_client_that_lists_p256_before_the_hybrid_gets_the_hybrid() {
+    let relay = relay(KeyExchange::HybridOrP256);
+    let hybrid = rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768;
+    let ends = connect(&relay, offering(&relay, vec![kx_group::SECP256R1, hybrid]))
+        .await
+        .unwrap();
+    let chosen = Some(KeyExchange::Hybrid);
+    assert_eq!((ends.client, ends.server), (chosen, chosen));
 }
 
 #[test]

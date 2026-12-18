@@ -12,7 +12,7 @@ use rustls::{
     self, CipherSuite,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -22,6 +22,7 @@ use crate::{
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
+    packet::SpaceId,
     transport_parameters::TransportParameters,
 };
 
@@ -103,8 +104,15 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+        // daphnis: rustls is told the space, in place of `read_hs(buf)`,
+        // which rustls 0.23.47 deprecates.
+        let space = match space {
+            SpaceId::Initial => Space::Initial,
+            SpaceId::Handshake => Space::Handshake,
+            SpaceId::Data => Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -582,7 +590,9 @@ pub(crate) fn initial_suite_from_provider(
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
+    // daphnis: rustls deprecates it since 0.23.48.
     #[cfg(feature = "rustls-ring")]
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }

@@ -33,10 +33,12 @@ codegen-units = 1
 lto = "thin"
 codegen-units = 1
 
-# quinn-proto 0.11.19 with one upstream change that is in no release yet:
-# a run of PADDING bytes is read as one frame. quinn 0.11.12 and rustls
-# 0.23.46 with our own changes, which shrink what they keep per connection
-# (vendor/README.md).
+# quinn-proto 0.11.19 with one upstream change that is in no release yet,
+# a run of PADDING bytes read as one frame, and one of our own: rustls is
+# told the level each piece of the handshake came at. quinn 0.11.12 and
+# rustls 0.23.49 with our own changes, which shrink what they keep per
+# connection (vendor/README.md). cargo-deny passes over these copies:
+# scripts/advisories-of-copies.sh checks them.
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
 quinn = { path = "vendor/quinn" }

@@ -5,12 +5,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Builds and tests run with no network and a read-only project folder.
-# Crates and the advisory database are downloaded first, by `fetch`,
+# Crates, the published ones our copies in vendor/ stand for, and the
+# advisory database are downloaded first, by `fetch`,
 # whenever Cargo.lock or the fuzz crate's lock has changed; downloading
 # runs no crate code.
 in_net() { docker compose run --rm net "$@"; }
 fetch() {
-  in_net sh -c 'cargo fetch --locked && cargo deny fetch'
+  in_net sh -c 'cargo fetch --locked && scripts/advisories-of-copies.sh fetch && cargo deny fetch'
   docker compose build -q fuzz
   docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
   shasum Cargo.lock fuzz/Cargo.lock > .fetched-lock
@@ -23,7 +24,7 @@ in_docker() {
 case "${1:-help}" in
   test)    in_docker cargo test --workspace --all-features ;;
   lint)
-    in_docker sh -c 'cargo fmt --all --check && rustfmt --check --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check'
+    in_docker sh -c 'cargo fmt --all --check && rustfmt --check --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check && scripts/advisories-of-copies.sh check'
     # The fuzz targets are outside the workspace: they are built here too,
     # in their own image, so that a change to the crates cannot break them
     # unseen.
@@ -71,7 +72,8 @@ Usage: ./run <command>
 
   test     Run all saved tests
   lint     Check formatting, common mistakes, and dependencies against the
-           RustSec advisories, allowed sources and licences (cargo-deny);
+           RustSec advisories, allowed sources and licences (cargo-deny),
+           our copies in vendor/ as the published crates they stand for;
            and that the fuzz targets build
   fmt      Format the code (the only command that may change the project)
   fetch    Download crates, the fuzz crate's too, and the advisory

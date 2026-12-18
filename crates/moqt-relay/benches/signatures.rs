@@ -5,12 +5,11 @@
 //! full handshake.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use quinn::rustls::crypto::ring::default_provider;
 use quinn::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::SignatureScheme;
 
 fn bench(c: &mut Criterion) {
-    let provider = default_provider();
+    let provider = moqt_quic::provider(moqt_quic::KeyExchange::P256);
     let message = [7u8; 128];
     for (name, algorithm, scheme) in [
         (

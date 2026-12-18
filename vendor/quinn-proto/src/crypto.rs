@@ -13,7 +13,7 @@ use std::{any::Any, str, sync::Arc};
 use bytes::BytesMut;
 
 use crate::{
-    ConnectError, Side, TransportError, shared::ConnectionId,
+    ConnectError, Side, TransportError, packet::SpaceId, shared::ConnectionId,
     transport_parameters::TransportParameters,
 };
 
@@ -60,7 +60,10 @@ pub trait Session: Send + Sync + 'static {
     /// handshake data is available. Future calls will always return false.
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    ///
+    /// daphnis: `space` is the packet number space the frames came in, so
+    /// that a message split over two of them can be refused.
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
     /// The peer's QUIC transport parameters
     ///

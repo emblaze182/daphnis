@@ -79,6 +79,8 @@ pub use packet::{
     ConnectionIdParser, FixedLengthConnectionIdParser, LongType, PacketDecodeError, PartialDecode,
     ProtectedHeader, ProtectedInitialHeader,
 };
+/// daphnis: named by `crypto::Session::read_handshake`.
+pub use packet::SpaceId;
 
 mod shared;
 pub use crate::shared::{ConnectionEvent, ConnectionId, EcnCodepoint, EndpointEvent};

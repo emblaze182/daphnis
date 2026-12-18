@@ -19,9 +19,11 @@ device-auth = { path = "../crates/device-auth" }
 director = { path = "../crates/director" }
 moqt = { path = "../crates/moqt" }
 
-# The relay's own patched quinn-proto, as in the workspace.
+# The relay's own patched copies, as in the workspace.
 [patch.crates-io]
 quinn-proto = { path = "../vendor/quinn-proto" }
+quinn = { path = "../vendor/quinn" }
+rustls = { path = "../vendor/rustls" }
 
 [[bin]]
 name = "certificate"

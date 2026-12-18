@@ -132,6 +132,10 @@ impl KeyExchangeCounts {
 /// ring's TLS with the key exchanges of `key_exchange` (the hybrid's from
 /// aws-lc-rs): what every end of ours builds its TLS on, and what a tool
 /// that builds its own TLS should build on.
+///
+/// rustls calls ring's provider deprecated as it has no post-quantum key
+/// exchange of its own; the groups put in here bring it.
+#[allow(deprecated)]
 pub fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = key_exchange.groups();

@@ -246,6 +246,7 @@ mod tests {
 
     /// Whether a client presenting `leaf` is taken by a verifier that
     /// trusts `root`.
+    #[allow(deprecated)] // ring's provider: the key exchange is not used here
     fn taken(root: CertificateDer<'static>, leaf: &Leaf) -> bool {
         let mut roots = RootCertStore::empty();
         roots.add(root).unwrap();
