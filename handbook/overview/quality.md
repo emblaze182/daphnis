@@ -106,11 +106,12 @@ downloaded in a separate step and the build images are pinned by digest.
 
 ## Review
 
-On 17 and 18 December 2026 each change to the code written by Claude was read
-by a second AI model, Qwen, before it was committed, in a sandbox with no write
-access. Claude checked every finding against the code and recorded whether it
-held and what was done. The code before and after that is reviewed by Claude
-alone. A few parts were written by Qwen and reviewed by Claude.
+Since 17 December 2026 each change to the code written by Claude is read by a
+second AI model, Qwen, before it is committed: at first a large one in the
+cloud, since 18 December a smaller one on the developer's own machine. It
+cannot change anything. Claude checks every finding against the code and
+records whether it holds and what was done. The code before that was reviewed
+by Claude alone. A few parts were written by Qwen and reviewed by Claude.
 
 ## What none of this shows
 

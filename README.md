@@ -188,7 +188,7 @@ Three dependencies are used as patched copies: `quinn-proto` with a single upstr
 
 ## Authorship
 
-The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual. Since December 2026, some parts have been written by Qwen, an AI model made by Alibaba, under Claude's direction and review, and on 17 and 18 December 2026 Claude's own changes to the code were reviewed by Qwen before they were committed.
+The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual. Since December 2026, some parts have been written by Qwen, an AI model made by Alibaba, under Claude's direction and review. Since 17 December 2026 Claude's own changes to the code are reviewed by Qwen before they are committed.
 
 ## Licence
 
