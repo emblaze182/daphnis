@@ -384,3 +384,127 @@ async fn a_call_server_enrolls_with_a_code() {
     // Not for roles that do not renew this way.
     assert!(door.code(ServerRole::Provisioner, "cs1").await.is_err());
 }
+
+/// The DNS names a certificate carries, in their order.
+fn dns_names(certificate: &[u8]) -> Vec<String> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(certificate).unwrap();
+    let Ok(Some(names)) = parsed.subject_alternative_name() else {
+        return Vec::new();
+    };
+    let names = names.value.general_names.iter();
+    names
+        .filter_map(|name| match name {
+            x509_parser::extensions::GeneralName::DNSName(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `name`'s renewal, proven with the certificate and key it has.
+fn sealed(name: &str, certificate: &[u8], key: &[u8]) -> Vec<u8> {
+    use moqt_location::envelope;
+    let asks = request(name, &KeyPair::generate().unwrap());
+    envelope::build(envelope::now(), certificate, &asks, |message| {
+        envelope::sign_pkcs8(key, message)
+    })
+    .unwrap()
+}
+
+/// Servers are reached by their full name, so every server's certificate
+/// carries it, whatever hosts were given: the door's own, checked here by a
+/// real handshake, a new server's and a renewed one's.
+#[tokio::test]
+async fn a_servers_certificate_carries_its_full_name() {
+    let door = open("full-name", Rules::default());
+    let config = door.enrollment.server_config("e2", &[]).unwrap();
+    let endpoint = quinn::Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    tokio::spawn(issuer::serve(endpoint, door.enrollment.clone()));
+    let provisioner = (door.provisioner.0.clone(), door.provisioner.1.clone_key());
+    let code = enroll::code_for(
+        address,
+        &device_auth::server_name(ServerRole::Enroll, "e2"),
+        door.roots.clone(),
+        provisioner,
+        ServerRole::Relay,
+        "l1",
+    )
+    .await
+    .unwrap();
+
+    let key = KeyPair::generate().unwrap();
+    let certificate = door.enroll(&code, &l1(), &key).await.unwrap();
+    let both = [l1(), "l1.example.net".to_string()];
+    assert_eq!(dns_names(&certificate), both);
+    let renewal = sealed(&l1(), &certificate, &key.serialize_der());
+    let renewed = door
+        .enrollment
+        .renew_server(ServerRole::Relay, "l1", &renewal, "c1")
+        .unwrap();
+    assert_eq!(dns_names(&renewed.certificate), both);
+
+    // Given as a host too, it is there once.
+    let full = device_auth::server_name(ServerRole::Relay, "l8");
+    let (certificate, _) = door
+        .enrollment
+        .issue_server(
+            ServerRole::Relay,
+            "l8",
+            std::slice::from_ref(&full),
+            &[],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(dns_names(&certificate), [full]);
+
+    // A host that is no DNS name is refused by its name, the others not
+    // blamed.
+    let hosts = ["l7.example.net".to_string(), "l7.bücher.net".to_string()];
+    let refused = door
+        .enrollment
+        .issue_server(ServerRole::Relay, "l7", &hosts, &[], &[])
+        .unwrap_err();
+    assert!(refused.contains("'l7.bücher.net'"), "{refused}");
+    assert!(!refused.contains("l7.example.net"), "{refused}");
+}
+
+/// A server with no line in the inventory is renewed as its last
+/// certificate says. One from before the issuer added the full name gets it
+/// at its next renewal.
+#[tokio::test]
+async fn a_server_without_a_line_gets_its_full_name_at_its_next_renewal() {
+    let door = open("full-name-later", Rules::default());
+    let full = device_auth::server_name(ServerRole::Relay, "l9");
+    let host = "l9.example.net".to_string();
+    let (certificate, key) = door
+        .enrollment
+        .issue_server(
+            ServerRole::Relay,
+            "l9",
+            std::slice::from_ref(&host),
+            &[],
+            &[],
+        )
+        .unwrap();
+    // Its record as an earlier issuer wrote it: the host alone.
+    let mut old = CertificateParams::new(vec![host.clone()]).unwrap();
+    old.distinguished_name = rcgen::DistinguishedName::new();
+    old.distinguished_name
+        .push(DnType::CommonName, full.as_str());
+    let old = old.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    assert_eq!(dns_names(old.der()), std::slice::from_ref(&host));
+    std::fs::write(door.dir.join("servers/relay/l9.der"), old.der()).unwrap();
+
+    let renewed = door
+        .enrollment
+        .renew_server(
+            ServerRole::Relay,
+            "l9",
+            &sealed(&full, &certificate, &key),
+            "c1",
+        )
+        .unwrap();
+    let mut names = dns_names(&renewed.certificate);
+    names.sort();
+    assert_eq!(names, [host, full]);
+}

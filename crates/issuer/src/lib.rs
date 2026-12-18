@@ -149,8 +149,8 @@ impl Authority {
         Ok((certificate.der().to_vec(), key.serialize_der()))
     }
 
-    /// A server certificate from this authority: `<name>.<role>.<network>`
-    /// and the DNS names given.
+    /// A server certificate from this authority: `<name>.<role>.<network>`,
+    /// as its name and among its DNS names, and the DNS names given.
     pub fn server_certificate(
         &self,
         role: device_auth::ServerRole,
@@ -171,14 +171,12 @@ impl Authority {
         lifetime: time::Duration,
     ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), rcgen::Error> {
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(hosts.to_vec())?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        let common_name = device_auth::server_name(role, name);
+        params.subject_alt_names = server_dns_names(&common_name, hosts)?;
         params
             .distinguished_name
-            .push(DnType::CommonName, device_auth::server_name(role, name));
-        params.subject_alt_names = hosts
-            .iter()
-            .map(|host| host.clone().try_into().map(SanType::DnsName))
-            .collect::<Result<_, _>>()?;
+            .push(DnType::CommonName, common_name);
         // Server and client: the issuer service is a server to the devices
         // it enrolls and a client of the relays it watches.
         params.extended_key_usages = vec![
@@ -193,6 +191,19 @@ impl Authority {
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
         ))
     }
+}
+
+/// The DNS names of a server's certificate: its full name, by which the
+/// network's own ends reach it, then `hosts`, each once.
+fn server_dns_names(full_name: &str, hosts: &[String]) -> Result<Vec<SanType>, rcgen::Error> {
+    let mut names = vec![SanType::DnsName(full_name.try_into()?)];
+    for host in hosts {
+        let host = SanType::DnsName(host.as_str().try_into()?);
+        if !names.contains(&host) {
+            names.push(host);
+        }
+    }
+    Ok(names)
 }
 
 fn invalid(error: impl std::fmt::Display) -> std::io::Error {
@@ -470,8 +481,9 @@ impl Enrollment {
     }
 
     /// What a server's certificate says, from its entry: its role and
-    /// name, DNS names and lists, valid from an hour ago for its role's
-    /// lifetime. Only servers that renew themselves over MoQT.
+    /// name, DNS names (its full name among them) and lists, valid from an
+    /// hour ago for its role's lifetime. Only servers that renew themselves
+    /// over MoQT.
     fn server_params(&self, entry: &Entry) -> Result<(CertificateParams, OffsetDateTime), String> {
         if !moqt_location::renewal::renews_over_moqt(entry.role) {
             return Err(format!(
@@ -484,14 +496,8 @@ impl Enrollment {
         params
             .distinguished_name
             .push(DnType::CommonName, common_name.as_str());
-        let mut names = Vec::new();
-        for host in &entry.hosts {
-            names.push(SanType::DnsName(
-                host.clone()
-                    .try_into()
-                    .map_err(|_| format!("bad host {host:?}"))?,
-            ));
-        }
+        let mut names = server_dns_names(&common_name, &entry.hosts)
+            .map_err(|error| format!("no DNS name: {error}"))?;
         let listed = |prefix: String, patterns: &[String]| -> Vec<String> {
             patterns
                 .iter()
@@ -700,6 +706,12 @@ impl Enrollment {
                 let lifetime = self.relay_lifetime(role, carries);
                 let mut params = CertificateParams::from_ca_cert_der(&CertificateDer::from(last))
                     .map_err(|error| format!("record: {error}"))?;
+                // A certificate from before the issuer added the full name.
+                let full_name = server_dns_names(&common_name, &[])
+                    .map_err(|error| format!("record: {error}"))?;
+                if !params.subject_alt_names.contains(&full_name[0]) {
+                    params.subject_alt_names.extend(full_name);
+                }
                 params.is_ca = IsCa::NoCa;
                 params.key_identifier_method = KeyIdMethod::Sha256;
                 params.serial_number = None;
