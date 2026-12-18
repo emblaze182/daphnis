@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/daphnis-logo.svg" alt="Daphnis" width="720">
+</p>
+
 # daphnis
 
 A relay network for devices and clients over QUIC and MoQT (Media over QUIC Transport), written from scratch in Rust. They connect to the nearest relay; the network finds each one wherever it is, carries its calls, messages and large downloads, and gives every device, client and server a short-lived certificate.
