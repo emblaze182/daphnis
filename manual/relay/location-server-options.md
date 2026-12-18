@@ -32,6 +32,7 @@ again by the relays as they connect.
 | `--enroll-at ADDRESS` | | The issuer's door |
 | `--enroll-name NAME` | | The name in the door's certificate |
 | `--name NAME` | | Its name, for enrolling: it becomes `NAME.location-server.NETWORK` |
+| `--key-exchange NAME` | `hybrid-or-p256` | The key exchanges both its ports take, as the relay's ([Key exchange](relay-options.md#key-exchange)): `hybrid-or-p256`, `hybrid` or `p256` |
 
 With `--issuer`:
 
@@ -44,3 +45,13 @@ When its certificate is renewed:
 - lookup connections are closed at a moment no lookup waits, at random
   before the old certificate ends, and no later than `--expiry-margin`
   before.
+
+## Key exchange
+
+Only our own servers connect to the location server, and they offer
+ML-KEM-768 with P-256 first, so every connection should take it. Each
+period's figures end with the handshakes on both ports since it
+started, by the key exchange they chose: `handshakes_hybrid=N
+handshakes_p256=N`. A `handshakes_p256` that rises means a server of an
+older build; once it stays where it is, `--key-exchange hybrid` turns
+P-256 off.

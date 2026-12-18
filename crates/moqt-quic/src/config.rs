@@ -187,14 +187,16 @@ pub fn device_server_config(
 
 /// A server configuration that shows `credentials`, whatever they are at
 /// each handshake, and checks client certificates against `device_issuer`
-/// if given, as [`device_server_config`] does. A swap of the credentials
-/// also forgets the tickets given before it.
+/// if given, as [`device_server_config`] does, taking only the key
+/// exchanges in `key_exchange`. A swap of the credentials also forgets the
+/// tickets given before it.
 pub fn server_config_from(
     credentials: &Credentials,
     transport: TransportConfig,
     device_issuer: Option<CertificateDer<'static>>,
+    key_exchange: KeyExchange,
 ) -> Result<ServerConfig, ConfigError> {
-    let builder = server_builder(device_issuer, KeyExchange::HybridOrP256)?;
+    let builder = server_builder(device_issuer, key_exchange)?;
     let mut tls = builder.with_cert_resolver(credentials.resolver());
     tls.ticketer = credentials.ticketer();
     finish_server(tls, transport, &[moqt::ALPN])

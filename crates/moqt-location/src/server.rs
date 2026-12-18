@@ -49,6 +49,9 @@ struct Inner {
     closed_at_expiry: Cell<u64>,
     /// Relays' pushes that moved when asked, in time.
     moved: Cell<u64>,
+    /// Handshakes on both endpoints since the start, by the key exchange
+    /// they chose.
+    handshakes: moqt_quic::KeyExchangeCounts,
 }
 
 /// A lookup that waits: woken to look again.
@@ -118,6 +121,12 @@ impl LocationServer {
     /// Connections asked to reconnect so far.
     pub fn reconnects(&self) -> u64 {
         self.inner.reconnects.get()
+    }
+
+    /// The handshakes on both endpoints since the start, relays' pushes
+    /// and lookups, by the key exchange they chose.
+    pub fn handshakes(&self) -> &moqt_quic::KeyExchangeCounts {
+        &self.inner.handshakes
     }
 
     /// Relays' pushes that moved when asked so far.
@@ -422,6 +431,7 @@ impl LocationServer {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                server.handshakes().count(&connection);
                 let options = vec![implementation_option()];
                 if let Ok(session) = Session::start(connection, Role::Server, options).await {
                     // Until the session closes, track or not.

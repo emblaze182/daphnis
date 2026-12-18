@@ -1,16 +1,21 @@
 //! Lookups over the network: a location server filled by a relay's
 //! pushed track, and an asker such as telesto, over real QUIC on
-//! loopback.
+//! loopback; and the key exchange the lookup endpoint takes.
 
 use moqt::session::Role;
 use moqt_location::lookup::{self, Answer, LookupClient};
 use moqt_location::{Feed, LocationServer};
-use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_quic::{
+    client_config, implementation_option, server_config, transport, Credentials, KeyExchange,
+    Session,
+};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use quinn::rustls::RootCertStore;
+use quinn::rustls::{self, RootCertStore};
 use quinn::Endpoint;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{spawn_local, LocalSet};
 
@@ -366,6 +371,103 @@ async fn a_lookup_never_answered_ends_in_time() {
             assert_eq!(answer, Err(lookup::LookupError::Unavailable));
             assert_eq!(connections.get(), round, "a link of its own each time");
         }
+    })
+    .await;
+}
+
+/// The location server's handshakes so far: hybrid, P-256.
+fn handshakes(server: &LocationServer) -> (u64, u64) {
+    let counts = server.handshakes();
+    (
+        counts.hybrid.load(Ordering::Relaxed),
+        counts.p256.load(Ordering::Relaxed),
+    )
+}
+
+#[tokio::test]
+async fn our_askers_get_the_hybrid_and_each_connection_is_counted() {
+    run(async {
+        let setup = setup(100, Vec::new()).await;
+        setup.feed.arrived(b"xx/acme/4711", 3, 1);
+        until(|| setup.server.lookup(b"xx/acme/4711").is_some()).await;
+        let answer = within(setup.asker.lookup(b"xx/acme/4711", Duration::ZERO)).await;
+        assert_eq!(answer, Ok(found(3)));
+        // The relay's push and the asker's connection.
+        assert_eq!(handshakes(&setup.server), (2, 0));
+    })
+    .await;
+}
+
+/// An asker that offers P-256 alone, as a client on ring's defaults ends
+/// up with.
+fn p256_asker(roots: RootCertStore) -> quinn::ClientConfig {
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(moqt_quic::provider(KeyExchange::P256))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    tls.alpn_protocols = vec![lookup::alpn()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
+    quinn::ClientConfig::new(Arc::new(crypto))
+}
+
+/// A location server with its lookup endpoint alone, taking
+/// `key_exchange`, and the roots that trust it. Must be called inside a
+/// `LocalSet`.
+fn lookup_endpoint(key_exchange: KeyExchange) -> (LocationServer, SocketAddr, RootCertStore) {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate = CertificateDer::from(generated.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+    let credentials = Credentials::new(certificate.clone(), key).unwrap();
+    let server = LocationServer::new();
+    let config = lookup::server_config_from(&credentials, None, key_exchange).unwrap();
+    let lookups = Endpoint::server(config, loopback()).unwrap();
+    let at = lookups.local_addr().unwrap();
+    {
+        let server = server.clone();
+        spawn_local(async move { server.serve_lookups(lookups, 100).await });
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    (server, at, roots)
+}
+
+/// A connection with `config` to `at`, if it comes up, with its endpoint:
+/// held until the server has counted it, so the asker's last handshake
+/// message is not cut off by a close.
+async fn connects(
+    config: quinn::ClientConfig,
+    at: SocketAddr,
+) -> Option<(Endpoint, quinn::Connection)> {
+    let asker = Endpoint::client(loopback()).unwrap();
+    let connecting = asker.connect_with(config, at, "localhost").unwrap();
+    let connection = within(connecting).await.ok()?;
+    Some((asker, connection))
+}
+
+#[tokio::test]
+async fn a_lookup_endpoint_takes_an_older_asker_on_p256_and_counts_it() {
+    run(async {
+        let (server, at, roots) = lookup_endpoint(KeyExchange::HybridOrP256);
+        let older = connects(p256_asker(roots.clone()), at).await;
+        assert!(older.is_some());
+        until(|| handshakes(&server) == (0, 1)).await;
+        let ours = connects(lookup::client_config(roots).unwrap(), at).await;
+        assert!(ours.is_some());
+        until(|| handshakes(&server) == (1, 1)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lookup_endpoint_that_takes_only_the_hybrid_refuses_p256() {
+    run(async {
+        let (server, at, roots) = lookup_endpoint(KeyExchange::Hybrid);
+        assert!(connects(p256_asker(roots.clone()), at).await.is_none());
+        let ours = connects(lookup::client_config(roots).unwrap(), at).await;
+        assert!(ours.is_some());
+        until(|| handshakes(&server) == (1, 0)).await;
     })
     .await;
 }

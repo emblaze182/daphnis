@@ -49,13 +49,24 @@ async fn a_renewed_location_server_moves_its_relays_and_askers_without_losing_a_
             );
             let limits = || transport(4, 4, Duration::from_secs(10), None).unwrap();
             let pushed = Endpoint::server(
-                server_config_from(&credentials, limits(), None).unwrap(),
+                server_config_from(
+                    &credentials,
+                    limits(),
+                    None,
+                    moqt_quic::KeyExchange::HybridOrP256,
+                )
+                .unwrap(),
                 loopback(),
             )
             .unwrap();
             let pushed_at = pushed.local_addr().unwrap();
             let lookups = Endpoint::server(
-                lookup::server_config_from(&credentials, None).unwrap(),
+                lookup::server_config_from(
+                    &credentials,
+                    None,
+                    moqt_quic::KeyExchange::HybridOrP256,
+                )
+                .unwrap(),
                 loopback(),
             )
             .unwrap();

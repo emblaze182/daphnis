@@ -2568,6 +2568,7 @@ async fn a_relay_below_takes_its_link_from_a_director() {
             &c1_credentials,
             transport(64, 64, WAIT, None).unwrap(),
             Some(issuer_der()),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let c1_endpoint = Endpoint::server(server, ([127, 0, 0, 1], 0).into()).unwrap();

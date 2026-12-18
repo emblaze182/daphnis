@@ -91,7 +91,9 @@ async fn a_new_certificate_goes_to_the_next_connection_and_the_running_ones_go_o
         .server_role(ServerRole::CoreRelay, "c1", "localhost")
         .unwrap();
     let shows = credentials(&old);
-    let (address, _) = serve(server_config_from(&shows, limits(), None).unwrap());
+    let (address, _) = serve(
+        server_config_from(&shows, limits(), None, moqt_quic::KeyExchange::HybridOrP256).unwrap(),
+    );
     let client = Endpoint::client(loopback()).unwrap();
 
     let running = connect(
@@ -135,7 +137,9 @@ async fn a_ticket_from_before_a_swap_resumes_nothing() {
         .server_role(ServerRole::CoreRelay, "c1", "localhost")
         .unwrap();
     let shows = credentials(&old);
-    let (address, _) = serve(server_config_from(&shows, limits(), None).unwrap());
+    let (address, _) = serve(
+        server_config_from(&shows, limits(), None, moqt_quic::KeyExchange::HybridOrP256).unwrap(),
+    );
     let client = Endpoint::client(loopback()).unwrap();
     // One configuration, so one ticket store, as one device has.
     let device = client_config(roots(&issuer), limits()).unwrap();

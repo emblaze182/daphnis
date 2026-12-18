@@ -75,10 +75,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_CHUNK: usize = 16 * 1024;
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 fn transport(keep_alive: Option<Duration>) -> Result<TransportConfig, ConfigError> {
     let mut transport = TransportConfig::default();
     transport
@@ -94,7 +90,8 @@ fn transport(keep_alive: Option<Duration>) -> Result<TransportConfig, ConfigErro
 pub const UNAUTHORIZED: u32 = 0x1;
 
 /// The location server's configuration for its lookup endpoint, where
-/// askers show no certificate.
+/// askers show no certificate. It takes the hybrid key exchange and
+/// P-256, as every server of ours does by default.
 pub fn server_config(
     certificates: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -114,13 +111,16 @@ pub fn checking_server_config(
 
 /// The lookup endpoint's configuration showing `credentials`, whatever
 /// they are at each handshake, so a renewal takes effect at once;
-/// with an `issuer`, as [`checking_server_config`]. A swap also forgets
-/// the tickets given before it.
+/// with an `issuer`, as [`checking_server_config`]; taking only the key
+/// exchanges in `key_exchange`. A swap also forgets the tickets given
+/// before it.
 pub fn server_config_from(
     credentials: &moqt_quic::Credentials,
     issuer: Option<CertificateDer<'static>>,
+    key_exchange: moqt_quic::KeyExchange,
 ) -> Result<ServerConfig, ConfigError> {
-    let mut tls = server_builder(issuer)?.with_cert_resolver(credentials.server_resolver());
+    let mut tls =
+        server_builder(issuer, key_exchange)?.with_cert_resolver(credentials.server_resolver());
     tls.ticketer = credentials.ticketer();
     finish(tls)
 }
@@ -130,14 +130,19 @@ fn server_config_with(
     key: PrivateKeyDer<'static>,
     issuer: Option<CertificateDer<'static>>,
 ) -> Result<ServerConfig, ConfigError> {
-    let tls = server_builder(issuer)?.with_single_cert(certificates, key)?;
+    let tls = server_builder(issuer, moqt_quic::KeyExchange::HybridOrP256)?
+        .with_single_cert(certificates, key)?;
     finish(tls)
 }
 
 type ServerBuilder = rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>;
 
-fn server_builder(issuer: Option<CertificateDer<'static>>) -> Result<ServerBuilder, ConfigError> {
-    let builder = rustls::ServerConfig::builder_with_provider(provider())
+fn server_builder(
+    issuer: Option<CertificateDer<'static>>,
+    key_exchange: moqt_quic::KeyExchange,
+) -> Result<ServerBuilder, ConfigError> {
+    let provider = moqt_quic::provider(key_exchange);
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?;
     Ok(match issuer {
         None => builder.with_no_client_auth(),
@@ -146,7 +151,7 @@ fn server_builder(issuer: Option<CertificateDer<'static>>) -> Result<ServerBuild
             roots.add(issuer)?;
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                provider(),
+                provider,
             )
             .allow_unauthenticated()
             .build()?;
@@ -162,7 +167,8 @@ fn finish(mut tls: rustls::ServerConfig) -> Result<ServerConfig, ConfigError> {
     Ok(config)
 }
 
-/// An asker's configuration: it trusts the given roots.
+/// An asker's configuration: it trusts the given roots. Every asker
+/// offers the hybrid key exchange first, then P-256, as our own ends do.
 pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, ConfigError> {
     client_config_with(roots, None)
 }
@@ -195,7 +201,8 @@ fn client_config_with(
     roots: RootCertStore,
     identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
 ) -> Result<ClientConfig, ConfigError> {
-    let builder = rustls::ClientConfig::builder_with_provider(provider())
+    let provider = moqt_quic::provider(moqt_quic::KeyExchange::HybridOrP256);
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots);
     let mut tls = match identity {
@@ -403,6 +410,7 @@ impl LocationServer {
                 let Ok(connection) = incoming.await else {
                     return;
                 };
+                server.handshakes().count(&connection);
                 if !server.may_look_up(&connection) {
                     connection.close(VarInt::from_u32(UNAUTHORIZED), b"not allowed to look up");
                     return;

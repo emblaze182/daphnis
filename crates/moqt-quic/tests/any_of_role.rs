@@ -16,7 +16,13 @@ fn server(issuer: &Issuer, role: ServerRole, name: &str) -> SocketAddr {
     let leaf = issuer.server_role(role, name, "somewhere.example").unwrap();
     let credentials = Credentials::new(leaf.certificate.clone(), leaf.private_key()).unwrap();
     let limits = transport(4, 4, Duration::from_secs(5), None).unwrap();
-    let config = server_config_from(&credentials, limits, None).unwrap();
+    let config = server_config_from(
+        &credentials,
+        limits,
+        None,
+        moqt_quic::KeyExchange::HybridOrP256,
+    )
+    .unwrap();
     let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).unwrap();
     let address = endpoint.local_addr().unwrap();
     tokio::spawn(async move {

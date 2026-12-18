@@ -82,7 +82,13 @@ async fn the_location_server_renews_its_certificate_through_a_core_relay() {
             .unwrap();
             let limits = || transport(64, 64, Duration::from_secs(10), None).unwrap();
             let endpoint = Endpoint::server(
-                server_config_from(&core, limits(), Some(issuer_der.clone())).unwrap(),
+                server_config_from(
+                    &core,
+                    limits(),
+                    Some(issuer_der.clone()),
+                    moqt_quic::KeyExchange::HybridOrP256,
+                )
+                .unwrap(),
                 ([127, 0, 0, 1], 0).into(),
             )
             .unwrap();
@@ -305,4 +311,80 @@ async fn the_location_server_takes_its_options_from_a_file() {
     let _ = std::fs::remove_file(&certificate);
     let _ = std::fs::remove_file(&file);
     assert!(started, "the location server did not start from its file");
+}
+
+#[tokio::test]
+async fn the_location_server_takes_only_the_key_exchange_it_is_told_to() {
+    use moqt_quic::KeyExchange;
+    use quinn::rustls;
+    let file = std::env::temp_dir().join(format!("location-kx-{}.der", std::process::id()));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--lookup-listen", "127.0.0.1:0"])
+        .args(["--key-exchange", "hybrid", "--stats", "1", "--self-signed"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let address = |line: String| -> std::net::SocketAddr {
+        line.rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let pushed = address(line_with(&lines, "listening on").await);
+    let lookups = address(line_with(&lines, "lookups on").await);
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(std::fs::read(&file).unwrap()))
+        .unwrap();
+    let limits = || transport(4, 4, WAIT, None).unwrap();
+    // A lookup asker on P-256 alone.
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(moqt_quic::provider(KeyExchange::P256))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+    tls.alpn_protocols = vec![moqt_location::lookup::alpn()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(std::sync::Arc::new(tls));
+    let p256_asker = quinn::ClientConfig::new(std::sync::Arc::new(crypto.unwrap()));
+    let p256_pusher =
+        moqt_quic::device_client_config(roots.clone(), limits(), None, KeyExchange::P256);
+    let ends = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+    let ends = &ends;
+    let connect = |config, at| async move {
+        let connecting = ends.connect_with(config, at, "localhost").unwrap();
+        within(connecting).await
+    };
+    let refused_push = connect(p256_pusher.unwrap(), pushed).await.is_err();
+    let refused_lookup = connect(p256_asker, lookups).await.is_err();
+    let push = connect(
+        moqt_quic::client_config(roots.clone(), limits()).unwrap(),
+        pushed,
+    )
+    .await;
+    let asks = connect(
+        moqt_location::lookup::client_config(roots).unwrap(),
+        lookups,
+    )
+    .await;
+    let counted = line_with(&lines, "handshakes_hybrid=2 handshakes_p256=0").await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&file);
+    assert!(refused_push, "a push on P-256 is not taken");
+    assert!(refused_lookup, "a lookup on P-256 is not taken");
+    assert!(push.is_ok() && asks.is_ok(), "{push:?} {asks:?}");
+    assert!(
+        counted.ends_with("handshakes_hybrid=2 handshakes_p256=0"),
+        "the figures end with the counts: {counted}"
+    );
 }

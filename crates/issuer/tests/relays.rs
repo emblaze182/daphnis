@@ -94,7 +94,13 @@ async fn start_with(test: &str, rules: Rules) -> Net {
             )
             .unwrap(),
     );
-    let config = server_config_from(&core, limits(), Some(issuer_der.clone())).unwrap();
+    let config = server_config_from(
+        &core,
+        limits(),
+        Some(issuer_der.clone()),
+        moqt_quic::KeyExchange::HybridOrP256,
+    )
+    .unwrap();
     let endpoint = Endpoint::server(config, loopback()).unwrap();
     let address = endpoint.local_addr().unwrap();
     let relay = Relay::with_device_certificates(Limits::default(), "c1");
@@ -408,6 +414,7 @@ async fn a_relay_renews_through_a_concentrator_that_carries_it() {
             &k1,
             limits(),
             Some(CertificateDer::from(net.enrollment.issuer().der().to_vec())),
+            moqt_quic::KeyExchange::HybridOrP256,
         )
         .unwrap();
         let endpoint = Endpoint::server(config, loopback()).unwrap();
@@ -483,7 +490,13 @@ async fn a_relay_below_renews_through_the_relay_it_is_linked_to_now() {
                 )
                 .unwrap(),
         );
-        let config = server_config_from(&k1, limits(), Some(issuer_der.clone())).unwrap();
+        let config = server_config_from(
+            &k1,
+            limits(),
+            Some(issuer_der.clone()),
+            moqt_quic::KeyExchange::HybridOrP256,
+        )
+        .unwrap();
         let endpoint = Endpoint::server(config, loopback()).unwrap();
         let k1_address = endpoint.local_addr().unwrap();
         let concentrator = Relay::with_device_certificates(Limits::default(), "k1");

@@ -13,11 +13,12 @@
 //!                         --renew-name NAME]
 //!                        [--enroll-code FILE --enroll-at ADDRESS
 //!                         --enroll-name NAME --name NAME]
+//!                        [--key-exchange NAME]
 //!
 //! `--network` is the network's name, required, the same for every
 //! program of one network: it ends every server's name, as in
 //! `ls1.location-server.relay-net`, and starts the lookup protocol's,
-//! `<network>-lookup-1`.
+//! `<network>-lookup-3`.
 //!
 //! `--self-signed FILE` makes a certificate for `localhost` at start and
 //! writes it to FILE in DER form, for relays to trust. `--cert` and
@@ -29,6 +30,14 @@
 //! is (`moqt_location::lookup`), port 4461 by default, with the same
 //! certificate. `--max-waiting` limits the waiting lookups of one asker
 //! (10,000 by default). The table's figures are printed each stats period.
+//!
+//! `--key-exchange` is what both endpoints take, as a relay does:
+//! `hybrid-or-p256` (the default), ML-KEM-768 with P-256, which is
+//! post-quantum, and P-256 alone; `hybrid`, P-256 turned off; or `p256`.
+//! Only our own servers connect here, and they offer the hybrid first. The
+//! figures of each stats period end with the handshakes on both endpoints
+//! since the start by the key exchange they chose, as
+//! `handshakes_hybrid=N handshakes_p256=N`.
 //!
 //! `--issuer` makes the location server check roles in certificates:
 //! peers show a certificate from this issuer (DER form); only a
@@ -62,6 +71,7 @@ use moqt_quic::{server_config_from, transport, Credentials};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::Endpoint;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -88,6 +98,7 @@ fn main() -> Result<(), Failure> {
     let mut enroll_at: Option<SocketAddr> = None;
     let mut enroll_name = None;
     let mut name = None;
+    let mut key_exchange = moqt_quic::KeyExchange::HybridOrP256;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -113,6 +124,7 @@ fn main() -> Result<(), Failure> {
             "--enroll-at" => enroll_at = Some(value.parse()?),
             "--enroll-name" => enroll_name = Some(value.clone()),
             "--name" => name = Some(value.clone()),
+            "--key-exchange" => key_exchange = value.parse()?,
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -195,8 +207,9 @@ fn main() -> Result<(), Failure> {
     };
     // Each relay holds one request and one subgroup stream at a time.
     let limits = transport(4, 4, Duration::from_secs(30), None)?;
-    let config = server_config_from(&credentials, limits, issuer.clone())?;
-    let lookup_config = moqt_location::lookup::server_config_from(&credentials, issuer.clone())?;
+    let config = server_config_from(&credentials, limits, issuer.clone(), key_exchange)?;
+    let lookup_config =
+        moqt_location::lookup::server_config_from(&credentials, issuer.clone(), key_exchange)?;
 
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
@@ -237,12 +250,16 @@ fn main() -> Result<(), Failure> {
         let mut tick = tokio::time::interval(Duration::from_secs(stats.max(1)));
         loop {
             tick.tick().await;
+            let handshakes = server.handshakes();
             moqt_quic::say!(
-                "{:?} reconnects={} moved={} closed_at_expiry={}",
+                "{:?} reconnects={} moved={} closed_at_expiry={} handshakes_hybrid={} \
+                 handshakes_p256={}",
                 server.stats(),
                 server.reconnects(),
                 server.moved(),
-                server.closed_at_expiry()
+                server.closed_at_expiry(),
+                handshakes.hybrid.load(Ordering::Relaxed),
+                handshakes.p256.load(Ordering::Relaxed)
             );
         }
     })

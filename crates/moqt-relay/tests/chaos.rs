@@ -330,7 +330,13 @@ impl Pki {
     /// How a server takes connections, checking every certificate.
     fn server(&self, credentials: &Credentials) -> quinn::ServerConfig {
         let limits = transport(8, 8, WAIT, None).unwrap();
-        server_config_from(credentials, limits, Some(self.issuer.certificate())).unwrap()
+        server_config_from(
+            credentials,
+            limits,
+            Some(self.issuer.certificate()),
+            moqt_quic::KeyExchange::HybridOrP256,
+        )
+        .unwrap()
     }
 }
 

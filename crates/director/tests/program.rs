@@ -82,7 +82,13 @@ async fn the_director_renews_its_certificate_through_a_core_relay() {
             .unwrap();
             let limits = || transport(64, 64, Duration::from_secs(10), None).unwrap();
             let endpoint = Endpoint::server(
-                server_config_from(&core, limits(), Some(issuer_der.clone())).unwrap(),
+                server_config_from(
+                    &core,
+                    limits(),
+                    Some(issuer_der.clone()),
+                    moqt_quic::KeyExchange::HybridOrP256,
+                )
+                .unwrap(),
                 ([127, 0, 0, 1], 0).into(),
             )
             .unwrap();

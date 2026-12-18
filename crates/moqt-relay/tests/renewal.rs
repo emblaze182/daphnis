@@ -75,7 +75,13 @@ fn start(expires_in: Duration, limits_given: Limits, checking: bool) -> Net {
         .unwrap();
     let credentials = Credentials::new(leaf.certificate.clone(), leaf.private_key()).unwrap();
     let device_issuer = checking.then(|| issuer.certificate());
-    let config = server_config_from(&credentials, limits(), device_issuer).unwrap();
+    let config = server_config_from(
+        &credentials,
+        limits(),
+        device_issuer,
+        moqt_quic::KeyExchange::HybridOrP256,
+    )
+    .unwrap();
     let endpoint = Endpoint::server(config, loopback()).unwrap();
     let address = endpoint.local_addr().unwrap();
     let relay = if checking {
@@ -523,7 +529,13 @@ async fn a_relay_below_with_one_link_connects_again_and_moves_make_before_break(
             false,
         );
         let endpoint = Endpoint::server(
-            server_config_from(&core.credentials, limits(), None).unwrap(),
+            server_config_from(
+                &core.credentials,
+                limits(),
+                None,
+                moqt_quic::KeyExchange::HybridOrP256,
+            )
+            .unwrap(),
             loopback(),
         )
         .unwrap();
