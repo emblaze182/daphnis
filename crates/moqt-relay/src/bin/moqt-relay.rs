@@ -209,7 +209,8 @@
 //! location servers it pushes the track to, connecting out to
 //! each and again after any break; `--location-trust` is their
 //! certificate (or their issuer's) in DER form, and `--location-server-name`
-//! the name in it (`localhost` by default).
+//! the name in it (`localhost` by default). One it cannot reach is named
+//! on stderr with the reason, and again once it is reached.
 //!
 //! `--rules` is the file of rules on the name tree that decides
 //! what verified devices may publish and subscribe beyond their own name.
@@ -217,7 +218,7 @@
 //! again whenever it changes, checked every `--rules-reload` seconds (10
 //! by default); running requests no longer allowed are ended. A broken
 //! file read later is reported and the previous rules kept. Without it,
-//! a device has only its own name.
+//! a device has only its own name. It needs `--device-issuer`.
 //!
 //! What a relay below may serve comes from its certificate:
 //! names on the tree (`<network>-serves:PATTERN` among its alternative
@@ -973,6 +974,10 @@ fn main() -> Result<(), Failure> {
         Some((lookup_config, peer_config))
     };
 
+    // Where no certificate is checked, a session may do everything.
+    if rules_file.is_some() && device_issuer.is_none() {
+        return Err("--rules needs --device-issuer: without it, nothing is checked".into());
+    }
     let rules = match &rules_file {
         Some(file) => Some(Rules::read(file)?),
         None => None,

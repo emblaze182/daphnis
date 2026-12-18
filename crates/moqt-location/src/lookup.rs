@@ -27,6 +27,7 @@
 
 use crate::LocationServer;
 use moqt::varint;
+use moqt_quic::unreached;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use quinn::rustls::{self, RootCertStore};
@@ -731,24 +732,37 @@ impl LookupClient {
     }
 
     async fn connect(&self) -> Result<Link, LookupError> {
+        let ClientInner {
+            endpoint,
+            config,
+            server_name,
+            ..
+        } = &*self.inner;
+        let server = format!("location server {server_name}");
         for &address in &self.inner.servers {
-            let Ok(connecting) = self.inner.endpoint.connect_with(
-                self.inner.config.clone(),
-                address,
-                &self.inner.server_name,
-            ) else {
-                continue;
-            };
             let opening = async {
-                let connection = connecting.await.ok()?;
-                let (send, receive) = connection.open_bi().await.ok()?;
-                Some((connection, send, receive))
+                let connection = endpoint
+                    .connect_with(config.clone(), address, server_name)
+                    .map_err(|error| format!("not reached: {error}"))?
+                    .await
+                    .map_err(|error| unreached::why(&error))?;
+                let (send, receive) = connection
+                    .open_bi()
+                    .await
+                    .map_err(|error| unreached::why(&error))?;
+                Ok((connection, send, receive))
             };
-            let Ok(Some((connection, send, receive))) =
-                tokio::time::timeout(CONNECT_TIMEOUT, opening).await
-            else {
-                continue;
+            let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening)
+                .await
+                .unwrap_or_else(|_| Err("not reached: timed out".to_string()));
+            let (connection, send, receive) = match opened {
+                Ok(opened) => opened,
+                Err(why) => {
+                    unreached::say(&server, address, &why);
+                    continue;
+                }
             };
+            unreached::reached(&server, address);
             let waiters: Waiters = Arc::default();
             let alive = Arc::new(AtomicBool::new(true));
             tokio::spawn(read_answers(receive, waiters.clone(), alive.clone()));

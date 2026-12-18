@@ -219,7 +219,7 @@ measured: [The post-quantum key exchange](post-quantum.md).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--rules FILE` | none | Who may publish and subscribe beyond their own name. Takes effect only with `--device-issuer`: without it no name is checked, and every session may do everything. See [Files](files.md#the-rules-file) |
+| `--rules FILE` | none | Who may publish and subscribe beyond their own name. Needs `--device-issuer`: without it no name is checked, and every session may do everything. See [Files](files.md#the-rules-file) |
 | `--rules-reload SECONDS` | `10` | How often the rules file, the relay scopes file and the certificate file are checked for changes |
 | `--relay-scopes FILE` | none | Narrows what relays below may serve and hear. See [Files](files.md#the-relay-scopes-file). Needs `--device-issuer` |
 
@@ -240,6 +240,11 @@ each server's certificate a common name as a further `host`, such as
 `ls.location-server.relay-net` ([The
 inventory](../certificates/enrollment.md#the-inventory)). With
 `--device-issuer` it must have the form of a location server's full name.
+
+A location server the relay cannot reach, for its pushes or its lookups, is
+named on standard error with the address and the reason: at once for a wrong
+certificate, after 30 s of silence for a push and 3 s for a lookup. Each reason
+is said once, and `reached` when it works again.
 
 ## Finding devices elsewhere (core relay)
 

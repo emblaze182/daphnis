@@ -235,11 +235,17 @@ fn append(path: &Path, line: &str) {
         .and_then(|mut file| file.write_all(line.as_bytes()));
 }
 
-fn read_optional(path: &Path) -> Result<String, String> {
+/// A file's text; none for one that is not there, and an error for one
+/// that cannot be read, which names the file without its folder: a server
+/// that asks for its renewal is sent it.
+pub(crate) fn read_optional(path: &Path) -> Result<String, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+        Err(error) => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            Err(format!("{}: {error}", name.to_string_lossy()))
+        }
     }
 }
 

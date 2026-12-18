@@ -538,9 +538,9 @@ impl Enrollment {
     }
 
     /// The inventory's entry for a server, if it has one; an error only
-    /// when the inventory cannot be read.
+    /// when the inventory cannot be read. One that is not there is empty.
     fn listed(&self, role: device_auth::ServerRole, name: &str) -> Result<Option<Entry>, String> {
-        let text = fs::read_to_string(self.dir.join("inventory.txt")).unwrap_or_default();
+        let text = status::read_optional(&self.dir.join("inventory.txt"))?;
         Ok(read_inventory(&text)?
             .into_iter()
             .find(|entry| entry.role == role && entry.name == name))

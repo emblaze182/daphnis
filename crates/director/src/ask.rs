@@ -3,7 +3,7 @@
 //! in the form the crate describes, read back here.
 
 use crate::{alpn, ConfigError, Place};
-use moqt_quic::Credentials;
+use moqt_quic::{unreached, Credentials};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::rustls::RootCertStore;
 use serde_json::Value;
@@ -137,17 +137,18 @@ pub async fn ask(
     wait: Duration,
 ) -> Result<Answered, String> {
     let asking = async {
+        let server = format!("director {name}");
         let connection = endpoint
             .connect_with(config, address, name)
             .map_err(|error| error.to_string())?
             .await
             .map_err(|error| {
-                if let Some(why) = crate::refusals::certificate_refused(&error) {
-                    crate::refusals::say(name, address, &format!("certificate refused: {why}"));
+                if unreached::certificate_refused(&error).is_some() {
+                    unreached::say(&server, address, &unreached::why(&error));
                 }
                 error.to_string()
             })?;
-        crate::refusals::connected(name, address);
+        unreached::connected(&server, address);
         let answered = async {
             let (mut send, mut recv) = connection.open_bi().await?;
             send.write_all(what).await?;

@@ -87,10 +87,11 @@
 //! that renews over MoQT). A server with a line there is also renewed with what the line
 //! says at that time, so a changed line reaches a running server at its
 //! next renewal; a server with no line is renewed with what its last
-//! certificate said, and an inventory that cannot be read gives no
-//! renewal and an alert. `provisioner` makes the deployment
-//! automation's certificate, `<name>.provisioner.<network>`, valid
-//! `--server-days` (7), written to `--out`; with it, `code` asks the door
+//! certificate said, as is every server while there is no inventory. One
+//! that is there and cannot be read gives no renewal and an alert.
+//! `provisioner` makes the deployment automation's certificate,
+//! `<name>.provisioner.<network>`, valid `--server-days` (7), written to
+//! `--out`; with it, `code` asks the door
 //! at `--at`, whose certificate names `--door` and comes from the working
 //! issuer in `--trust`, for a server's code and prints it: single use,
 //! valid 15 minutes, for that server's role and name, which must be in

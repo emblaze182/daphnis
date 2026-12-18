@@ -1012,6 +1012,27 @@ fn what_several_cores_do_not_take_yet_is_refused() {
     assert!(said.contains("--cores"), "{said}");
 }
 
+#[test]
+fn rules_are_refused_where_no_device_is_checked() {
+    // Without --device-issuer a session may do everything, whatever a
+    // rules file says. The address is no one's, so the program ends here
+    // in any case.
+    let (rules, own) = (temporary("rules-alone"), temporary("rules-alone.der"));
+    std::fs::write(&rules, "** subscribe fw/**\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "192.0.2.1:0", "--name", "r1", "--self-signed"])
+        .arg(&own)
+        .arg("--rules")
+        .arg(&rules)
+        .output()
+        .unwrap();
+    let _ = (std::fs::remove_file(&rules), std::fs::remove_file(&own));
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("--rules needs --device-issuer"), "{said}");
+}
+
 #[tokio::test]
 async fn a_relay_on_two_cores_checks_devices_and_hands_them_over_between_cores() {
     // One register of verified devices for the server's
@@ -1934,6 +1955,34 @@ async fn ask_director_named(
     String::from_utf8(answer).map_err(|error| error.to_string())
 }
 
+/// The stderr of a program started with it piped, line by line.
+fn errors_of(program: &mut Program) -> mpsc::Receiver<String> {
+    let stderr = program.child.stderr.take().unwrap();
+    let (sender, errors) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    errors
+}
+
+/// The lines of `errors` with `needle` in them that come within `wait`.
+async fn errors_with(errors: &mpsc::Receiver<String>, needle: &str, wait: Duration) -> Vec<String> {
+    let mut found = Vec::new();
+    let until = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < until {
+        match errors.try_recv() {
+            Ok(line) if line.contains(needle) => found.push(line),
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+    found
+}
+
 /// Director d1 in this process, and the relay program r1 reporting to it,
 /// given to the relay as `--director <given>=<d1's address>`.
 struct ReportingToD1 {
@@ -2011,15 +2060,7 @@ async fn reporting_to_d1(given: &str) -> ReportingToD1 {
         .args(["--state-every", "1"])
         .stderr(Stdio::piped());
     let mut program = launch(command).await;
-    let stderr = program.child.stderr.take().unwrap();
-    let (sender, errors) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                return;
-            }
-        }
-    });
+    let errors = errors_of(&mut program);
     ReportingToD1 {
         _program: program,
         at,
@@ -2057,20 +2098,6 @@ impl ReportingToD1 {
             }
         })
         .await
-    }
-
-    /// The relay's stderr lines with `needle` in them, within `wait`.
-    async fn errors_with(&self, needle: &str, wait: Duration) -> Vec<String> {
-        let mut found = Vec::new();
-        let until = tokio::time::Instant::now() + wait;
-        while tokio::time::Instant::now() < until {
-            match self.errors.try_recv() {
-                Ok(line) if line.contains(needle) => found.push(line),
-                Ok(_) => {}
-                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
-        }
-        found
     }
 }
 
@@ -2114,12 +2141,99 @@ async fn the_relay_says_when_a_directors_certificate_does_not_match() {
     // and says so on stderr, once while it goes on trying.
     run(async {
         let reporting = reporting_to_d1("d2").await;
-        let said = reporting
-            .errors_with("d2.director.relay-net", Duration::from_secs(4))
-            .await;
+        let wait = Duration::from_secs(4);
+        let said = errors_with(&reporting.errors, "d2.director.relay-net", wait).await;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains(&reporting.at.to_string()), "{said:?}");
         assert!(said[0].contains("certificate"), "{said:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_relay_says_when_it_cannot_reach_a_location_server_and_when_it_can() {
+    // The location server shows ls1's certificate where the relay was told
+    // ls2, then ls2's. For its pushes and for its lookups the relay says
+    // each once, though both its cores push and go on trying.
+    run(async {
+        let issuer = issuer::Authority::new("test issuer", 20).unwrap();
+        let certificate = |name: &str| {
+            let role = device_auth::ServerRole::LocationServer;
+            let (certificate, key) = issuer.server_certificate(role, name, &[], 1).unwrap();
+            (vec![certificate], key)
+        };
+        let pushes = |name: &str| {
+            let (certificate, key) = certificate(name);
+            moqt_quic::server_config(certificate, key, transport(4, 4, WAIT, None).unwrap())
+                .unwrap()
+        };
+        let lookups = |name: &str| {
+            let (certificate, key) = certificate(name);
+            moqt_location::lookup::server_config(certificate, key).unwrap()
+        };
+        let loopback = ([127, 0, 0, 1], 0).into();
+        let pushed = Endpoint::server(pushes("ls1"), loopback).unwrap();
+        let looked_up = Endpoint::server(lookups("ls1"), loopback).unwrap();
+        let at = [&pushed, &looked_up].map(|it| it.local_addr().unwrap().to_string());
+        let server = moqt_location::LocationServer::new();
+        let (serving, answering) = (server.clone(), server);
+        let (pushed_to, asked) = (pushed.clone(), looked_up.clone());
+        spawn_local(async move { serving.serve(pushed_to).await });
+        spawn_local(async move { answering.serve_lookups(asked, 100).await });
+
+        let (own, trust) = (temporary("r1.der"), temporary("locations.der"));
+        std::fs::write(&trust, issuer.der()).unwrap();
+        let name = "ls2.location-server.relay-net";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+        command
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "r1", "--cores", "2"])
+            .arg("--self-signed")
+            .arg(&own)
+            .args(["--location-server", &at[0], "--location-server-name", name])
+            .args(["--lookup", &at[1], "--lookup-name", name])
+            .arg("--location-trust")
+            .arg(&trust)
+            .arg("--lookup-trust")
+            .arg(&trust)
+            .stderr(Stdio::piped());
+        let mut program = launch(command).await;
+        let errors = errors_of(&mut program);
+        program.certificate = std::fs::read(&own).unwrap();
+        let _ = (std::fs::remove_file(&own), std::fs::remove_file(&trust));
+        // Nobody has this device: the relay asks where it is, again and
+        // again.
+        let device = device_on(&program, "xx/acme/a", Some(0)).await;
+        let _asking = wait_for_caller(&device, "xx/acme/b");
+
+        // Once each, while the tries go on for two seconds more.
+        let mut said = Vec::new();
+        within(async {
+            while !at
+                .iter()
+                .all(|at| said.iter().any(|line: &String| line.contains(at)))
+            {
+                said.extend(errors_with(&errors, name, Duration::from_millis(50)).await);
+            }
+        })
+        .await;
+        said.extend(errors_with(&errors, name, Duration::from_secs(2)).await);
+        assert_eq!(said.len(), 2, "{said:?}");
+        for line in &said {
+            assert!(line.contains(": certificate refused: "), "{said:?}");
+        }
+        // The next try for a push comes up to a minute later.
+        pushed.set_server_config(Some(pushes("ls2")));
+        looked_up.set_server_config(Some(lookups("ls2")));
+        let reached = at.map(|at| format!("location server {name} at {at}: reached"));
+        let mut said = Vec::new();
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while !reached.iter().all(|line| said.contains(line)) {
+                said.extend(errors_with(&errors, name, Duration::from_millis(50)).await);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not said to be reached: {said:?}"));
     })
     .await;
 }

@@ -46,7 +46,7 @@ pub use server::{Followed, Located, LocationServer};
 
 use moqt::session::Role;
 use moqt::{varint, KeyValue, Namespace, SetupOption};
-use moqt_quic::{implementation_option, Session};
+use moqt_quic::{implementation_option, unreached, Session};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,7 +64,8 @@ const LONGEST_WINDOW: Duration = Duration::from_secs(60);
 /// GOAWAY, as when the location server renews its certificate, it
 /// moves make before break: it pushes over a new session first, and the
 /// old one goes a moment later, so the server never loses the devices.
-/// Must run inside a `tokio::task::LocalSet`.
+/// Says on stderr when it does not reach the server, and when it does
+/// again. Must run inside a `tokio::task::LocalSet`.
 pub async fn push_to(
     feed: Feed,
     relay: String,
@@ -74,14 +75,28 @@ pub async fn push_to(
     address: SocketAddr,
     server_name: String,
 ) {
-    let connect = || async {
+    let server = format!("location server {server_name}");
+    let connecting = || async {
         let connection = endpoint
             .connect_with(config.clone(), address, &server_name)
-            .ok()?
+            .map_err(|error| format!("not reached: {error}"))?
             .await
-            .ok()?;
-        let options = vec![implementation_option()];
-        Session::start(connection, Role::Client, options).await.ok()
+            .map_err(|error| unreached::why(&error))?;
+        Session::start(connection, Role::Client, vec![implementation_option()])
+            .await
+            .map_err(|error| format!("not reached: {error}"))
+    };
+    let connect = || async {
+        match connecting().await {
+            Ok(session) => {
+                unreached::reached(&server, address);
+                Some(session)
+            }
+            Err(why) => {
+                unreached::say(&server, address, &why);
+                None
+            }
+        }
     };
     let mut window = FIRST_WINDOW;
     let mut next = None;

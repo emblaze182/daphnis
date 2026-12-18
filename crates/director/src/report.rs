@@ -15,7 +15,7 @@
 use crate::state::{self, DirectorPlace, Directors, State};
 use crate::times::{self, Figure, Network, NetworkTime, Times};
 use moqt_quic::moqt::{Message, Parameters};
-use moqt_quic::{implementation_option, Session};
+use moqt_quic::{implementation_option, unreached, Session};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -453,6 +453,7 @@ pub(crate) async fn connect(
     address: SocketAddr,
     director: &str,
 ) -> Option<(Session, String)> {
+    let server = format!("director {director}");
     let connection = match endpoint
         .connect_with(config.clone(), address, director)
         .ok()?
@@ -460,8 +461,8 @@ pub(crate) async fn connect(
     {
         Ok(connection) => connection,
         Err(error) => {
-            if let Some(why) = crate::refusals::certificate_refused(&error) {
-                crate::refusals::say(director, address, &format!("certificate refused: {why}"));
+            if unreached::certificate_refused(&error).is_some() {
+                unreached::say(&server, address, &unreached::why(&error));
             }
             return None;
         }
@@ -482,8 +483,8 @@ pub(crate) async fn connect(
                 Some(device_auth::Identity::Device(name)) => name.clone(),
                 None => "no name".to_string(),
             };
-            crate::refusals::say(
-                director,
+            unreached::say(
+                &server,
                 address,
                 &format!("certificate refused: it names {shows}, not the director asked for"),
             );
@@ -491,7 +492,7 @@ pub(crate) async fn connect(
             return None;
         }
     };
-    crate::refusals::connected(director, address);
+    unreached::connected(&server, address);
     let options = vec![implementation_option()];
     let session = Session::start(connection, moqt_quic::moqt::session::Role::Client, options)
         .await

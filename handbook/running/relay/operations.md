@@ -190,6 +190,7 @@ was lost, as the relay taking the calls ran out of CPU
 | `--upstream: not yet with --cores above 1` | A relay below runs on one core |
 | A device below is not found from another core relay | The relay below does not serve that name in its certificate, or the core relay has no `--lookup` or no `--peer` for the relay the device is at |
 | A server that asks for tracks by prefix hears the devices of some core relays only | Its core relay has no `--peer` for the others |
-| One relay's devices are not found from elsewhere | Its link to the location server is not up, and the relay does not say so. Check the address, `--location-trust` and `--location-server-name`; with the link up, `snapshots` in the location server's figures has risen |
+| `location server NAME at ADDRESS: certificate refused: …` or `not reached: …` | The relay cannot push its devices there (port 4460) or look devices up (port 4461), so its devices are not found from elsewhere, or it does not find others. Check the address, `--location-trust` and `--location-server-name`, or `--lookup-trust` and `--lookup-name`. `…: reached` follows once it works |
+| `--rules needs --device-issuer` | Rules hold devices by the name in their certificate. Give `--device-issuer`, or leave `--rules` out |
 | No device is found elsewhere after an update | Core relays and location servers speak different versions of the lookup protocol (now `NETWORK-lookup-3`): update both |
 | Firmware fetches are slow while many devices update | Add `--cache fw/**` so the relay keeps the image, and check `--fetch-streams` |

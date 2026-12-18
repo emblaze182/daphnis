@@ -247,12 +247,33 @@ async fn a_renewal_takes_what_the_inventory_says_now() {
     .await;
 }
 
-/// An inventory that cannot be read gives no renewal, and says so,
-/// as what the server's certificate is to say is then not known.
+/// An inventory with a line that cannot be understood gives no renewal,
+/// and says so, as what the server's certificate is to say is then not
+/// known.
 #[tokio::test]
 async fn an_unreadable_inventory_gives_no_renewal() {
+    no_renewal_from("inventory-bad", |inventory| {
+        std::fs::write(inventory, "relay l1 serves\n").unwrap();
+    })
+    .await;
+}
+
+/// So does an inventory that is there but cannot be opened: it does not
+/// count as empty. (A folder of its name stands for one without the right
+/// to read it, as the tests may run as root.)
+#[tokio::test]
+async fn an_inventory_that_cannot_be_opened_gives_no_renewal() {
+    no_renewal_from("inventory-closed", |inventory| {
+        std::fs::create_dir(inventory).unwrap();
+    })
+    .await;
+}
+
+/// A server asks for its renewal after `spoil` was given the inventory's
+/// path: it keeps its certificate, and an alert names the inventory.
+async fn no_renewal_from(test: &str, spoil: fn(&std::path::Path)) {
     run(async {
-        let net = start("inventory-bad").await;
+        let net = start(test).await;
         let shows = credentials(
             net.enrollment
                 .issue_server(
@@ -264,10 +285,13 @@ async fn an_unreadable_inventory_gives_no_renewal() {
                 )
                 .unwrap(),
         );
-        std::fs::write(net.dir.join("inventory.txt"), "relay l1 serves\n").unwrap();
+        spoil(&net.dir.join("inventory.txt"));
         let old = shows.certificate();
         let renewed = within(renew_once(&net.renewal("l1", &shows))).await;
-        assert!(renewed.is_err(), "renewed from an unreadable inventory");
+        let why = renewed.expect_err("renewed from an unreadable inventory");
+        // The server is told why, not where the issuer keeps its files.
+        assert!(why.contains("inventory"), "{why}");
+        assert!(!why.contains(&*net.dir.to_string_lossy()), "{why}");
         assert_eq!(shows.certificate(), old);
         let alerts = std::fs::read_to_string(net.dir.join("alerts.log")).unwrap_or_default();
         assert!(alerts.contains("inventory"), "{alerts}");

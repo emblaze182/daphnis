@@ -47,8 +47,8 @@ and what needs a look:
   and no renewal;
 - one that ended and is not blocked;
 - an alert of the last `--alert-hours` (24): a name renewing from two places, a
-  code used again, the door's limit reached, an inventory with a line that could
-  not be understood, the door's own certificate that could not be made anew;
+  code used again, the door's limit reached, an inventory that could not be
+  read, the door's own certificate that could not be made anew;
 - lines of `enrolled.log` it cannot read.
 
 It also lists servers in the inventory with no certificate yet; they do
@@ -75,6 +75,8 @@ issuer block --network relay-net --dir issuer --reason "lost" xx/acme/site1/d7
 - A server is blocked by its short name in every role: `block c1` stops
   the renewal of `c1.core-relay` and of `c1.location-server` alike.
 - To lift a block, delete its line from `blocked.txt`.
+- Keep `blocked.txt` readable for the issuer. One it may not open counts as
+  empty, without an alert, and what is on it is renewed again.
 
 This is also how a server is taken out of service: block it, and its
 certificate runs out.

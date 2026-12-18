@@ -49,7 +49,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod ask;
-mod refusals;
 pub mod report;
 pub mod state;
 pub mod times;

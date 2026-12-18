@@ -37,11 +37,11 @@ The inventory is read when it is needed, so a change needs no restart:
   at the time of renewal. A changed line reaches it at its next renewal.
 - **A server with no line** is renewed with what its last certificate
   said.
-- **An inventory with a line that cannot be understood** gives servers no
+- **An inventory that cannot be read,** because of a line that cannot be
+  understood or because the issuer may not open the file, gives servers no
   renewal and raises an alert. They keep their certificates until then.
-- **A missing inventory file, or one the issuer may not open,** counts as
-  empty, without an alert: servers are then renewed with what their last
-  certificate said. Check the file's permissions after changing it.
+- **A missing inventory file** counts as empty, without an alert: servers are
+  renewed with what their last certificate said.
 
 ## Getting a code
 

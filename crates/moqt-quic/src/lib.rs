@@ -35,6 +35,7 @@ mod say;
 pub mod shared_port;
 pub mod stateless_reset;
 mod stream;
+pub mod unreached;
 
 pub use config::{
     client_config, client_config_for_any, client_config_from, device_client_config,
