@@ -53,7 +53,7 @@ ignored by default. In `./run shell`:
 
 | Setting | Meaning |
 |---|---|
-| `CHAOS_SEED` | Replays a run exactly; a failing run prints its seed |
+| `CHAOS_SEED` | Replays a run's faults in the same order, though not its timing; a failing run prints its seed |
 | `CHAOS_STEPS` | Faults in a run |
 | `CHAOS_RELAY_CORES` | Cores per core relay; by default 1 to 3 from the seed |
 | `CHAOS_TRACE` | Prints every step |

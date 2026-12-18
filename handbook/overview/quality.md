@@ -37,13 +37,23 @@ When it stops, everything must settle: every device where the location
 service says it is, the call's voice flowing again with no packet heard twice,
 no relay holding anything left over. A short run of 40 faults is part of every
 `./run test`. A batch of 30 short and 30 long runs (400 faults each) checks
-larger changes; the last full batch settled 60 of 60, each long run with 15 to
-35 renewals, 58 to 82 relay restarts and deaths, and 90 to 176 reroutes. A
-failing run prints its seed, which replays it exactly (`CHAOS_SEED`).
+larger changes; the last full batch (2026-12-02) settled 60 of 60, each long
+run with 15 to 35 renewals, 58 to 82 relay restarts and deaths, and 90 to 176
+reroutes. Batches since were of 30 short and 4 to 10 long runs. A failing run
+prints its seed, which replays the same faults in the same order
+(`CHAOS_SEED`); the timing between them still differs from run to run.
 
-Two rare faults seen in earlier batches are kept open: once, voice heard
-twice for a moment on a relay of three cores, and twice, a restarted relay's
-port still taken. Neither came back from its seed nor in later batches.
+Two rare faults stay open:
+
+- **Voice heard twice.** Three long runs, two of them since the full batch,
+  ended with 2 to 8 packets of the call heard twice. A likely cause was found
+  and fixed after the first; as it came back, that was not all of it.
+  Replaying the last two seeds, six times each, settled every time.
+- **A stopped relay's port still taken** after the 10 s the test allows, on a
+  heavily loaded machine. The likely cause, not proven, is the QUIC library
+  holding the port until the closed connections have drained. Only the test
+  restarts a relay inside one process; a relay program's port is free as
+  soon as it ends.
 
 ## Fuzzing
 

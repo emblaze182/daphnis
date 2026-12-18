@@ -35,12 +35,21 @@ figures are given, measured, as of the commit it is in.
 
 ## Known gaps
 
-- A relay's CPU grows during a long drain, in its memory allocator; at the
-  paces measured it stays below its limit, but the cause is not fixed.
-- When 30,000 devices subscribe at the same moment, a relay drops a few
-  hundred thousand datagrams at its socket, which QUIC sends again; no
-  device is lost, with the 8 MB receive buffer.
-- Two rare faults of the chaos test stay open (see [Quality](quality.md)).
+- **A draining relay's CPU rises as its devices leave.** The cause is known:
+  the sessions that end leave freed memory in pieces of many sizes, and the
+  system's allocator (glibc's) spends more and more time keeping them sorted.
+  Profiled, that was 2 % of the relay's CPU early in a drain and 36 % late.
+  It is answered by the pace: at the default of 300 devices a second a core,
+  a relay of two cores sent 150,000 devices away with 600 calls running,
+  used at most 1.4 of its cores and lost no voice. Another allocator, tried
+  in an experiment, took the cost down to 2.5 %; the relay was not changed to
+  it, as the pace is enough. Raising `--drain-pace` brings the cost back: at
+  500 a second a core, voice was lost at 700 calls.
+- **30,000 devices subscribing at the same moment** make the relay drop
+  some datagrams at its socket, 640 to 11,400 in five runs, which QUIC sends
+  again; no device is lost, with the 8 MB receive buffer.
+- **Two rare faults of the chaos test** stay open (see
+  [Quality](quality.md#chaos-over-the-whole-network)).
 
 ## Not measured
 
