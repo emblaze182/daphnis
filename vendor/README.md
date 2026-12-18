@@ -1,9 +1,9 @@
 # Patched dependencies
 
-Copies of published crates with a change that is not in a release yet,
-used through `[patch.crates-io]` in the workspace `Cargo.toml`. Each
-keeps its own licence files. A copy is dropped as soon as a release of
-its crate has the change.
+Copies of published crates with changes no release has, used through
+`[patch.crates-io]` in the workspace `Cargo.toml`. Each keeps its own
+licence files. A copy is dropped as soon as a release of its crate has
+its changes.
 
 ## quinn-proto 0.11.19
 
@@ -65,3 +65,28 @@ dev-dependencies they need; they are not built with the workspace.
 
 When quinn is updated, carry these changes over or drop them, and measure
 `crates/moqt-quic/tests/footprint.rs` before and after.
+
+## rustls 0.23.46
+
+Licence: Apache-2.0 OR ISC OR MIT (unchanged).
+
+Our own changes, not proposed upstream: what rustls keeps of a QUIC
+handshake once it is done. Find them with `grep -rn "daphnis:"
+vendor/rustls`. The copy leaves out the crate's example, benches and
+readme, and its manifest no longer names the example and benches as
+targets. Its unit tests need test data the published crate does not
+carry; they are not built with the workspace.
+
+- `src/quic.rs`, `read_hs`: once the handshake is done and nothing
+  waits in them, the input buffer and the handshake deframer's list of
+  message spans are let go. The buffer grew to the handshake's largest
+  flight, about 2,200 bytes with a post-quantum key share; the list is
+  made with room for 16 spans, 640 bytes. A ticket that comes after the
+  handshake takes a little room of its own, let go in turn.
+- `src/quic.rs`, `write_hs`: the queue of handshake messages to send,
+  emptied after the handshake, lets go of its room (128 bytes).
+- `src/msgs/deframer/handshake.rs`: `HandshakeDeframer::let_go`, used
+  above.
+
+When rustls is updated, carry these changes over or drop them, and
+measure `crates/moqt-quic/tests/footprint.rs` before and after.

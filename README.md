@@ -243,7 +243,7 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 
 `./run` alone lists every command. The manuals are in [manual/relay](manual/relay/README.md) and [manual/certificates](manual/certificates/README.md). Every program takes its options on the command line or from a TOML file given with `-f` ([A configuration file](manual/relay/relay-options.md#a-configuration-file)).
 
-One dependency, `quinn-proto`, is used as a patched copy with a single upstream change that is in no release yet; see [vendor/README.md](vendor/README.md).
+Three dependencies are used as patched copies: `quinn-proto` with a single upstream change that is in no release yet, and `quinn` and `rustls` with our own changes, which shrink what they keep for each connection; see [vendor/README.md](vendor/README.md).
 
 ## Authorship
 
