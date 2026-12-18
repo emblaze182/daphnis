@@ -1,5 +1,8 @@
 # Relay manual: moqt-relay and location-server
 
+Part 2 of the [handbook](../../README.md): running the relays, location
+servers and directors.
+
 The relay carries devices over QUIC and MoQT: their calls, their
 messages and their firmware. A network of relays finds every device,
 wherever it connects.
@@ -10,7 +13,8 @@ wherever it connects.
 - [Relay options](relay-options.md)
 - [Location server options](location-server-options.md)
 - [Files](files.md): the rules file and the relay scopes file
-- [Operations](operations.md): stats, renewal, draining, problems
+- [Operations](operations.md): stats, renewal, devices that move,
+  draining, problems
 - [The director](director.md): where devices and relays connect, and
   where new devices enroll
 - [The post-quantum key exchange](post-quantum.md): where it is used,
@@ -41,7 +45,7 @@ wherever it connects.
   location server directly.
 - **Location server:** keeps where every device is, in memory, from what
   the core relays push. It keeps no list of relays and no database. Core
-  relays and the SIP server ask it where a device is.
+  relays and call servers ask it where a device is.
 - **Devices** connect to the nearest relay. A device that moves to
   another relay, or reconnects after a failure, is found again, and
   calls that were waiting for it continue.

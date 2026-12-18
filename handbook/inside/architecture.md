@@ -1,0 +1,91 @@
+# Inside: how the code is built
+
+For someone who reads or changes the code. Each crate's own documentation
+(its `lib.rs`) says more; this page is the map.
+
+## Crates
+
+| Crate | Holds | Depends on |
+|---|---|---|
+| `moqt` | The MoQT wire format of draft 18, with no I/O: control messages, object datagrams, subgroup and fetch streams, the session's rules (request IDs, SETUP, GOAWAY), and our own extensions | nothing of ours |
+| `moqt-quic` | A MoQT session over one QUIC connection, as requester and responder; the TLS and QUIC configurations, key exchanges and certificate swaps; the shared port for several cores; stateless resets; the NAT probe; options from the command line and TOML | `moqt`, `device-auth` |
+| `device-auth` | Who a peer is: names and roles from certificates, the network's name, scopes of relays below | |
+| `moqt-location` | The location service (the table, pushes, lookups, the `location-server` program); the SETUP options of devices and relays; enrollment and renewal for the requester's side | `moqt`, `moqt-quic`, `device-auth` |
+| `moqt-relay` | The relay and the `moqt-relay` program: sessions, tracks, rules, links up, peers, fetch and cache, draining, discovery, the cores' shared register | all of the above, `director` |
+| `director` | The director and its program; the state, times and directors tracks; asking a director | `moqt-quic`, `moqt-location`, `device-auth` |
+| `issuer` | The certificate services and the `issuer` program: the factory CA, the working issuer, the door, codes, renewals, status and blocking | `moqt`, `moqt-quic`, `moqt-location`, `device-auth` |
+
+`tools/` holds the load tools ([Tools](tools.md)); `fuzz/` the fuzz targets;
+`vendor/` the changed copies of `quinn`, `quinn-proto` and `rustls`.
+
+## One relay, one core
+
+A relay runs on one thread, inside a Tokio `LocalSet`, with all its state on
+that thread and no locks. Its state is one `Hub`: the sessions, the tracks
+and their subscribers, the waiting subscriptions, the rules, the links up,
+the peers, the counters. Every session is a task on the same thread; they
+share the hub through `Rc` and `RefCell`, never across threads.
+
+`--cores N` runs N such relays, one a pinned thread, all on one UDP port. A
+small classic BPF program in the kernel hands each packet to its core by the
+first byte of the connection ID (`moqt_quic::shared_port`). The cores share
+one thing: the register of verified devices (`moqt_relay::cores`), behind
+one lock, touched only when a device connects or leaves, so a device back on
+another core ends its old session. A core reaches the devices of another core
+as a peer, over QUIC, like another core relay.
+
+## What happens to a datagram
+
+1. quinn reads the UDP packet and gives the session its DATAGRAM frame.
+2. The relay reads the object datagram's header and finds the track by its
+   alias.
+3. It writes the header once with the alias its subscribers know (every
+   subscriber of a track gets the same alias) and sends the same bytes to each
+   live subscriber, never waiting: a datagram that cannot be sent is dropped
+   and counted.
+
+That is about 4 µs of one core on a desktop machine, 9 to 13 µs on a cloud
+server's core ([Capacity](../overview/capacity.md)).
+
+Subgroup streams go one stream per subscriber, each object checked and passed
+on as sent. A subscriber that cannot take a stream at once loses that stream,
+so it delays nobody else.
+
+## Tracks and subscriptions
+
+- The first subscriber of a track makes one SUBSCRIBE toward its publisher
+  (a local session, the relay above, or a peer found by a lookup); later
+  subscribers join it.
+- A SUBSCRIBE with a rendezvous timeout waits for a publisher. An idle
+  device holds one, and costs nothing beyond its relay.
+- A track ends only when its publisher ends it. A publisher that goes away
+  leaves its subscribers GOING_AWAY, and those who asked to wait keep waiting
+  while the track is looked for anew.
+- Requests from a peer core relay are never passed on, and nothing that came
+  from above goes back up, so nothing loops.
+
+## Memory
+
+Sizes of the structures kept per connection are asserted in tests
+(`crates/moqt-quic/tests/footprint.rs`): the pair of QUIC connections and
+sessions one device costs, client and server together, must stay under a
+bound, so a change that grows it fails a test. The relay keeps about 25 KB a
+device that holds no subscription and 33 KB with a waiting one, measured with
+10,000 devices.
+
+## Timing and order
+
+Nothing in a relay waits on another session: a slow subscriber loses
+datagrams or streams, a slow peer holds up only what it serves, a location
+server that falls behind gets a new snapshot. Timers (wind-down before a
+certificate ends, drain pacing, hop decisions, reconnects) run as tasks on the
+same thread.
+
+## Programs
+
+Each program (`moqt-relay`, `location-server`, `director`, `issuer`) is a thin
+`main` that reads its options, builds the library's objects and runs them.
+Options come from the command line or a TOML file given with `-f`
+(`moqt_quic::options`). A panic anywhere stops the core or the program at
+once (`moqt_quic::panics`), never a task alone, so no half-broken state
+lives on.

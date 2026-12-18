@@ -1,5 +1,8 @@
 # Certificate services manual: issuer
 
+Part 2 of the [handbook](../../README.md). Why it works this way:
+[The security concept](../../overview/security.md).
+
 `issuer` gives every device and every server of a relay network its
 certificate, renews it before it ends, and stops renewing what you
 block. It is one program with several commands.
@@ -28,7 +31,7 @@ factory station (offline)            issuer (online)
   is made, valid 20 years. Its key stays offline, on the factory station.
   The issuer only needs its certificate.
 - **The working issuer** signs every certificate in use: devices',
-  relays', location servers', the SIP server's. Everything in the
+  relays', location servers', call servers', directors'. Everything in the
   network trusts it. Its key lives in the issuer's directory.
 - **The door** (`issuer serve`) is where a device or server without a
   valid certificate gets its first one:
@@ -49,7 +52,7 @@ factory station (offline)            issuer (online)
 | Birth certificate (device) | 20 years | fixed |
 | Device | 30 days | `--days` |
 | Local relay | 30 days | `--relay-days` |
-| Every other server: core relay, relay that carries relays below, location server, SIP server, director | 7 days | `--server-days` |
+| Every other server: core relay, relay that carries relays below, location server, call server, director | 7 days | `--server-days` |
 | Provisioner (the deployment automation) | 7 days | `--server-days` |
 | The door's own | 30 days, made anew while it runs | fixed |
 | Working issuer | 20 years | fixed |
@@ -67,7 +70,7 @@ A server's certificate names it `NAME.ROLE.NETWORK`. The roles are:
 | `core-relay` | A core relay |
 | `relay` | A relay below |
 | `location-server` | A location server |
-| `call-server` | The SIP server |
+| `call-server` | A call server, or another server that reaches devices |
 | `director` | A director |
 | `provisioner` | The deployment automation, which asks for codes |
 | `enroll` | The issuer's door itself |

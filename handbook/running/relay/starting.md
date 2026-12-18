@@ -32,7 +32,7 @@ location-server --network relay-net \
 - Relays push their devices to it on `[::]:4460`.
 - Lookups are asked on `[::]:4461`.
 - With `--issuer`, it takes pushes only from core relays, each under its
-  own name, and lookups only from the SIP server and core relays.
+  own name, and lookups only from call servers and core relays.
 
 Start the core relay:
 

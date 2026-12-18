@@ -1,0 +1,98 @@
+# The load tools
+
+Programs in `tools/` that drive the real relay, director and location server
+with simulated devices and print their figures. The `./run` load commands
+call them through `scripts/` ([Building and testing](building-and-testing.md#load-tests));
+they can also be run by hand in `./run shell`. Options are `--name value`
+pairs; none reads a file. Most print one `RESULT` line a run, of
+`key=value` pairs, which the scripts collect.
+
+## moqt-relay-load
+
+Voice through one or more relay cores: devices send a datagram every 20 ms,
+subscribers take them. Measures relay CPU a datagram in and out, delivery
+and latency.
+
+| Option | Default | |
+|---|---|---|
+| `--devices` | 100 | Devices sending |
+| `--subscribers` | 1 | Subscribers taking every device |
+| `--seconds` | 5 | Length of the run |
+| `--payload` | 120 | Bytes a datagram |
+| `--relays` | 1 | Relay cores, 1 to 200 |
+| `--below` | 0 | 1: the devices send at a relay below, linked to a relay above |
+| `--shared-port` | 0 | 1: all relay cores on one port |
+| `--device-threads` | 1 | Threads for the devices |
+| `--key-exchange` | `p256` | What the devices offer |
+| `--part` | `whole` | `relay-host`, `relay-run` or `load`, for two servers |
+
+`RESULT`: devices, subscribers, sent, delivered, `relay_cpu`, `us_per_in`,
+`us_per_out`, `p50_ms`, `p99_ms`, `max_ms`, the load side's own CPU, and
+`valid`: whether the load side kept up, without which the run does not
+count.
+
+## moqt-idle-load
+
+What idle devices cost: each holds a connection, keeps alive, and with
+`--subscribe 1` a waiting subscription. Measures memory a device, idle CPU,
+connects a second and their CPU, and how long it takes to reach a device each
+way; with `--drain 1` a drain.
+
+| Option | Default | |
+|---|---|---|
+| `--devices` | 1000 | |
+| `--subscribe` | 1 | A waiting subscription per device |
+| `--keepalive` | 25 | Seconds between keep-alives |
+| `--concurrency` | 8 | Connects at once |
+| `--reach` | 1000 | Devices reached each way |
+| `--auth` | 0 | 1: every device with its own certificate |
+| `--drain` | 0 | 1: drain the relay at the end |
+| `--key-exchange` | `p256` | |
+
+`RESULT`: `connect_per_s`, `connect_cpu_us`, `relay_kb_per_device`,
+`idle_cpu`, `down_p50_ms`, `down_p99_ms`, `up_p50_ms`, `up_p99_ms`, and more.
+
+Two more parts, for real servers:
+
+- `--part relay-host` and `--part load`: the relay on one server, a million
+  devices and calls from another, steered over a TCP control port. Prints
+  `RESULT network`, `RESULT calls` and `RESULT restart` lines.
+- `--part drain` and `--part fleet`: two core relays, a location server and
+  device fleets, then a drain or a fault (`--mean`: `drain`, `kill-a`,
+  `kill-b`, `kill-location`, `both-down`, `nat-reboot`, `silent-b`,
+  `cut-cores`), with calls that must move. Prints a timeline of voice lost a
+  second and each call leg's gap.
+
+## moqt-location-load
+
+The location service at a million simulated devices, in phases: a relay's
+feed, a location server catching up, devices moving at rising rates
+(`--rates`) with the servers' lag, lookups in memory, and lookups over the
+network with 1 and 64 in flight (`--lookup-windows`). One `RESULT phase=…`
+line per phase.
+
+## director-load
+
+Starts the `director` program and plays many relays against it: what a
+relay's state report costs the director, its memory a relay, and what an
+answer costs and how long it takes. `--relays` (1,000), `--every` (1,000 ms),
+`--networks` (round-trip figures per relay), `--asks` (2,000).
+
+## device-handshake-bench
+
+Relay CPU per QUIC handshake, with no client certificate, P-256 or Ed25519,
+full and resumed with a ticket, and the bytes and datagrams of a connect.
+`--devices`, `--concurrency`, `--key-exchange`, `--cases`.
+
+## moqt-fetch-load
+
+Devices fetching one software image through a relay while calls carry voice:
+relay CPU a megabyte, update time per device, voice latency before and during.
+`--devices` (1,000), `--image` (3 MiB), `--chunk`, `--calls` (50),
+`--fetch-streams` (64), `--cache` (1), `--stalled` (devices that read
+nothing).
+
+## quic-idle
+
+Bare QUIC with no MoQT: what idle connections and handshakes cost, over UDP
+buffer sizes, cores and sockets. `./run idle-cost` and `./run buffer-test`.

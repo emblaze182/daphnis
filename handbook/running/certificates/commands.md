@@ -16,7 +16,7 @@ Runs the door and the renewals.
 | `--factory FILE` | required | The factory CA's certificate (DER). Its key stays offline |
 | `--listen ADDRESS` | `[::]:17443` | Where the door takes connections (QUIC) |
 | `--name NAME` | `test` | The door's name: it shows `NAME.enroll.NETWORK` |
-| `--host HOST` | none | More DNS names in the door's certificate. Repeat for more |
+| `--host HOST` | none | One more DNS name in the door's certificate, beside `NAME.enroll.NETWORK`. Repeat for more |
 | `--birth-name TEMPLATE` | `{serial}` | A device's name from its birth certificate. Must contain `{serial}` |
 | `--days N` | `30` | A device certificate's life |
 | `--relay-days N` | `30` | A local relay's certificate's life |
@@ -50,7 +50,7 @@ command, under its older name.
 | `--role ROLE` | required | `core-relay`, `relay`, `location-server`, `call-server` or `director` |
 | `--name NAME` | required | The server's name |
 | `--out DIR` | required | Where `<name>.der` and `<name>.key.der` are written |
-| `--host HOST` | none | A DNS name. Repeat for more |
+| `--host HOST` | none | One more DNS name, beside its full name `NAME.ROLE.NETWORK`, which is always there. Repeat for more |
 | `--serves PATTERN` | none | For a relay: what it may serve. Repeat for more |
 | `--hears PATTERN` | none | For a relay: what it may only listen to |
 | `--relays PATTERN` | none | For a relay: relays below it that it may carry |
@@ -102,7 +102,9 @@ Prints what the issuer gave and what needs a look. For monitoring.
 | `--birth-name TEMPLATE` | `{serial}` | As for `serve`, so a blocked serial is known by its name |
 
 Exit status: `0` when nothing needs a look, `2` when something does, `1`
-when it could not read the directory. Run it where the issuer runs.
+on a file it could not read for another reason than its absence, or a bad
+inventory line. A missing directory or file reads as empty. Run it where
+the issuer runs.
 
 ## issuer block
 

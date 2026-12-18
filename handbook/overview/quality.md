@@ -1,0 +1,99 @@
+# How it is checked
+
+Every change to daphnis is held to the same steps: a test that fails before
+the change, the whole test suite and the lint after it, the load test of what
+it touched with figures before and after, and a second reading by another AI
+model. This page says what each of those covers, and what none of them can.
+
+## Tests
+
+- **568 saved tests** run on every change (`./run test`); 28 more are run by
+  hand: 26 measurements, the long chaos run, and local discovery over IPv6,
+  which needs a network of its own. Most of the 568 run over
+  real QUIC on loopback, not over mocks: a test of a call that moves starts
+  core relays, relays below, location servers, an issuer and devices, and
+  sends voice through them.
+- **The programs are tested as programs.** Tests start the relay, director,
+  location server and issuer binaries with their options and files, and
+  check what they print and how they stop.
+- **Each test is named for what it shows,** such as
+  `a_call_moves_to_another_core_relay_and_loses_no_voice_either_way`. The
+  [use cases](use-cases.md) cite them.
+- **A test first.** A change starts with a test that fails without it, so
+  every fixed fault stays fixed.
+
+## Chaos over the whole network
+
+One test builds a whole network over real QUIC: core relays of one to three
+cores, relays below with two uplinks, location servers, an issuer, devices in
+a call, devices fetching software. Then it does random harm, from a seed:
+
+- cuts paths and slows them;
+- shuts relays down, and kills them without a word;
+- renews certificates;
+- moves devices and drops them off.
+
+When it stops, everything must settle: every device where the location
+service says it is, the call's voice flowing again with no packet heard twice,
+no relay holding anything left over. A short run of 40 faults is part of every
+`./run test`. A batch of 30 short and 30 long runs (400 faults each) checks
+larger changes; the last full batch settled 60 of 60, each long run with 15 to
+35 renewals, 58 to 82 relay restarts and deaths, and 90 to 176 reroutes. A
+failing run prints its seed, which replays it exactly (`CHAOS_SEED`).
+
+Two rare faults seen in earlier batches are kept open: once, voice heard
+twice for a moment on a relay of three cores, and twice, a restarted relay's
+port still taken. Neither came back from its seed nor in later batches.
+
+## Fuzzing
+
+Everything a relay reads from others is fuzzed with libFuzzer, guided by
+coverage: certificates, MoQT messages, datagrams, subgroup and fetch streams,
+and the director's tracks and answers. What a reader accepts must be written
+back by its writer and read again the same. Fuzzing found two faults when it
+was introduced, both fixed with a test that failed first:
+
+- an empty datagram that ends its group closed its publisher's session;
+- writing a fetch stream overflowed at the highest object ID.
+
+After that, five minutes of each target found nothing (26 million inputs for
+the MoQT wire format).
+
+## Dependencies and lint
+
+`./run lint` refuses a warning from the Rust linter and code not formatted
+the standard way, and checks every dependency against the published
+advisories, its source (crates.io only), its version range (no wildcards) and
+its licence (permissive only). Builds run with no network; dependencies are
+downloaded in a separate step and the build images are pinned by digest.
+
+## Measuring, before and after
+
+- **Load tools** drive the real programs with thousands to a million
+  simulated devices and report one line of figures per run: relay CPU per
+  datagram and per connect, memory per device, latency, what was delivered
+  ([the tools](../inside/tools.md)).
+- **Before and after**: a change that touches a hot path is measured with the
+  binaries of both builds, run in turn on the same machine, several times,
+  with medians and ranges; figures from different days are not compared.
+- **On real servers**: the same tools run on AWS, a relay server and a load
+  server in one placement group, from scripts in `scripts/` that build the
+  servers, run, collect and delete everything.
+- **The simulated devices follow real ones.** A storm that seemed to collapse
+  a relay turned out to be the simulator reconnecting faster than a device
+  does; the simulator was fixed, not the relay.
+
+## Review
+
+Each change written by Claude is read by a second AI model, Qwen, before it is
+committed, in a sandbox with no write access. Claude checks every finding
+against the code and records whether it holds and what was done.
+
+## What none of this shows
+
+- **Real devices and real networks.** Simulated devices on servers in one data
+  centre are not devices on mobile lines in many countries. Nothing has run
+  in production.
+- **Long running.** The longest runs are minutes to hours, not months.
+- **Every path at scale.** Some cases are measured in tests on one machine
+  only, such as a call that moves on its own, without a drain.

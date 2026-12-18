@@ -7,11 +7,13 @@
 - At start: `moqt-relay listening on ADDRESS`, then `receive buffer:
   N KB`, the UDP receive buffer the kernel gave (with a warning when it
   is less than asked for), then a line for each file read (`rules: N
-  rules`, `relay scopes: N relays narrowed`, `cache: N patterns`), for
-  renewal and for local discovery.
+  rules`, counting the two rules every relay has, `relay scopes: N relays
+  narrowed`, `cache: N patterns`), for renewal and for local discovery.
+  With several cores the file lines are not printed at start.
 - With `--stats SECONDS`: the relay's figures every period, with one
-  line per link up. With several cores, one line per core,
-  `core N: Stats{…}`. The figures include sessions, tracks, waiting
+  line for each link to a relay above, connected or not. With several
+  cores, one line per core, `core N: Stats{…}`, and no link lines. Every
+  figure is explained in [Every counter](../../inside/statistics.md). The figures include sessions, tracks, waiting
   subscriptions, datagrams and streams in, out and dropped, sessions
   sent elsewhere, devices verified, replaced and refused, fetches, and
   tracks offered again at a device's core relay (`offered_after`).
@@ -32,7 +34,8 @@ The location server prints its table's figures every `--stats` seconds
 A relay tells everyone who connects its clock, in its SETUP, so devices
 need no time server of their own. It does so only while the host's
 clock is synchronised, as the kernel reports it: run a time service
-such as chrony or systemd-timesyncd on every relay host. A relay whose
+such as chrony or systemd-timesyncd on every relay host. Only Linux
+reports it, so a relay on another system never sends its time. A relay whose
 clock is not synchronised leaves its time out; devices then hold
 their certificate renewal until another server gives them a time.
 
@@ -49,6 +52,8 @@ A relay takes a renewed certificate while it runs:
 - A call is never cut by a certificate's end. A session in a call is
   closed once its call is over, at most `--longest-call` (4 hours)
   after.
+- Relays below are asked at their time too, and link again make before
+  break; they are not closed `--goaway-timeout` after being asked.
 
 **What counts as a call,** here, in a drain and in the sessions in calls
 a relay reports to its directors: voice passing, that is object
@@ -67,6 +72,23 @@ relays (see the [certificate services manual](../certificates/renewal.md)).
 
 The location server works the same way with its own `--renew`,
 `--renew-at` and `--renew-name`.
+
+## Devices that move
+
+A device has one session at a relay server at a time; only its
+certificate's name counts.
+
+- **A newer connect** (a higher connect count) ends the older session at
+  once, as after a crash (`devices_replaced`). An older or equal one is
+  refused (`devices_older`).
+- **A device that moves make before break** says so in its SETUP. Its new
+  session takes over every track the old one publishes, and what others
+  send it follows it; the old session is ended once it carries no call,
+  at most `--longest-call` later (`devices_moved`). This is how a device
+  keeps its call when it changes relay, network or certificate.
+- **At another core relay**, the location service has the device at the
+  newer place by its connect count, whichever report comes first, and
+  what servers send it is sent after it there.
 
 ## Stopping and draining
 

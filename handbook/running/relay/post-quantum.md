@@ -262,7 +262,7 @@ rustls kept for the connection's whole life:
   bytes) and its queue of messages to send (128 bytes).
 
 Our copies of quinn and rustls let them go
-([vendor/README.md](../../vendor/README.md)). They saved memory with
+([vendor/README.md](../../../vendor/README.md)). They saved memory with
 P-256 too: a device on P-256 keeps 20 to 25 % less with the quinn
 changes, and 1.3 KB less again with the rustls change.
 

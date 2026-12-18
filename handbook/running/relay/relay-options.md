@@ -59,7 +59,7 @@ cache-bytes = 67108864
 | `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
 | `--cert FILE`, `--key FILE` | | The relay's certificate and PKCS#8 key, DER. Give these or `--self-signed` |
 | `--reset-key FILE` | none | A secret of 32 bytes the relay's stateless resets come from, made in `FILE` if there is none. A relay started again on its address with the same file ends the connections it had at their peers' next packet, each core up to one a millisecond (one in 20 ms without the file); without it, a peer finds out only at its idle time. A packet whose connection ID the relay did not give out draws no reset. One file per relay, kept as its key is: whoever has it can end the relay's connections |
-| `--idle SECONDS` | `30` | A connection that is silent this long is closed |
+| `--idle SECONDS` | `360` | The idle time the relay offers each connection. QUIC takes the shorter of the two ends' offers, so each client sets its own; a connection silent that long is closed. Long by default, and above a NAT probe's longest delay |
 | `--stats SECONDS` | off | Prints the relay's figures, and each link's, this often |
 | `--cores N` | `1` | Relays on this many cores, 1 to 255, on one port (Linux only) |
 | `--receive-buffer BYTES` | `8388608` (8 MiB) | The UDP receive buffer asked for on each socket, so that many devices connecting or subscribing at once wait there instead of being dropped. On Linux, above `net.core.rmem_max` it needs `CAP_NET_ADMIN`; on macOS the most is `kern.ipc.maxsockbuf` (8 MiB by default). Where a system refuses the size, the relay takes the largest it gives. `0` keeps the kernel's |
@@ -101,7 +101,7 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
   the relay needs `--name`, `--cert`, `--key` and `--device-issuer`.
 - Each report carries the region, the announced addresses, the core's
   sessions, those in calls, its `--max-sessions`, the share of a CPU it
-  used and whether the relay drains.
+  used (on Linux; 0 elsewhere) and whether the relay drains.
 - A report that ends is started again, after a wait that doubles up to a
   minute.
 - Each director tells the relay of the other directors it knows, and the
@@ -143,12 +143,14 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 | `--device-requests N` | `64` | A device's request limit is raised no further. Each open request costs the relay about 10 KB |
 | `--device-streams N` | `64` | A device's stream limit is raised no further |
 | `--wait SECONDS` | no limit | Longest a subscription is held waiting for a publisher |
-| `--max-sessions N` | no limit | Soft limit on devices. A new device beyond it is sent to `--elsewhere` by GOAWAY |
+| `--max-sessions N` | no limit | Soft limit. Once this many sessions of any kind are open, a new device is sent to `--elsewhere` by GOAWAY |
 | `--elsewhere URI` | | Where devices beyond `--max-sessions` are sent. Needed with it |
 | `--goaway-timeout SECONDS` | `10` | A device sent away and still here after this is closed |
 
 Sessions already connected stay above `--max-sessions`. Peer core
-relays, relays below and servers with a certificate are always taken.
+relays, relays below and servers with a certificate are always taken,
+and counted. Without `--device-issuer`, a session that names nothing
+counts as a device.
 
 ## New connections
 
@@ -158,7 +160,8 @@ Each on every core with `--cores`.
 |---|---|---|
 | `--handshakes N` | `1024` | Handshakes in progress at once. A connection beyond them is refused before any handshake work, and its device tries again by its own rule |
 | `--handshakes-per-second N` | `0` (no limit) | New connections a second, taken evenly, a tenth of a second's worth at once at most. One beyond them is refused the same way |
-| `--handshake-within SECONDS` | `10` | A handshake not done by then is closed and gives its place back |
+| `--handshake-within SECONDS` | `10` | A handshake not done by then is closed and gives its place back. It covers the session's SETUP too. At least 1 |
+| `--probes N` | `10000` | [NAT probes](../../building/probes-and-discovery.md#nat-probes) held at once. A probe beyond them is refused. A probe asks for a pong at most 300 s ahead, and at most 4 pongs wait |
 
 After an outage every device comes back at once. A handshake costs far
 more than a call's voice, so `--handshakes-per-second` keeps a share of
@@ -172,7 +175,7 @@ connection.
 | Option | Default | What it does |
 |---|---|---|
 | `--device-issuer FILE` | off | Checks every certificate against this issuer (DER). Needs `--name` |
-| `--count-ahead SECONDS` | `600` | How far ahead of the relay's clock a device's connect count may be |
+| `--count-ahead SECONDS` | `600` | How far ahead of the relay's clock a device's connect count may be. Checked only with `--name` |
 
 With `--device-issuer`:
 
@@ -180,8 +183,12 @@ With `--device-issuer`:
   certificate's common name.
 - A server shows one whose name carries its role, such as
   `l3.relay.relay-net`. A relay below must show a relay certificate of
-  the name it gives, a peer a core relay's. The SIP server and directors
-  may connect. A session without a certificate is closed.
+  the name it gives, a peer a core relay's. Call servers, directors and
+  the issuer (which serves renewals) may connect, and so may relays and
+  location servers that renew their certificate through this relay, each
+  held to its own renewal path. Any other role, and a session without a
+  certificate, is closed.
+- A device must give its connect count in its SETUP, or it is closed.
 - The relay's own `--cert` must name it `NAME.core-relay.NETWORK`, or
   `NAME.relay.NETWORK` with `--upstream`. It shows that certificate
   wherever it connects out.
@@ -219,7 +226,7 @@ measured: [The post-quantum key exchange](post-quantum.md).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to. It connects out to each, and again after any break |
+| `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to. It connects out to each, and again after any break. Needs `--name` |
 | `--location-trust FILE` | | Their certificate, or their issuer's, DER |
 | `--location-server-name NAME` | `localhost` | The name in their certificates |
 

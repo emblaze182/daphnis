@@ -11,7 +11,7 @@
 | `inventory.txt` | What each server's certificate says. See [Enrollment](enrollment.md#the-inventory) |
 | `servers/<role>/` | The last certificate given to each server, which renewals copy |
 | `blocked.txt` | Names and serials never given a certificate again |
-| `enrolled.log` | Every certificate given at the door |
+| `enrolled.log` | Every certificate the issuer gives, one line each with how: at the door (`birth`, `code enrollment`, `provisioner renewal`), by renewal over the relays (`renewal`, `server renewal`), and by the `server` (`first`) and `provisioner` commands |
 | `alerts.log` | Alerts, read by `status` |
 | `codes.key` | The key that signs enrollment codes |
 
@@ -44,10 +44,17 @@ It prints how many certificates the issuer gave, and what needs a look:
 - one that ended and is not blocked;
 - an alert of the last `--alert-hours` (24): a name renewing from two
   places, a code used again, the door's limit reached, an inventory that
-  could not be read;
-- a server in the inventory with no certificate yet.
+  could not be read, the door's own certificate that could not be made
+  anew;
+- lines of `enrolled.log` it cannot read.
 
-Run it from monitoring: exit status `2` means something needs a look.
+It also lists servers in the inventory with no certificate yet; they do
+not count as needing a look.
+
+Run it from monitoring: exit status `2` means something needs a look. A
+directory or file that is not there reads as empty, so a wrong `--dir`
+gives `0 certificates` and exit status `0`: check that the count is not
+zero.
 
 ## Blocking
 
@@ -62,6 +69,8 @@ issuer block --network relay-net --dir issuer --reason "lost" xx/acme/site1/d7
 - Running sessions go on until then. With short server lifetimes that is
   at most 7 days for most servers.
 - Blocking twice changes nothing.
+- A server is blocked by its short name in every role: `block c1` stops
+  the renewal of `c1.core-relay` and of `c1.location-server` alike.
 - To lift a block, delete its line from `blocked.txt`.
 
 This is also how a server is taken out of service: block it, and its

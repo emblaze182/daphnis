@@ -62,7 +62,9 @@ Two ways:
 
   It writes `certs/c1.der` and `certs/c1.key.der`, and records the
   certificate in `issuer/servers/core-relay/`, which renewals copy.
-  Give a server its own name as a `--host` where others connect to it.
+  The certificate always carries the server's full name, such as
+  `c1.core-relay.relay-net`, which the network's own ends connect to it by;
+  `--host` adds a DNS name for anyone who uses another.
 
 - **By enrollment code**, for the deployment automation: the server
   makes its own key, and its certificate comes from its inventory line.

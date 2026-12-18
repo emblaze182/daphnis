@@ -65,6 +65,7 @@ cores tells the issuer how many it has, and the issuer watches each core.
 |---|---|
 | `moqt-relay` | `--renew SECONDS`, with `--device-issuer`, `--cert` and `--key`. A relay below renews through the relay above its active link goes to at each try, a core relay through itself |
 | `location-server` | `--renew SECONDS --renew-at ADDRESS --renew-name NAME`, through a core relay |
+| `director` | `--renew SECONDS --renew-at ADDRESS --renew-name NAME`, through a core relay |
 
 `SECONDS` is how soon a failed try is retried. Both write the new
 certificate into their `--cert` and `--key` files.

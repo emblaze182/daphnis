@@ -13,7 +13,7 @@ certificate says what its line in the inventory says.
 
 | Pair | Means |
 |---|---|
-| `host NAME` | A DNS name in its certificate. Give the server's own name where others connect to it |
+| `host NAME` | One more DNS name in its certificate. Its full name, such as `c1.core-relay.relay-net`, is always there |
 | `serves PATTERN` | For a relay below: names it may publish, announce, subscribe to and report |
 | `hears PATTERN` | For a relay below: names it may only subscribe to and fetch |
 | `relays PATTERN` | For a relay below: relays below it that it may carry |
@@ -70,6 +70,7 @@ not exist yet:
 |---|---|
 | `moqt-relay` | `--enroll-code FILE --enroll-at ADDRESS --enroll-name NAME`, with `--cert`, `--key`, `--device-issuer` and `--name` |
 | `location-server` | `--enroll-code FILE --enroll-at ADDRESS --enroll-name NAME --name NAME`, with `--cert`, `--key` and `--issuer` |
+| `director` | `--enroll-code FILE --enroll-at ADDRESS --enroll-name NAME --name NAME`, with `--cert`, `--key` and `--issuer` |
 
 It makes its key, shows the code at the door, writes the certificate and
 key to `--cert` and `--key`, and starts. Once the file exists, the code

@@ -88,9 +88,11 @@ is synchronised. New devices set their clock from it.
 
 Each core of a core relay or concentrator connects to the director over
 MoQT, on the director's own port, and reports its state every few
-seconds: its region, the addresses askers are to use, its sessions and
-whether it drains. Nothing about relays is configured at the director,
-and directors do not talk to each other: each gets every relay's report.
+seconds: its region, the addresses askers are to use, its sessions, its
+load and whether it drains, and the round-trip times to its devices'
+networks. Nothing about relays is configured at the director, and
+directors share no table: each gets every relay's report. They talk only
+to learn of each other (see [Adding a director](#adding-a-director)).
 
 - Only a server with a certificate from the working issuer whose role is
   `core-relay` or `relay` may report. Its name is taken from that
@@ -98,8 +100,8 @@ and directors do not talk to each other: each gets every relay's report.
 - A relay is forgotten when its session ends, or when it has reported
   nothing for `--silent-after` seconds.
 - A relay that drains is given to no asker.
-- For a relay with several cores, the core with the fewest sessions is
-  named in the answer.
+- For a relay with several cores, the least loaded core is named in the
+  answer, and of equal ones the one with the fewest sessions.
 - A relay of a region the plan does not name is not given.
 
 A director that knows no relay answers no asker: it closes the
@@ -148,6 +150,7 @@ regions eu-central eu-west us-east
 enroll e1.enroll.relay-net 198.51.100.50:17443
 ```
 
+- `regions` is required. `valid-for` is 3600 when not given.
 - Each name is the name in that server's certificate.
 - Each place has an IPv4 address, an IPv6 address, or both, always with
   the port.
@@ -165,8 +168,8 @@ enroll e1.enroll.relay-net 198.51.100.50:17443
 - `third`: a relay with no time for the asker's network yet, of the same
   region as `first` if there is one. The asker's race to the three
   measures it, and the relay reports the time from then on.
-- `failover`: the best relay of each of the next two regions of the
-  plan other than `first`'s.
+- `failover`: the best relay of each region of the plan other than
+  `first`'s, the first two in the plan's order.
 - For a network no relay has a time for, as a new provider's, the score
   is the region's place in the plan and the load: the first region's
   relays in turn, then the next regions'.
