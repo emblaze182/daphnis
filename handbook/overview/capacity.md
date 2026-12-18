@@ -112,6 +112,18 @@ alike.
 | Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 51 µs at the median and 74 to 79 µs at p99, 19 µs of the server's CPU each |
 | Lookups over the network, 64 waiting at once | 456,000 to 468,000 a second at 75 % of a core, 1.6 µs each; answered in 134 to 137 µs at the median and 267 to 278 µs at p99 |
 
+The same test lets a core relay take that list as the list of a relay below,
+over a first link and then a second, as while the relay below changes links,
+and then closes both. The longest the core relay's thread was away from the
+1 ms timer, 5 runs, median:
+
+| | 250,000 devices | A million |
+|---|---|---|
+| The list comes over the first link | 2.9 ms | 2.7 ms |
+| It comes over a second link too | 2.8 ms | 2.8 ms |
+| The first link closes, the second takes over | 2.7 ms | 3.1 ms |
+| The last link closes, every device goes | 2.9 ms | 3.7 ms |
+
 A million devices fit in the memory of any server. Lookups are asked when a
 subscription or a track wants a device the relay does not have, so their rate
 follows calls and watches, not devices.

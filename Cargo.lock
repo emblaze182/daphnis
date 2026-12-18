@@ -653,6 +653,7 @@ dependencies = [
  "moqt",
  "moqt-location",
  "moqt-quic",
+ "moqt-relay",
  "quinn",
  "rcgen",
  "tokio",

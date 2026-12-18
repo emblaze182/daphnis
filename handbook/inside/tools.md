@@ -67,9 +67,11 @@ Two more parts, for real servers:
 
 The location service at a million simulated devices, in phases: a relay's
 feed, a location server catching up, devices moving at rising rates
-(`--rates`) with the servers' lag, lookups in memory, and lookups over the
-network with 1 and 64 in flight (`--lookup-windows`). One `RESULT phase=…`
-line per phase.
+(`--rates`) with the servers' lag, lookups in memory, lookups over the
+network with 1 and 64 in flight (`--lookup-windows`), and a core relay that
+takes the feed as a relay below's, over two links that then close. Where a
+relay's thread also carries voice, the longest it was away from a 1 ms timer.
+One `RESULT phase=…` line per phase or step.
 
 ## director-load
 

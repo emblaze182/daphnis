@@ -12,6 +12,7 @@ libc = "0.2"
 moqt = { path = "../../crates/moqt" }
 moqt-location = { path = "../../crates/moqt-location" }
 moqt-quic = { path = "../../crates/moqt-quic" }
+moqt-relay = { path = "../../crates/moqt-relay" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 rcgen = "0.13"
 tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

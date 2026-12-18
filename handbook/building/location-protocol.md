@@ -83,7 +83,11 @@ changes say so.
 A core relay's track carries its whole subtree: its own devices, the devices
 of the relays below it (with `at`), and those relays (`relay:<name>`). A relay
 below never talks to a location server: the relay above subscribes to the same
-track of it, over the link the relay below opened, and merges it.
+track of it, over the link the relay below opened, and merges it. It takes
+the lines 250 at a time, and looks for those a closed link or a new snapshot
+leaves behind in portions as above, so a long list neither comes nor goes in
+one go. Until that is done, about 0.1 s for 250,000 devices on an idle core, a
+device of a relay that was lost is still held to be there.
 
 **Several location servers.** A core relay pushes to every location server it
 is given, each on its own connection. The servers never talk to each other;

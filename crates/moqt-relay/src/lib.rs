@@ -644,6 +644,20 @@ impl CpuShare {
     }
 }
 
+/// Has the allocator join each small block given back with its free
+/// neighbours at once. glibc otherwise leaves most of them (its fast bins)
+/// and joins them all in some later call: 30 ms in one go on the thread that
+/// also carries voice, after a relay below with a million devices was lost.
+/// Holds for the whole process. Does nothing with another C library.
+pub fn join_free_blocks_at_once() {
+    // SAFETY: the call takes two numbers and changes only the allocator's
+    // own setting, under its locks.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_MXFAST, 0);
+    }
+}
+
 /// The CPU time the calling thread has used.
 #[cfg(target_os = "linux")]
 fn thread_cpu() -> Duration {
@@ -4542,7 +4556,8 @@ fn went_away(done: &Result<moqt_quic::Done, Error>, publisher: &Session) -> bool
 
 /// Asks a relay below for its location feed over the link it opened, and
 /// merges its lines into ours, keeping the relay each device is at.
-/// When the feed or the link ends, its lines go.
+/// When the feed or the link ends, its lines go. A long list comes and goes
+/// in portions, and the rest of the core has its turn after each.
 async fn take_feed_below(
     hub: Rc<Hub>,
     child: u64,
@@ -4570,6 +4585,8 @@ async fn take_feed_below(
     let entry = moqt_location::relay_entry(&name);
     let mut entered = false;
     let mut current: Option<u64> = None;
+    // Lines taken since the rest of the core had its turn.
+    let mut taken = 0;
     'streams: loop {
         let stream = tokio::select! {
             stream = streams.recv() => stream,
@@ -4607,6 +4624,11 @@ async fn take_feed_below(
                 break 'streams;
             };
             for change in &changes {
+                taken += 1;
+                if taken > moqt_location::PORTION {
+                    taken = 1;
+                    tokio::task::yield_now().await;
+                }
                 // An arrival outside what the relay may serve is dropped; a
                 // departure only ever removes a line it gave.
                 let outside = change.here
@@ -4620,12 +4642,12 @@ async fn take_feed_below(
                 feed.below(child, &name, change);
             }
             if kind == moqt_location::Kind::SnapshotEnd {
-                feed.below_snapshot_ended(child);
+                feed.below_snapshot_ended(child).await;
             }
         }
     }
     hub.intakes.borrow_mut().remove(&key);
-    feed.below_lost(child);
+    feed.below_lost(child).await;
     feed.departed(&entry, child);
 }
 

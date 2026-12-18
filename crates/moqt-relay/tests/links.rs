@@ -1380,3 +1380,91 @@ async fn a_path_that_flips_fast_is_not_told_each_time() {
     })
     .await;
 }
+
+/// The core relay's thread also carries voice: a relay below's whole list,
+/// in one object here, and its loss change the table by a portion at a time,
+/// with everything else on the thread between.
+#[tokio::test]
+async fn a_long_list_from_below_comes_and_goes_in_portions() {
+    run(async {
+        const DEVICES: u64 = 20_000;
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let connection = Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(pki.client(WAIT / 5), core.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut options = vec![implementation_option()];
+        options.extend(moqt_location::relay_options(b"l", 1));
+        let link = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        let asked = within(link.accept_request()).await.unwrap();
+        let request = within(asked.request()).await.unwrap().unwrap();
+        let accepted = Message::SubscribeOk {
+            track_alias: 1,
+            parameters: Parameters::default(),
+            properties: Vec::new(),
+        };
+        let _responder = request.accept(accepted).await.unwrap();
+
+        let located = {
+            let relay = core.relay.clone();
+            move || relay.stats().located
+        };
+        // The largest change of the table between two turns of this task.
+        let largest = Rc::new(Cell::new(0));
+        spawn_local({
+            let (located, largest) = (located.clone(), largest.clone());
+            async move {
+                let mut last = located();
+                loop {
+                    tokio::task::yield_now().await;
+                    let now = located();
+                    largest.set(largest.get().max(now.abs_diff(last)));
+                    last = now;
+                }
+            }
+        });
+
+        let mut list = vec![moqt_location::Kind::Snapshot as u8];
+        for number in 0..DEVICES {
+            let device = format!("xx/acme/{number:07}");
+            moqt_location::put_change(&mut list, device.as_bytes(), 1, true, None);
+        }
+        let header = moqt::SubgroupHeader {
+            track_alias: 1,
+            group: 0,
+            subgroup: moqt::SubgroupId::Zero,
+            priority: None,
+            has_properties: false,
+            end_of_group: false,
+            first_object: true,
+        };
+        let mut writer = link.open_subgroup(header).await.unwrap();
+        let end = [moqt_location::Kind::SnapshotEnd as u8];
+        for (object, payload) in [&list[..], &end].into_iter().enumerate() {
+            let object = moqt::SubgroupObject {
+                object: object as u64,
+                properties: None,
+                content: ObjectContent::Payload(payload),
+            };
+            writer.write(&object).await.unwrap();
+        }
+        // The relay below has a line of its own.
+        until(|| located() == DEVICES + 1).await;
+        let came = largest.replace(0);
+        link.close(moqt::session_error::NO_ERROR, "over");
+        until(|| located() == 0).await;
+        let went = largest.get();
+        // Two portions, if the two tasks change places in a round.
+        let most = 3 * moqt_location::PORTION as u64;
+        assert!(
+            came <= most && went <= most,
+            "{came} devices came at once, {went} went at once"
+        );
+    })
+    .await
+}

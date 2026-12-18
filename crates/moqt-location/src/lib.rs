@@ -40,7 +40,7 @@ pub mod renewal;
 mod server;
 
 pub use directory::{Directory, DirectoryStats, Found};
-pub use feed::Feed;
+pub use feed::{Feed, PORTION};
 pub use hash::{NameHasher, NameMap};
 pub use server::{Followed, Located, LocationServer};
 

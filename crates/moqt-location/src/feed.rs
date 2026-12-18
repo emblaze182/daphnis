@@ -34,10 +34,12 @@ const BACKLOG: usize = 1 << 16;
 /// At 250,000 devices a part holds about 250.
 const PARTS: usize = 1024;
 
-/// A snapshot is written in portions: whole parts, until they hold at
-/// least this many devices. The relay's thread also carries voice, which
-/// waits for one portion at most.
-const PORTION: usize = 250;
+/// Work over many devices is done in portions: a snapshot is written, and
+/// the lines of a link that closed are looked for, in whole parts until they
+/// hold at least this many devices; a relay below's lines are taken this
+/// many at a time. The relay's thread also carries voice, which waits for
+/// one portion at most.
+pub const PORTION: usize = 250;
 
 /// The part of the table a device is in, by bits 12 to 21 of its name's
 /// hash. A table picks buckets by the low bits: here a part has bits of its
@@ -88,8 +90,21 @@ struct Claim {
     generation: u32,
 }
 
-/// The further claims on lines, by device. Rare, so kept aside.
-type Others = HashMap<Box<[u8]>, Vec<Claim>>;
+/// The further claims on lines, by device.
+type Others = NameMap<Box<[u8]>, Vec<Claim>>;
+
+/// One part of the table. Each grows on its own, so no line that comes
+/// waits for more than a part's growing.
+#[derive(Default)]
+struct Part {
+    /// The devices here and below.
+    devices: NameMap<Box<[u8]>, Here>,
+    /// Those reported over more than one link of a relay below. Rare, so
+    /// kept aside.
+    others: Others,
+}
+
+const _: () = assert!(size_of::<Part>() == 64);
 
 /// Takes another link's claim on a line, to own it from now on.
 fn next_claim(others: &mut Others, device: &[u8]) -> Option<Claim> {
@@ -105,13 +120,11 @@ fn next_claim(others: &mut Others, device: &[u8]) -> Option<Claim> {
 type Departure = Rc<dyn Fn(&[u8])>;
 
 struct State {
-    /// Every device here and below, in `PARTS` parts.
-    devices: Box<[NameMap<Box<[u8]>, Here>]>,
+    /// The table, in `PARTS` parts.
+    parts: Box<[Part]>,
     listeners: Vec<mpsc::Sender<Change>>,
     /// Each relay below, by its session: the generation of its snapshots.
     children: HashMap<u64, u32>,
-    /// Lines reported over more than one link of a relay below.
-    others: Others,
     /// Told of each device that is no longer here or below, if set.
     on_departure: Option<Departure>,
     /// Departures not yet told.
@@ -121,10 +134,9 @@ struct State {
 impl Default for State {
     fn default() -> State {
         State {
-            devices: (0..PARTS).map(|_| NameMap::default()).collect(),
+            parts: (0..PARTS).map(|_| Part::default()).collect(),
             listeners: Vec::new(),
             children: HashMap::new(),
-            others: Others::new(),
             on_departure: None,
             departed: Vec::new(),
         }
@@ -155,7 +167,8 @@ impl Feed {
 
     /// Devices connected now.
     pub fn devices(&self) -> usize {
-        self.state.borrow().devices.iter().map(NameMap::len).sum()
+        let state = self.state.borrow();
+        state.parts.iter().map(|part| part.devices.len()).sum()
     }
 
     /// Location servers receiving the track now.
@@ -165,17 +178,20 @@ impl Feed {
 
     /// Whether a device is here or below.
     pub fn holds(&self, device: &[u8]) -> bool {
-        self.state.borrow().devices[part_of(device)].contains_key(device)
+        let state = self.state.borrow();
+        state.parts[part_of(device)].devices.contains_key(device)
     }
 
     /// The session a device here or below is reached through: its own
     /// session here, or the link of the relay below that reported it.
     pub fn reached_through(&self, device: &[u8]) -> Option<u64> {
         let state = self.state.borrow();
-        Some(match &state.devices[part_of(device)].get(device)?.source {
-            Source::Own(session) => *session,
-            Source::Below { child, .. } => *child,
-        })
+        Some(
+            match &state.parts[part_of(device)].devices.get(device)?.source {
+                Source::Own(session) => *session,
+                Source::Below { child, .. } => *child,
+            },
+        )
     }
 
     /// Calls `departure` with each device that leaves this relay and all
@@ -209,10 +225,11 @@ impl Feed {
     /// takes the place of an older one still open.
     pub fn arrived(&self, device: &[u8], connect_count: u64, session: u64) {
         let mut state = self.state.borrow_mut();
-        if !state.others.is_empty() {
-            state.others.remove(device);
+        let part = &mut state.parts[part_of(device)];
+        if !part.others.is_empty() {
+            part.others.remove(device);
         }
-        state.devices[part_of(device)].insert(
+        part.devices.insert(
             device.into(),
             Here {
                 connect_count,
@@ -231,14 +248,14 @@ impl Feed {
     /// the device has taken its place.
     pub fn departed(&self, device: &[u8], session: u64) {
         let mut state = self.state.borrow_mut();
-        let part = part_of(device);
-        let ours = state.devices[part]
+        let devices = &mut state.parts[part_of(device)].devices;
+        let ours = devices
             .get(device)
             .is_some_and(|here| matches!(here.source, Source::Own(own) if own == session));
         if !ours {
             return;
         }
-        let here = state.devices[part].remove(device).expect("just found");
+        let here = devices.remove(device).expect("just found");
         state.send(Change {
             device: device.to_vec(),
             connect_count: here.connect_count,
@@ -269,9 +286,9 @@ impl Feed {
         let generation = *state.children.entry(child).or_default();
         let at: &[u8] = change.at.as_deref().unwrap_or(child_name);
         let device = change.device.as_slice();
-        let part = part_of(device);
+        let Part { devices, others } = &mut state.parts[part_of(device)];
         if !change.here {
-            let Some(here) = state.devices[part].get_mut(device) else {
+            let Some(here) = devices.get_mut(device) else {
                 return;
             };
             if here.connect_count != change.connect_count {
@@ -287,21 +304,21 @@ impl Feed {
             };
             if *owner != child {
                 // Only this link's claim goes.
-                if let Some(list) = state.others.get_mut(device) {
+                if let Some(list) = others.get_mut(device) {
                     list.retain(|claim| claim.child != child);
                     if list.is_empty() {
-                        state.others.remove(device);
+                        others.remove(device);
                     }
                 }
                 return;
             }
             // Another link still reports it: that one owns the line now.
-            if let Some(next) = next_claim(&mut state.others, device) {
+            if let Some(next) = next_claim(others, device) {
                 *owner = next.child;
                 *owned = next.generation;
                 return;
             }
-            state.devices[part].remove(device);
+            devices.remove(device);
             state.send(Change {
                 device: change.device.clone(),
                 connect_count: change.connect_count,
@@ -312,7 +329,7 @@ impl Feed {
             self.tell_departures();
             return;
         }
-        if let Some(here) = state.devices[part].get_mut(device) {
+        if let Some(here) = devices.get_mut(device) {
             if here.connect_count > change.connect_count {
                 return;
             }
@@ -324,7 +341,7 @@ impl Feed {
                 } = &here.source
                 {
                     if *owner != child && **known == *at {
-                        let list = state.others.entry(device.into()).or_default();
+                        let list = others.entry(device.into()).or_default();
                         match list.iter_mut().find(|claim| claim.child == child) {
                             Some(claim) => claim.generation = generation,
                             None => list.push(Claim { child, generation }),
@@ -334,10 +351,10 @@ impl Feed {
                 }
             }
         }
-        if !state.others.is_empty() {
-            state.others.remove(device);
+        if !others.is_empty() {
+            others.remove(device);
         }
-        state.devices[part].insert(
+        devices.insert(
             change.device.clone().into_boxed_slice(),
             Here {
                 connect_count: change.connect_count,
@@ -357,69 +374,33 @@ impl Feed {
     }
 
     /// A relay below finished a snapshot: its lines that the snapshot did
-    /// not confirm are gone.
-    pub fn below_snapshot_ended(&self, child: u64) {
-        let mut state = self.state.borrow_mut();
-        let generation = state.children.get(&child).copied().unwrap_or_default();
-        self.drop_below(&mut state, |from, line| from == child && line != generation);
-        drop(state);
-        self.tell_departures();
+    /// not confirm are gone. Until this returns, the caller gives nothing
+    /// more from `child`.
+    pub async fn below_snapshot_ended(&self, child: u64) {
+        let generation = self.state.borrow().children.get(&child).copied();
+        let generation = generation.unwrap_or_default();
+        self.drop_below(|from, line| from == child && line != generation)
+            .await;
     }
 
     /// A relay below is gone: none of its devices can be reached through
     /// it.
-    pub fn below_lost(&self, child: u64) {
-        let mut state = self.state.borrow_mut();
-        state.children.remove(&child);
-        self.drop_below(&mut state, |from, _| from == child);
-        drop(state);
-        self.tell_departures();
+    pub async fn below_lost(&self, child: u64) {
+        self.state.borrow_mut().children.remove(&child);
+        self.drop_below(|from, _| from == child).await;
     }
 
-    fn drop_below(&self, state: &mut State, gone: impl Fn(u64, u32) -> bool) {
-        let mut departures = Vec::new();
-        let State {
-            devices, others, ..
-        } = state;
-        for part in devices.iter_mut() {
-            part.retain(|device, here| {
-                let Source::Below {
-                    child,
-                    generation,
-                    at,
-                } = &mut here.source
-                else {
-                    return true;
-                };
-                // The other links' claims that go too.
-                if !others.is_empty() {
-                    if let Some(list) = others.get_mut(device) {
-                        list.retain(|claim| !gone(claim.child, claim.generation));
-                        if list.is_empty() {
-                            others.remove(device);
-                        }
-                    }
-                }
-                if !gone(*child, *generation) {
-                    return true;
-                }
-                // Another link still reports it: that one owns the line now.
-                if let Some(next) = next_claim(others, device) {
-                    *child = next.child;
-                    *generation = next.generation;
-                    return true;
-                }
-                departures.push(Change {
-                    device: device.to_vec(),
-                    connect_count: here.connect_count,
-                    here: false,
-                    at: Some(at.to_vec()),
-                });
-                false
-            });
-        }
-        for departure in departures {
-            state.send(departure);
+    /// Takes away what relays below reported and `gone` picks, by link and
+    /// generation, one portion of the table after another, with everything
+    /// else on the thread between. What others change meanwhile is
+    /// not for `gone` to pick, in a part already seen or not. Must run to
+    /// its end: cut short, it leaves the rest of those lines for good.
+    async fn drop_below(&self, gone: impl Fn(u64, u32) -> bool) {
+        let mut part = 0;
+        while part < PARTS {
+            part = drop_portion(&mut self.state.borrow_mut(), part, &gone);
+            self.tell_departures();
+            tokio::task::yield_now().await;
         }
     }
 
@@ -601,7 +582,7 @@ impl Writer<'_> {
         let mut part = 0;
         while part < PARTS {
             part = portion(
-                &state.borrow().devices,
+                &state.borrow().parts,
                 part,
                 &mut self.payload,
                 &mut self.ends,
@@ -619,20 +600,66 @@ impl Writer<'_> {
     }
 }
 
+/// Takes away what `gone` picks in one portion of the table, from `part`
+/// on, and tells the listeners. Returns the part to go on from.
+fn drop_portion(state: &mut State, mut part: usize, gone: impl Fn(u64, u32) -> bool) -> usize {
+    let mut departures = Vec::new();
+    let mut lines = 0;
+    while part < PARTS && lines < PORTION {
+        let Part { devices, others } = &mut state.parts[part];
+        lines += devices.len();
+        devices.retain(|device, here| {
+            let Source::Below {
+                child,
+                generation,
+                at,
+            } = &mut here.source
+            else {
+                return true;
+            };
+            // The other links' claims that go too.
+            if !others.is_empty() {
+                if let Some(list) = others.get_mut(device) {
+                    list.retain(|claim| !gone(claim.child, claim.generation));
+                    if list.is_empty() {
+                        others.remove(device);
+                    }
+                }
+            }
+            if !gone(*child, *generation) {
+                return true;
+            }
+            // Another link still reports it: that one owns the line now.
+            if let Some(next) = next_claim(others, device) {
+                *child = next.child;
+                *generation = next.generation;
+                return true;
+            }
+            departures.push(Change {
+                device: device.to_vec(),
+                connect_count: here.connect_count,
+                here: false,
+                at: Some(at.to_vec()),
+            });
+            false
+        });
+        part += 1;
+    }
+    for departure in departures {
+        state.send(departure);
+    }
+    part
+}
+
 /// Reads one portion of the table, from `part` on, as snapshot objects one
 /// behind the other in `payload`, each ending where `ends` says. Returns
 /// the part to go on from.
-fn portion(
-    devices: &[NameMap<Box<[u8]>, Here>],
-    mut part: usize,
-    payload: &mut Vec<u8>,
-    ends: &mut Vec<usize>,
-) -> usize {
+fn portion(parts: &[Part], mut part: usize, payload: &mut Vec<u8>, ends: &mut Vec<usize>) -> usize {
     payload.clear();
     ends.clear();
     let (mut lines, mut start) = (0, 0);
-    while part < devices.len() && lines < PORTION {
-        for (device, here) in &devices[part] {
+    while part < PARTS && lines < PORTION {
+        for (device, here) in &parts[part].devices {
             if payload.len() - start >= MAX_PAYLOAD {
                 ends.push(payload.len());
                 start = payload.len();
@@ -642,7 +669,7 @@ fn portion(
             }
             put_change(payload, device, here.connect_count, true, here.at());
         }
-        lines += devices[part].len();
+        lines += parts[part].devices.len();
         part += 1;
     }
     if payload.len() > start {
@@ -656,6 +683,7 @@ mod tests {
     use super::*;
     use crate::{read_payload, Directory};
     use std::cell::Cell;
+    use std::future::Future;
 
     fn here(device: &[u8], connect_count: u64) -> Change {
         Change {
@@ -670,8 +698,8 @@ mod tests {
     /// after GOAWAY, has two links for a moment, and a device that arrives
     /// then is reported over both. The line must stay until both links
     /// let go of it, whichever link's report came last.
-    #[test]
-    fn a_line_two_links_of_one_relay_report_stays_until_both_let_go() {
+    #[tokio::test]
+    async fn a_line_two_links_of_one_relay_report_stays_until_both_let_go() {
         const DEVICE: &[u8] = b"xx/acme/site1/d7";
         let (old_link, new_link) = (1u64, 2u64);
         for (first, second) in [(old_link, new_link), (new_link, old_link)] {
@@ -686,15 +714,15 @@ mod tests {
             feed.below(first, b"l3", &here(DEVICE, 7));
             feed.below(second, b"l3", &here(DEVICE, 7));
             // The old link is closed once the relay below has moved over.
-            feed.below_lost(old_link);
+            feed.below_lost(old_link).await;
             assert!(feed.holds(DEVICE), "reported {first} then {second}");
             assert_eq!(departures.get(), 0, "reported {first} then {second}");
             // A snapshot over the new link that confirms the line keeps it.
             feed.below_started(new_link);
             feed.below(new_link, b"l3", &here(DEVICE, 7));
-            feed.below_snapshot_ended(new_link);
+            feed.below_snapshot_ended(new_link).await;
             assert!(feed.holds(DEVICE));
-            feed.below_lost(new_link);
+            feed.below_lost(new_link).await;
             assert!(!feed.holds(DEVICE));
             assert_eq!(departures.get(), 1);
         }
@@ -728,7 +756,7 @@ mod tests {
         feed.state.borrow_mut().listeners.push(sender);
         let (mut payload, mut ends, mut part) = (Vec::new(), Vec::new(), 0);
         while part < PARTS {
-            part = portion(&feed.state.borrow().devices, part, &mut payload, &mut ends);
+            part = portion(&feed.state.borrow().parts, part, &mut payload, &mut ends);
             let (mut start, mut read) = (0, 0);
             for &end in &ends {
                 assert!(end - start < MAX_PAYLOAD + 5_000, "an object too large");
@@ -788,6 +816,89 @@ mod tests {
             let found = directory.lookup(&name(number as u64));
             assert_eq!(found.map_or(0, |found| found.connect_count), count);
         }
+    }
+
+    /// A relay below moves from its old link to its new one. While the old
+    /// one's lines are gone through, a portion at a time, devices
+    /// leave, connect again and come here over the new link, and some connect
+    /// to this relay itself. The table ends with what is told last of each,
+    /// nothing through the old link, and a location server has the same.
+    #[test]
+    fn a_table_that_changes_while_a_link_is_lost_ends_as_it_is() {
+        const DEVICES: u64 = 20_000;
+        const OWN: u64 = 1 << 32;
+        let (old_link, new_link) = (1u64, 2u64);
+        let name = |number: u64| format!("xx/acme/{number}").into_bytes();
+        let feed = Feed::new();
+        for link in [old_link, new_link] {
+            feed.below_started(link);
+            for number in 0..DEVICES {
+                feed.below(link, b"l3", &here(&name(number), 1));
+            }
+        }
+        let mut directory = Directory::new();
+        directory.set_count_limit(u64::MAX);
+        let relay = directory.relay("c1");
+        directory.snapshot_started(relay);
+        for number in 0..DEVICES {
+            let below = Change {
+                at: Some(b"l3".to_vec()),
+                ..here(&name(number), 1)
+            };
+            directory.apply(relay, &below);
+        }
+        directory.snapshot_ended(relay);
+        let (sender, mut changes) = mpsc::channel(BACKLOG);
+        feed.state.borrow_mut().listeners.push(sender);
+        // Each device's connect count and the session it is reached
+        // through; a count of 0: away.
+        let mut known = vec![(1u64, new_link); DEVICES as usize];
+        let (mut random, mut count, mut portions) = (1u64, 1u64, 0);
+        let mut losing = std::pin::pin!(feed.below_lost(old_link));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        while losing.as_mut().poll(&mut context).is_pending() {
+            portions += 1;
+            for _ in 0..100 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let number = random % DEVICES;
+                let last = &mut known[number as usize];
+                count += 1;
+                *last = match random >> 32 & 3 {
+                    0 | 1 if last.0 != 0 && last.1 == new_link => {
+                        let gone = Change {
+                            here: false,
+                            ..here(&name(number), last.0)
+                        };
+                        feed.below(new_link, b"l3", &gone);
+                        (0, 0)
+                    }
+                    2 => {
+                        feed.arrived(&name(number), count, OWN + count);
+                        (count, OWN + count)
+                    }
+                    _ => {
+                        feed.below(new_link, b"l3", &here(&name(number), count));
+                        (count, new_link)
+                    }
+                };
+            }
+        }
+        let least = DEVICES as usize / PORTION * 3 / 4;
+        assert!(portions >= least, "20,000 devices in {portions} portions");
+        while let Ok(change) = changes.try_recv() {
+            directory.apply(relay, &change);
+        }
+        for (number, &(count, through)) in known.iter().enumerate() {
+            let device = name(number as u64);
+            let reached = feed.reached_through(&device);
+            assert_eq!(reached.unwrap_or(0), through, "device {number}");
+            let found = directory.lookup(&device);
+            assert_eq!(found.map_or(0, |found| found.connect_count), count);
+        }
+        let state = feed.state.borrow();
+        assert!(state.parts.iter().all(|part| part.others.is_empty()));
     }
 
     /// Names as long as a namespace may be: a part alone is more than one

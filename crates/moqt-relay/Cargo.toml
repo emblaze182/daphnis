@@ -21,7 +21,7 @@ socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Pinning each core's thread to its CPU.
+# Pinning each core's thread to its CPU, and the allocator's setting.
 libc = "0.2"
 
 [dev-dependencies]

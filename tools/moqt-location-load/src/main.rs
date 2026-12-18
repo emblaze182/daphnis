@@ -26,13 +26,20 @@
 //!    keeps `--lookup-windows` lookups in flight on one connection, for
 //!    `--seconds`: lookups per second, A's CPU per lookup, and the time
 //!    from asking to answer.
+//! 6. The feed is taken by a core relay as that of a relay below it, which
+//!    pushes it on to two location servers of its own: over a first link,
+//!    then also over a second, as while the relay below changes links; then
+//!    the first link closes, then the second. For each, the core relay's
+//!    CPU, and the longest its thread was away from a 1 ms timer.
 //!
 //! Usage: moqt-location-load [--devices N] [--rates R,R,...] [--seconds S]
 //!                           [--lookup-windows W,W,...]
 
 use moqt::session::Role;
+use moqt::Message;
 use moqt_location::{Feed, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
@@ -61,6 +68,8 @@ struct Gauge {
     /// The longest time between two turns of a 1 ms timer on the thread:
     /// now, and while it connected last, and was idle after.
     gap_us: AtomicU64,
+    /// That timer's turns so far.
+    turns: AtomicU64,
     gap_connecting_us: AtomicU64,
     gap_idle_us: AtomicU64,
 }
@@ -83,6 +92,11 @@ enum RelayCommand {
     Fill(u64),
     /// Connect to a location server and push the track to it.
     Push(SocketAddr),
+    /// Link to a core relay as a relay below it, and give it the track
+    /// after a while of nothing; its gap is measured from then on.
+    Link(SocketAddr, Arc<Gauge>),
+    /// Close the oldest link.
+    Unlink,
     Moves {
         per_second: u64,
         seconds: u64,
@@ -139,6 +153,18 @@ fn local_runtime() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
     (runtime, tokio::task::LocalSet::new())
 }
 
+/// Keeps the longest time between two turns of a 1 ms timer on this thread.
+async fn measure_gaps(gauge: Arc<Gauge>) {
+    let mut last = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let gap = last.elapsed().as_micros() as u64;
+        gauge.gap_us.fetch_max(gap, Ordering::Relaxed);
+        gauge.turns.fetch_add(1, Ordering::Relaxed);
+        last = Instant::now();
+    }
+}
+
 /// The relay: a feed of synthetic devices, pushed to each location server
 /// it is told to connect to.
 fn relay_thread(
@@ -171,18 +197,8 @@ fn relay_thread(
                 }
             });
         }
-        {
-            let gauge = gauge.clone();
-            spawn_local(async move {
-                let mut last = Instant::now();
-                loop {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                    let gap = last.elapsed().as_micros() as u64;
-                    gauge.gap_us.fetch_max(gap, Ordering::Relaxed);
-                    last = Instant::now();
-                }
-            });
-        }
+        spawn_local(measure_gaps(gauge.clone()));
+        let mut links = std::collections::VecDeque::new();
         // Each device's connect count and current session number.
         let mut devices: Vec<(u64, u64)> = Vec::new();
         let mut next_session = 1u64;
@@ -209,6 +225,43 @@ fn relay_thread(
                         let ended = feed.push(&session, "load").await;
                         eprintln!("push to {address} ended: {ended:?}");
                     });
+                }
+                RelayCommand::Link(address, core) => {
+                    let connection = endpoint
+                        .connect_with(config.clone(), address, "localhost")
+                        .expect("connect")
+                        .await
+                        .expect("connected");
+                    let mut options = vec![implementation_option()];
+                    options.extend(moqt_location::relay_options(b"load", next_session));
+                    next_session += 1;
+                    let session = Session::start(connection, Role::Client, options)
+                        .await
+                        .expect("session");
+                    links.push_back(session.clone());
+                    let feed = feed.clone();
+                    spawn_local(async move {
+                        let request = session
+                            .accept_request()
+                            .await
+                            .expect("the core relay asks for the track")
+                            .request()
+                            .await
+                            .expect("a request")
+                            .expect("a request");
+                        assert!(matches!(
+                            &request.message,
+                            Message::Subscribe { name, .. } if name == moqt_location::TRACK_NAME
+                        ));
+                        tokio::time::sleep(QUIET).await;
+                        core.gap_us.store(0, Ordering::Relaxed);
+                        feed.serve(request, &session, 1, std::future::ready(()))
+                            .await;
+                    });
+                }
+                RelayCommand::Unlink => {
+                    let link: Session = links.pop_front().expect("a link");
+                    link.close(moqt::session_error::NO_ERROR, "link over");
                 }
                 RelayCommand::Fill(count) => {
                     for index in 0..count {
@@ -261,6 +314,62 @@ fn relay_thread(
             }
         }
     });
+}
+
+/// A core relay that pushes what it knows to `servers`.
+fn core_thread(
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    servers: Vec<SocketAddr>,
+    address: std_mpsc::Sender<SocketAddr>,
+    gauge: Arc<Gauge>,
+) {
+    let (runtime, local) = local_runtime();
+    local.block_on(&runtime, async move {
+        let limits = || transport(64, 64, Duration::from_secs(60), None).expect("transport");
+        let config =
+            server_config(vec![certificate.clone()], key, limits()).expect("server config");
+        let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).expect("endpoint");
+        address
+            .send(endpoint.local_addr().expect("address"))
+            .expect("main waits");
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("root");
+        let config = client_config(roots, limits()).expect("client config");
+        let pushing = Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint");
+        let relay = Relay::with_locations(Limits::default(), "core");
+        relay.push_locations(pushing, config, &servers, "localhost");
+        spawn_local(measure_gaps(gauge.clone()));
+        {
+            let relay = relay.clone();
+            spawn_local(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(5));
+                loop {
+                    tick.tick().await;
+                    gauge
+                        .cpu_ns
+                        .store(thread_cpu().as_nanos() as u64, Ordering::Relaxed);
+                    gauge
+                        .devices
+                        .store(relay.stats().located, Ordering::Relaxed);
+                }
+            });
+        }
+        relay.serve(endpoint).await;
+    });
+}
+
+/// Waits until a thread has next to nothing more to do: in each of three
+/// times 50 ms its 1 ms timer had its turns, and it used under 3 ms of CPU.
+fn settled(gauge: &Gauge) {
+    let mut quiet = 0;
+    while quiet < 3 {
+        let (cpu, turns) = (gauge.cpu(), gauge.turns.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(50));
+        let turned = gauge.turns.load(Ordering::Relaxed) - turns >= 20;
+        let idle = gauge.cpu() - cpu < Duration::from_millis(3);
+        quiet = if turned && idle { quiet + 1 } else { 0 };
+    }
 }
 
 /// A location server the relay pushes to, with a probe task that waits
@@ -381,6 +490,8 @@ fn percentile(sorted: &[f64], fraction: f64) -> f64 {
 }
 
 fn main() -> Result<(), Failure> {
+    // As the relay's program does.
+    moqt_relay::join_free_blocks_at_once();
     let mut devices = 1_000_000u64;
     let mut rates: Vec<u64> = vec![1_000, 5_000, 20_000, 50_000];
     let mut seconds = 10u64;
@@ -565,6 +676,90 @@ fn main() -> Result<(), Failure> {
             cpu / seconds as f64 * 100.0,
             percentile(&latencies, 0.5),
             percentile(&latencies, 0.99),
+        );
+    }
+
+    // 6. A core relay takes the feed as a relay below's.
+    let mut servers = Vec::new();
+    let mut server_gauges = Vec::new();
+    // Dropped, they would end the location servers' threads.
+    let mut no_lookups = Vec::new();
+    for index in 0..2 {
+        let gauge = Arc::new(Gauge::default());
+        let (lookups, lookups_receiver) = mpsc::unbounded_channel();
+        let (address_tx, address_rx) = std_mpsc::channel();
+        let (certificate, key, probes) = (
+            certificate.clone(),
+            key.clone_key(),
+            Arc::new(Probes::default()),
+        );
+        server_gauges.push(gauge.clone());
+        std::thread::Builder::new()
+            .name(format!("above-{index}"))
+            .spawn(move || {
+                location_thread(
+                    index,
+                    certificate,
+                    key,
+                    address_tx,
+                    gauge,
+                    probes,
+                    lookups_receiver,
+                    devices,
+                )
+            })?;
+        servers.push(address_rx.recv()?.0);
+        no_lookups.push(lookups);
+    }
+    let core = Arc::new(Gauge::default());
+    let (address_tx, address_rx) = std_mpsc::channel();
+    {
+        let (certificate, key, gauge) = (certificate.clone(), key.clone_key(), core.clone());
+        std::thread::Builder::new()
+            .name("core".into())
+            .spawn(move || core_thread(certificate, key, servers, address_tx, gauge))?;
+    }
+    let core_at = address_rx.recv()?;
+    std::thread::sleep(QUIET);
+    settled(&core);
+    core.gap_us.store(0, Ordering::Relaxed);
+    std::thread::sleep(QUIET);
+    let idle_gap = core.gap_us.load(Ordering::Relaxed);
+    // The relay below itself has a line too.
+    let all = relay_gauge.devices.load(Ordering::Relaxed) + 1;
+    for (step, links, known) in [
+        ("first-link", true, all),
+        ("second-link", true, all),
+        ("first-lost", false, all),
+        ("last-lost", false, 0),
+    ] {
+        let cpu = core.cpu();
+        core.gap_us.store(0, Ordering::Relaxed);
+        relay_commands.send(if links {
+            RelayCommand::Link(core_at, core.clone())
+        } else {
+            RelayCommand::Unlink
+        })?;
+        if links {
+            // Connected, and the quiet time before the list is over.
+            std::thread::sleep(2 * QUIET);
+        }
+        settled(&core);
+        wait_until(step, Duration::from_secs(60), || {
+            core.devices.load(Ordering::Relaxed) == known
+        });
+        settled(&core);
+        let gap = core.gap_us.load(Ordering::Relaxed);
+        wait_until("the location servers", Duration::from_secs(60), || {
+            server_gauges
+                .iter()
+                .all(|gauge| gauge.devices.load(Ordering::Relaxed) == known)
+        });
+        println!(
+            "RESULT phase=below step={step} devices={known} core_gap_ms={:.1} idle_gap_ms={:.1} core_cpu_s={:.3}",
+            gap as f64 / 1e3,
+            idle_gap as f64 / 1e3,
+            (core.cpu() - cpu).as_secs_f64(),
         );
     }
     Ok(())

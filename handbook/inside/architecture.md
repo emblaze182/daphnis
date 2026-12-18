@@ -82,6 +82,11 @@ device that holds no subscription and 33 KB with a waiting one, measured with
 Nothing in a relay waits on another session: a slow subscriber gets its
 datagrams late and then loses the oldest, or loses streams, a slow peer holds up
 only what it serves, a location server that falls behind gets a new snapshot.
+Work over very many devices, such as a whole location list that is sent, taken
+or dropped, is done in portions, and everything else on the thread has its turn
+after each. The relay also has the system's allocator (glibc's) join small
+pieces of freed memory at once; left alone, it joins them all in one go some time
+later, which took 30 ms after a million devices had gone.
 Timers (wind-down before a certificate ends, drain pacing, hop decisions,
 reconnects) run as tasks on the same thread.
 

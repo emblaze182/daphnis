@@ -405,6 +405,7 @@ const DEVICE_IDLE: Duration = Duration::from_secs(360);
 
 fn main() -> Result<(), Failure> {
     moqt_quic::panics::install(survives);
+    moqt_relay::join_free_blocks_at_once();
     let mut network_given = false;
     let mut listen = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, device_auth::PORT));
     let mut self_signed = None;
