@@ -36,23 +36,24 @@ harm, from a seed:
 - swaps a relay's certificate, as a renewal does;
 - moves devices and drops them off.
 
-When it stops, everything must settle: every device where the location
-service says it is, the call's voice flowing again with no packet heard twice,
-no relay holding anything left over. A short run of 40 faults is part of every
-`./run test`. A batch of 30 short and 30 long runs (400 faults each) checks
-larger changes; the last full batch (2026-12-02) settled 60 of 60, each long
-run with 15 to 35 renewals, 58 to 82 relay restarts and deaths, and 90 to 176
-reroutes. Batches since were of 30 short and 4 to 10 long runs, the last on 5
-December 2026; changes after that have had the short run only. A failing run
-prints its seed, which replays the same faults in the same order
-(`CHAOS_SEED`); the timing between them still differs from run to run.
+When it stops, everything must settle: every device where the location service
+says it is, the call's voice flowing again with no packet heard twice, no relay
+holding anything left over. A short run of 40 faults is part of every `./run
+test`. A batch of 30 short and 30 long runs (400 faults each) checks larger
+changes; the last one (2026-12-18) settled 60 of 60, each long run with 17 to
+36 renewals, 54 to 85 relay restarts and deaths, and 89 to 168 reroutes. The
+full batch before it (2026-12-02) settled 60 of 60 as well; those between were
+of 30 short and 4 to 10 long runs. A failing run prints its seed, which replays
+the same faults in the same order (`CHAOS_SEED`); the timing between them still
+differs from run to run.
 
 Two faults stay open:
 
-- **Voice heard twice.** Three long runs, two of them since the full batch,
+- **Voice heard twice.** Three long runs, the last two in early December 2026,
   ended with 2 to 8 packets of the call heard twice. A likely cause was found
   and fixed after the first; as it came back, that was not all of it.
-  Replaying the last two seeds, six times each, settled every time.
+  Replaying the last two seeds, six times each, settled every time, and the
+  batch of 18 December did not show it.
 - **A stopped relay's port still taken** after the 10 s the test allows, on a
   heavily loaded machine. The likely cause, not proven, is the QUIC library
   holding the port until the closed connections have drained. Only the test

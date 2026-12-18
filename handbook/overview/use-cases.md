@@ -139,7 +139,7 @@ at most.
 `a_renewed_certificate_file_is_taken_while_the_relay_runs`,
 `an_expired_certificate_names_nobody_even_on_a_resumed_connection`,
 `a_call_outlives_its_certificate_no_longer_than_the_longest_call`. Every long
-chaos run swaps the certificates of relays 15 to 35 times while a call runs.
+chaos run swaps the certificates of relays 15 to 36 times while a call runs.
 
 **Built:** yes.
 
