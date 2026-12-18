@@ -1468,3 +1468,85 @@ async fn a_long_list_from_below_comes_and_goes_in_portions() {
     })
     .await
 }
+
+/// QUIC keeps no order between streams: when the packet with the answer to
+/// the core relay's SUBSCRIBE is lost, the list comes before the answer. It
+/// is taken all the same.
+#[tokio::test]
+async fn a_list_from_below_that_overtakes_the_answer_is_taken() {
+    run(async {
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let connection = Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(pki.client(WAIT / 5), core.address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let mut options = vec![implementation_option()];
+        options.extend(moqt_location::relay_options(b"l", 1));
+        let link = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        let asked = within(link.accept_request()).await.unwrap();
+        let request = within(asked.request()).await.unwrap().unwrap();
+
+        let mut list = vec![moqt_location::Kind::Snapshot as u8];
+        moqt_location::put_change(&mut list, b"xx/acme/a", 1, true, None);
+        let header = moqt::SubgroupHeader {
+            track_alias: 1,
+            group: 0,
+            subgroup: moqt::SubgroupId::Zero,
+            priority: None,
+            has_properties: false,
+            end_of_group: false,
+            first_object: true,
+        };
+        let mut writer = link.open_subgroup(header).await.unwrap();
+        let object = moqt::SubgroupObject {
+            object: 0,
+            properties: None,
+            content: ObjectContent::Payload(&list),
+        };
+        writer.write(&object).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let accepted = Message::SubscribeOk {
+            track_alias: 1,
+            parameters: Parameters::default(),
+            properties: Vec::new(),
+        };
+        let _responder = request.accept(accepted).await.unwrap();
+        // The device, and the relay below itself.
+        until(|| core.relay.stats().located == 2).await;
+
+        // With no answer to come, a stream nobody knows is cancelled at once.
+        let unknown = moqt::SubgroupHeader {
+            track_alias: 9,
+            ..header
+        };
+        let mut writer = link.open_subgroup(unknown).await.unwrap();
+        let cancelled = async {
+            let mut number = 0;
+            loop {
+                let object = moqt::SubgroupObject {
+                    object: number,
+                    ..object
+                };
+                if let Err(error) = writer.write(&object).await {
+                    return error;
+                }
+                number += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let error = tokio::time::timeout(Duration::from_secs(2), cancelled)
+            .await
+            .expect("cancelled at once");
+        let cancel = u64::from(moqt::reset::CANCELLED);
+        assert!(
+            matches!(error, moqt_quic::Error::Reset(code) if code == cancel),
+            "{error:?}"
+        );
+    })
+    .await
+}

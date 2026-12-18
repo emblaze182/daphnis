@@ -1964,6 +1964,9 @@ struct Hub {
     /// they chose: subgroup streams of these go to the task that merges
     /// them, not to subscribers.
     intakes: RefCell<HashMap<(u64, u64), mpsc::Sender<SubgroupStream>>>,
+    /// How many SUBSCRIBEs of ours a session has not answered yet; no entry
+    /// when none.
+    unanswered: RefCell<HashMap<u64, watch::Sender<usize>>>,
     /// The subgroup streams come in on each uplink a task serves, counted
     /// for the end of its track ([`Arrivals`]).
     arrivals: ArrivalCounts,
@@ -4377,6 +4380,7 @@ async fn relink(
         }),
         ..Parameters::default()
     };
+    let unanswered = Unanswered::new(&hub, to.0);
     let subscribing = tokio::time::timeout(
         UPSTREAM_TIMEOUT,
         to.1.subscribe(moving.name.0.clone(), moving.name.1.clone(), parameters),
@@ -4393,6 +4397,7 @@ async fn relink(
     if !moving.expect(&hub, uplink) {
         return;
     }
+    drop(unanswered);
     moving
         .finish(hub, uplink, to.1, subscription, arrivals, Some(switched))
         .await;
@@ -4444,6 +4449,7 @@ impl Upstream {
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
             ..Parameters::default()
         };
+        let unanswered = Unanswered::new(&self.hub, self.publisher_id);
         let subscribing = tokio::time::timeout(
             UPSTREAM_TIMEOUT.max(wait.unwrap_or_default()),
             publisher.subscribe(name.0, name.1, parameters),
@@ -4516,6 +4522,7 @@ impl Upstream {
         }
         let uplink = (self.publisher_id, subscription.track_alias);
         let mut arrivals = Arrivals::count(&self.hub, uplink);
+        drop(unanswered);
         self.hub
             .set_status(self.id, Status::Live(subscription.properties.clone()));
         tokio::select! {
@@ -4554,6 +4561,65 @@ fn went_away(done: &Result<moqt_quic::Done, Error>, publisher: &Session) -> bool
     }
 }
 
+/// A SUBSCRIBE of ours without an answer, until this is dropped: once the
+/// answer's Track Alias is known here, or there is none to come.
+struct Unanswered {
+    hub: Rc<Hub>,
+    session_id: u64,
+}
+
+impl Hub {
+    /// Whether streams with this Track Alias of a session are taken here.
+    fn knows(&self, uplink: (u64, u64)) -> bool {
+        self.intakes.borrow().contains_key(&uplink)
+            || self.state.borrow().uplinks.contains_key(&uplink)
+    }
+
+    /// Waits until a Track Alias is known, while the session still owes us
+    /// an answer that may bring it: QUIC keeps no order between streams, so
+    /// a track's first stream may come before its SUBSCRIBE_OK.
+    async fn learn(&self, uplink: (u64, u64)) {
+        let asking = self
+            .unanswered
+            .borrow()
+            .get(&uplink.0)
+            .map(|count| count.subscribe());
+        let Some(mut asking) = asking else { return };
+        let learning = async { while !self.knows(uplink) && asking.changed().await.is_ok() {} };
+        let _ = tokio::time::timeout(UPSTREAM_TIMEOUT, learning).await;
+    }
+}
+
+impl Unanswered {
+    fn new(hub: &Rc<Hub>, session_id: u64) -> Unanswered {
+        hub.unanswered
+            .borrow_mut()
+            .entry(session_id)
+            .or_insert_with(|| watch::channel(0).0)
+            // Only an answer is news to a stream that waits for one.
+            .send_if_modified(|count| {
+                *count += 1;
+                false
+            });
+        Unanswered {
+            hub: hub.clone(),
+            session_id,
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        let mut unanswered = self.hub.unanswered.borrow_mut();
+        if let Some(count) = unanswered.get(&self.session_id) {
+            count.send_modify(|count| *count -= 1);
+            if *count.borrow() == 0 {
+                unanswered.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// Asks a relay below for its location feed over the link it opened, and
 /// merges its lines into ours, keeping the relay each device is at.
 /// When the feed or the link ends, its lines go. A long list comes and goes
@@ -4571,6 +4637,7 @@ async fn take_feed_below(
     };
     let feed = locations.feed.clone();
     let namespace = moqt_location::track_namespace(&String::from_utf8_lossy(&name));
+    let unanswered = Unanswered::new(&hub, child);
     let subscribing = session.subscribe(
         namespace,
         moqt_location::TRACK_NAME.to_vec(),
@@ -4582,6 +4649,7 @@ async fn take_feed_below(
     let key = (child, subscription.track_alias);
     let (intake, mut streams) = mpsc::channel(16);
     hub.intakes.borrow_mut().insert(key, intake);
+    drop(unanswered);
     let entry = moqt_location::relay_entry(&name);
     let mut entered = false;
     let mut current: Option<u64> = None;
@@ -7032,6 +7100,11 @@ async fn watch_tracks(
 /// One subgroup stream from a publisher, passed to the track's subscribers.
 async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _open: Open) {
     add(&hub.streams_in, 1);
+    let uplink = (session_id, stream.header.track_alias);
+    if !hub.knows(uplink) {
+        // Boxed: few streams wait, and every stream's task is this one.
+        Box::pin(hub.learn(uplink)).await;
+    }
     // Counted for the track's end. Nothing below waits before the stream
     // is passed on, so a task waiting for this count sees it passed on.
     if let Some(counter) = hub

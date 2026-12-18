@@ -869,10 +869,12 @@ async fn a_call_outlives_its_certificate_no_longer_than_the_longest_call() {
             longest_call: Duration::from_secs(2),
             ..Limits::default()
         };
+        // Before the certificate, whose time runs while the devices connect;
+        // its end is a whole second.
+        let started = Instant::now();
         let net = start(Duration::from_secs(3), limits, false);
         let caller = net.device("xx/acme/b").await;
         let callee = net.device("xx/acme/a").await;
-        let started = Instant::now();
         let (_publication, _stop, _, _, _) = call(&net, &caller, &callee).await;
         within(caller.closed()).await;
         let after = started.elapsed();

@@ -87,6 +87,10 @@ or dropped, is done in portions, and everything else on the thread has its turn
 after each. The relay also has the system's allocator (glibc's) join small
 pieces of freed memory at once; left alone, it joins them all in one go some time
 later, which took 30 ms after a million devices had gone.
+QUIC keeps no order between streams, so a track's first stream can come before
+the SUBSCRIBE_OK that names its alias. While a session still owes the relay an
+answer, a stream with an alias nobody knows is held for it, 10 s at most;
+otherwise it is cancelled at once.
 Timers (wind-down before a certificate ends, drain pacing, hop decisions,
 reconnects) run as tasks on the same thread.
 
