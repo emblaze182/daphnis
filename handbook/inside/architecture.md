@@ -29,10 +29,12 @@ share the hub through `Rc` and `RefCell`, never across threads.
 `--cores N` runs N such relays, one a pinned thread, all on one UDP port. A
 small classic BPF program in the kernel hands each packet to its core by the
 first byte of the connection ID (`moqt_quic::shared_port`). The cores share
-one thing: the register of verified devices (`moqt_relay::cores`), behind
-one lock, touched only when a device connects or leaves, so a device back on
-another core ends its old session. A core reaches the devices of another core
-as a peer, over QUIC, like another core relay.
+two things, neither touched on a packet's way: the register of verified
+devices (`moqt_relay::cores`), behind one lock, used only when a device
+connects or leaves, so a device back on another core ends its old session; and
+the certificate the relay shows, swapped for all of them at a renewal. A core
+that looks devices up (`--lookup`) reaches those of another core as a peer,
+over QUIC, like another core relay; without lookups it does not reach them.
 
 ## What happens to a datagram
 
@@ -40,12 +42,13 @@ as a peer, over QUIC, like another core relay.
 2. The relay reads the object datagram's header and finds the track by its
    alias.
 3. It writes the header once with the alias its subscribers know (every
-   subscriber of a track gets the same alias) and sends the same bytes to each
-   live subscriber, never waiting: a datagram that cannot be sent is dropped
-   and counted.
+   subscriber of a track gets the same alias) and hands the same bytes to each
+   live subscriber's connection, without waiting. What a connection cannot
+   send yet waits in its send buffer, 1 MiB; when that is full, the oldest are
+   dropped, and quinn does not say so, so they are not counted.
 
-That is about 4 µs of one core on a desktop machine, 9 to 13 µs on a cloud
-server's core ([Capacity](../overview/capacity.md)).
+That is about 4 to 5 µs of one busy core on a desktop machine, 7.5 to 13 µs on
+a cloud server's core ([Capacity](../overview/capacity.md)).
 
 Subgroup streams go one stream per subscriber, each object checked and passed
 on as sent. A subscriber that cannot take a stream at once loses that stream,
@@ -57,10 +60,11 @@ so it delays nobody else.
   (a local session, the relay above, or a peer found by a lookup); later
   subscribers join it.
 - A SUBSCRIBE with a rendezvous timeout waits for a publisher. An idle
-  device holds one, and costs nothing beyond its relay.
-- A track ends only when its publisher ends it. A publisher that goes away
-  leaves its subscribers GOING_AWAY, and those who asked to wait keep waiting
-  while the track is looked for anew.
+  device holds one. It is held at each relay above too, and a core relay that
+  looks devices up makes one lookup for it.
+- A track ends when its publisher ends it or its last subscriber leaves. A
+  publisher that goes away leaves its subscribers GOING_AWAY, and those who
+  asked to wait keep waiting while the track is looked for anew.
 - Requests from a peer core relay are never passed on, and nothing that came
   from above goes back up, so nothing loops.
 
@@ -75,11 +79,11 @@ device that holds no subscription and 33 KB with a waiting one, measured with
 
 ## Timing and order
 
-Nothing in a relay waits on another session: a slow subscriber loses
-datagrams or streams, a slow peer holds up only what it serves, a location
-server that falls behind gets a new snapshot. Timers (wind-down before a
-certificate ends, drain pacing, hop decisions, reconnects) run as tasks on the
-same thread.
+Nothing in a relay waits on another session: a slow subscriber gets its
+datagrams late and then loses the oldest, or loses streams, a slow peer holds up
+only what it serves, a location server that falls behind gets a new snapshot.
+Timers (wind-down before a certificate ends, drain pacing, hop decisions,
+reconnects) run as tasks on the same thread.
 
 ## Programs
 

@@ -4,12 +4,13 @@
 
 ## What it prints
 
-- At start: `moqt-relay listening on ADDRESS`, then `receive buffer:
-  N KB`, the UDP receive buffer the kernel gave (with a warning when it
-  is less than asked for), then a line for each file read (`rules: N
-  rules`, counting the two rules every relay has, `relay scopes: N relays
-  narrowed`, `cache: N patterns`), for renewal and for local discovery.
-  With several cores the file lines are not printed at start.
+- At start: `moqt-relay listening on ADDRESS` (with several cores the CPUs
+  they are pinned to, then `moqt-relay on N cores listening on ADDRESS`),
+  then `receive buffer: N KB`, the UDP receive buffer the kernel gave (with
+  a warning when it is less than asked for), then a line for each file read
+  (`rules: N rules`, counting the two rules every relay has, `relay scopes:
+  N relays narrowed`, `cache: N patterns`), for renewal and for local
+  discovery. With several cores the file lines are not printed at start.
 - With `--stats SECONDS`: the relay's figures every period, with one
   line for each link to a relay above, connected or not. With several
   cores, one line per core, `core N: Stats{…}`, and no link lines. Every
@@ -46,14 +47,13 @@ A relay takes a renewed certificate while it runs:
 - When the `--cert` file changes, new connections get the new
   certificate at once. Write the key first, then the certificate.
 - Connections opened on the old one are asked to reconnect at random
-  over the time it has left, those in a call once the call is over, and
-  no later than `--expiry-margin` (600 s) before it ends. They are closed
-  when it ends.
-- A call is never cut by a certificate's end. A session in a call is
-  closed once its call is over, at most `--longest-call` (4 hours)
-  after.
+  over the time it has left, no later than `--expiry-margin` (600 s)
+  before it ends, and closed `--goaway-timeout` (10 s) after being asked.
+- A session in a call is asked once its call is over. The call may go on
+  past the certificate's end, but no longer than `--longest-call`
+  (4 hours): it is cut then.
 - Relays below are asked at their time too, and link again make before
-  break; they are not closed `--goaway-timeout` after being asked.
+  break. One that has not by then is closed when the certificate ends.
 
 **What counts as a call,** here, in a drain and in the sessions in calls
 a relay reports to its directors: voice passing, that is object
@@ -75,15 +75,15 @@ The location server works the same way with its own `--renew`,
 
 ## Devices that move
 
-A device has one session at a relay server at a time; only its
-certificate's name counts.
+A device has one session at a relay server, or two while it moves make
+before break; only its certificate's name counts.
 
 - **A newer connect** (a higher connect count) ends the older session at
   once, as after a crash (`devices_replaced`). An older or equal one is
   refused (`devices_older`).
 - **A device that moves make before break** says so in its SETUP. Its new
-  session takes over every track the old one publishes, and what others
-  send it follows it; the old session is ended once it carries no call,
+  session takes over each track it publishes again, and what others send
+  it follows it; the old session is ended once it carries no call,
   at most `--longest-call` later (`devices_moved`). This is how a device
   keeps its call when it changes relay, network or certificate.
 - **At another core relay**, the location service has the device at the
@@ -101,7 +101,7 @@ certificate's name counts.
     plan's next region when its own has none to give. A relay lives long,
     so a `--drain-to` given at its start may no longer be there;
     `--drain-to` is used only when no director answers or names a relay.
-    With neither, the relay stops at once;
+    With neither, the relay stops as soon as it has asked the directors;
   - new devices and idle ones are sent there by GOAWAY, to each relay
     named in turn, `--drain-pace` a second on each core (300), every idle
     device however long that takes;
@@ -110,7 +110,8 @@ certificate's name counts.
   - once every idle device has been told and `--drain-within` is up (25 s,
     the director's answer included), the devices still in calls are sent
     away too, at half the pace. A device that moves its call make before
-    break loses no voice, either way;
+    break loses no voice, either way, as long as the relay it goes to has
+    CPU to spare;
   - the relay then stops once they have gone, at most `--goaway-timeout`
     (10 s) after the last was told, with whatever else is left: a device
     that stayed.
@@ -159,18 +160,22 @@ Past 6 min with nobody taking it, the track goes and the call server is
 told. The same holds when the location server was down while the device
 moved.
 
-A drain takes the longer of `--drain-within` and a core's devices over
-`--drain-pace`: 100,000 devices on 2 cores at 300 a second each take
-about 170 s. Under Kubernetes, set the pod's grace period above that and
-`--goaway-timeout` together; Kubernetes' default of 30 s is too short
-for a relay with many devices. Calls shorter than `--drain-within` end on
-their own. Those still running then move. `--goaway-timeout` bounds it
-for a device that does not move.
+A drain ends as soon as no device is left. It takes at most the longer of
+`--drain-within` and a core's devices over `--drain-pace` (100,000 devices
+on 2 cores at 300 a second each: about 170 s), then a core's devices still
+in calls over half of `--drain-pace`, then `--goaway-timeout`. Under
+Kubernetes, set the pod's grace period above the sum; Kubernetes' default
+of 30 s is too short for a relay with many devices. Calls shorter than
+`--drain-within` end on their own. Those still running then move.
+`--goaway-timeout` bounds it for a device that does not move.
 
 The pace matters: the relays that take the devices take them beside the
 calls they carry. A device not told before the relay stops is cut, and
 comes back with all the others cut at once; in the drain bench that cost
-calls voice where they went, and telling every device cost none.
+calls voice where they went. Telling every device at 300 a second a core
+cost none up to 600 calls, on relays of two CPUs; from 700 on some voice
+was lost, as the relay taking the calls ran out of CPU
+([Capacity](../../overview/capacity.md)).
 
 ## Common problems
 
@@ -185,5 +190,6 @@ calls voice where they went, and telling every device cost none.
 | `--upstream: not yet with --cores above 1` | A relay below runs on one core |
 | A device below is not found from another core relay | The relay below does not serve that name in its certificate, or the core relay has no `--lookup` or no `--peer` for the relay the device is at |
 | A server that asks for tracks by prefix hears the devices of some core relays only | Its core relay has no `--peer` for the others |
+| One relay's devices are not found from elsewhere | Its link to the location server is not up, and the relay does not say so. Check the address, `--location-trust` and `--location-server-name`; with the link up, `snapshots` in the location server's figures has risen |
 | No device is found elsewhere after an update | Core relays and location servers speak different versions of the lookup protocol (now `NETWORK-lookup-3`): update both |
 | Firmware fetches are slow while many devices update | Add `--cache fw/**` so the relay keeps the image, and check `--fetch-streams` |

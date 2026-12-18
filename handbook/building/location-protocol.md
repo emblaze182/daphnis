@@ -49,8 +49,9 @@ only from a core relay whose certificate names that relay
 that core relay".
 
 Each group is one subgroup stream and starts with a snapshot of every device
-the relay has, then carries the changes. A new group starts a new snapshot.
-One object's payload:
+the relay has, then carries the changes. A new group starts a new snapshot; its
+number must be higher than the last one's, or its stream is stopped. One
+object's payload:
 
 ```
 kind (u8)          0 snapshot, 1 snapshot end, 2 changes
@@ -74,8 +75,8 @@ PROTOCOL_VIOLATION "bad location update".
 
 A core relay's track carries its whole subtree: its own devices, the devices
 of the relays below it (with `at`), and those relays (`relay:<name>`). A relay
-below never talks to a location server; it publishes the same track to the
-relay above, which merges it.
+below never talks to a location server: the relay above subscribes to the same
+track of it, over the link the relay below opened, and merges it.
 
 **Several location servers.** A core relay pushes to every location server it
 is given, each on its own connection. The servers never talk to each other;
@@ -86,10 +87,10 @@ over. A relay reconnects with backoff from 1 s up to 60 s, full jitter.
 **Slow servers.** A location server that falls more than 65,536 changes behind
 loses its group and gets a new snapshot.
 
-**Certificate renewal.** When a location server's certificate is renewed it
-sends GOAWAY with an empty URI. The relay opens a new session to it, pushes a
-snapshot there, and closes the old one 500 ms later. A relay that has not
-moved after 10 s is closed.
+**Certificate renewal.** When a location server's certificate was renewed, or
+the relay's own nears its end, the location server sends GOAWAY with an empty
+URI. The relay opens a new session to it, pushes a snapshot there, and closes
+the old one 500 ms later. A relay that has not moved after 10 s is closed.
 
 ## Lookups
 
@@ -140,9 +141,11 @@ the core relays by name, as a core relay knows its peers from `--peer`.
 - A connection holds at most `--max-waiting` (10,000) waiting lookups; one
   more is answered "busy".
 
-**Keeping the connection.** The location server closes a lookup connection
-when nothing waits on it. An asker sends a keep-alive every second and counts
-a connection silent for 5 s as lost; a lookup not answered 5 s after its wait
+**Keeping the connection.** A lookup connection stays open. When a certificate
+on it nears its end, the location server closes it at a moment when no lookup
+waits on it, and at the latest when the certificate ends; the next lookup
+connects again. An asker sends a keep-alive every second and counts a
+connection silent for 5 s as lost; a lookup not answered 5 s after its wait
 gives up the connection, and the next lookup connects again. With several
 location servers an asker tries them in order and stays with the first that
 answers, until it breaks.

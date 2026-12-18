@@ -45,8 +45,8 @@ Reference: `director::ask::ask` and `moqt_location::enroll::ask`.
   Otherwise any core takes the device.
 - **SETUP** must carry:
   - `0x3F02` connect count: the device's clock in milliseconds since 1970,
-    and at least one more than the last count it sent. Without it the relay
-    refuses the device.
+    and at least one more than the last count it sent. Without it a relay
+    that checks certificates refuses the device.
   - `0x3F0A` move, set to 1, if the device moves make before break (see
     [Moving](#moving-to-another-session)).
   - `0x3F01` device name, only where the relay does not check certificates;
@@ -62,7 +62,7 @@ Reference: `moqt_location::device_options`, `next_connect_count`, `time_of`.
 - The relay offers an idle time of 6 minutes; QUIC takes the shorter of both
   ends'. The device chooses its own idle time and keep-alive. A NAT forgets an
   idle mapping after a time of its own: keep alive more often than that.
-  25 s is a safe choice on mobile lines.
+  25 s is what our own mobile links use.
 - To find how long its NAT keeps a mapping, a device can open a second,
   silent connection and send a probe ([NAT probes](probes-and-discovery.md#nat-probes)).
 - When the connection is lost, reconnect at a random moment within a window
@@ -86,13 +86,16 @@ Track names are the application's own. A common shape:
   `in`: a SUBSCRIBE with a rendezvous timeout (parameter `0x04`, ms) so the
   relay holds it until someone publishes there. That subscription is the
   device's registration: a server that publishes on it reaches the device at
-  once. A relay may cap the wait (`--wait`).
+  once. A relay may cap the wait (`--wait`). **Subscribe again each time it
+  ends**: when the wait is up (REQUEST_ERROR TIMEOUT), when the track it
+  received ends (PUBLISH_DONE), and on every new session. While it does not
+  stand, nobody reaches the device.
 
 ## Sending and receiving
 
-- Voice and other small, urgent objects as **datagrams**: never queued, never
-  sent again. One larger than the path allows is not sent (the MTU starts at
-  1,200 bytes).
+- Voice and other small, urgent objects as **datagrams**: never sent again, and
+  dropped, the oldest first, when too many wait to be sent. One larger than the
+  path allows is not sent (the MTU starts at 1,200 bytes).
 - Larger objects on **subgroup streams**, at most 1 MiB an object.
 - Objects arrive on the session, not on a subscription: sort them by track
   alias, which the publisher chose in SUBSCRIBE_OK or PUBLISH.
@@ -122,13 +125,14 @@ When a relay sends a GOAWAY, or the device decides to move:
   the connection ID.
 - **A GOAWAY with an empty URI** (the relay's certificate was renewed, or the
   device's ends soon): connect to the same relay again.
-- **Make before break**: with `0x3F0A` in its new SETUP, the new session takes
-  over every track the old one publishes, and what others send the device
-  follows it there. Subscribe again on the new session, then close the old
-  one; both carry the same objects for that moment, so drop what arrives
-  twice by its number. The relay ends the old session once it carries no
-  call. Without `0x3F0A`, the new session ends the old one at once, as after
-  a crash.
+- **Make before break**: with `0x3F0A` in its new SETUP, the old session stays
+  while the device moves. On the new session, publish every track again (any
+  alias) and subscribe again: each track moves over as it is published, and
+  what others send the device follows it there. Then close the old session;
+  both carry the same objects for that moment, so drop what arrives twice by
+  its number. At the same relay server, the relay ends the old session once
+  it carries no call; without `0x3F0A` it ends it at once, as after a crash.
+  An old session at another relay is the device's to close.
 
 A device in a call is asked to move only after its call, unless its relay
 must stop.

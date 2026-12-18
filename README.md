@@ -104,7 +104,7 @@ sequenceDiagram
 - **Draining.** A relay being stopped sends its devices elsewhere at a set pace, so a restart is not a storm. Calls still running then move with their devices.
 - **Local discovery.** A relay answers devices on its local network that look for a relay nearby.
 - **One relay per core,** all on one port; the cores share only the register of verified devices.
-- **Limits before the handshake.** Connections beyond what a relay can finish are refused before any cryptography is done.
+- **Limits before the handshake.** Connections beyond what a relay can finish are refused before the costly part of a handshake, the key exchange and the certificates.
 
 ## Certificates
 
@@ -156,11 +156,11 @@ Measured with the project's own tools; the commands, the machines and every figu
 - **Storms:** 150,000 devices came back to one relay core in 97 to 122 s after a restart, and in 155 to 190 s after it was killed, which the devices first have to notice.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut no device and lost no voice up to 600 calls.
 - **Finding devices:** a location server holds a million devices in about 150 MB, catches up with all of them in under 0.2 s after a restart, and answers about 460,000 lookups a second on one core.
-- **Post-quantum:** the hybrid key exchange costs 1.2 KB and 7.5 % more relay CPU a connect, and nothing measurable once connected.
+- **Post-quantum:** the hybrid key exchange costs 1.2 KB more each way and 7.5 % more relay CPU a connect, and next to nothing once connected.
 
 ## How it is checked
 
-568 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of everything a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+572 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
 
 ## Not built yet
 
@@ -184,7 +184,7 @@ Three dependencies are used as patched copies: `quinn-proto` with a single upstr
 
 ## Authorship
 
-The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual. Since December 2026, some parts have been written by Qwen, an AI model made by Alibaba, under Claude's direction and review, and Claude's own changes are reviewed by Qwen before they are committed.
+The code in this repository was written by Claude, an AI model made by Anthropic, at the direction of a private individual. Since December 2026, some parts have been written by Qwen, an AI model made by Alibaba, under Claude's direction and review, and Claude's own changes to the code are reviewed by Qwen before they are committed.
 
 ## Licence
 

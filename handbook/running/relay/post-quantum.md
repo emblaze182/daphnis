@@ -31,6 +31,10 @@ to turn the old key exchange off, and what the hybrid costs, measured.
   P-256 at once.
 - **A device takes what it offers.** A device that offers P-256 alone
   gets P-256 without a second round trip.
+- **The hybrid wins wherever a client lists it,** also behind P-256. A
+  client that lists both but sends a share for P-256 alone is asked again
+  for the hybrid's, one round trip more: it should send both shares, or
+  list only what it wants.
 - **A client that offers another group first** (X25519, for example,
   which many TLS libraries offer first by default) is asked again for a
   P-256 share (a HelloRetryRequest). That costs one round trip more, and
@@ -49,9 +53,9 @@ line printed once a minute when the counts have moved.
 that offers P-256 alone, or no hybrid, then cannot connect
 ("NoKxGroupsInCommon").
 
-- **The relays' counts are the ones to watch.** A device asks a director
-  only on its first connect and when every relay it keeps has failed,
-  and comes to the door only to enroll and when its certificate has run
+- **The relays' counts are the ones to watch.** A device is meant to ask a
+  director only on its first connect and when every relay it keeps has
+  failed, and comes to the door only to enroll and when its certificate has run
   out. Their counts cannot show when every device has moved.
 - **Every client counts, not only devices.** Anything else that
   connects to a relay on P-256 (a service with its own TLS library, a
@@ -71,15 +75,18 @@ In short:
 - **Each connect:** 1.2 KB and one datagram more each way, a few
   hundredths of a millisecond more of the relay's CPU, and no time a
   user would notice on a working link.
-- **Once connected:** nothing measurable. The packets are the same size,
-  the CPU a datagram is the same within the runs' spread, and a device's
-  session keeps 0.1 KB more at the relay.
+- **Once connected:** next to nothing. The packets are the same size, and
+  a device's session keeps 0.1 KB more at the relay. With 2,000 calls the
+  relay's CPU was the same (+0.4 % a datagram); in the voice test of one
+  core, full of devices talking, it was about 5 % higher
+  ([below](#running-calls)).
 - **When every device comes back at once,** the bulk is back about a
   second later.
 
 The figures below compare devices on P-256 with devices on the hybrid,
-against the same relay. Medians of the runs named; where a figure is
-only within the spread of its runs, it says so.
+against the same relay (for the location server, the build before on
+X25519 with the build after on the hybrid). Medians of the runs named;
+where a figure is only within the spread of its runs, it says so.
 
 ### Bytes on the wire
 
@@ -145,18 +152,22 @@ The relay's CPU for a device's handshake:
 | Where | P-256 | Hybrid | Difference |
 |---|---|---|---|
 | One Graviton4 core, 1,500 connects a second, with device certificates | 389 µs | 418 µs | +29 µs (+7.5 %) |
-| The same core at full load, connected in 10 s | 27,302 | 24,857 | −9 % |
 | Loopback, full handshake | 253 µs | 268 µs | +6 % |
 | Loopback, resumed | 216 µs | 225 µs | +4 % |
 | Idle devices, 10,000, session only | 131 µs | 148 µs | +13 % |
 | Idle devices, 10,000, with a waiting SUBSCRIBE | 164 µs | 177 µs | +8 % |
 
-One Graviton4 core takes about 2,570 connects a second with P-256 and
-about 2,390 with the hybrid.
+The Graviton4 row was measured on 16 December 2026 with a trial build,
+before the present copies of quinn and rustls, and not since. By
+calculation it comes to about 2,570 connects a second on one core with
+P-256 and 2,390 with the hybrid. Pushed beyond that, at 20,000 connects a
+second, the core took about 2,730 and 2,490 a second, 9 % fewer, and many
+handshakes ran past the device's 10 s.
 
 ### Memory
 
-What a connected device keeps at the relay, 10,000 idle devices:
+What a connected device keeps at the relay, 10,000 idle devices without
+certificates:
 
 | | P-256 | Hybrid | Difference |
 |---|---|---|---|
@@ -166,7 +177,10 @@ What a connected device keeps at the relay, 10,000 idle devices:
 The hybrid first cost 5.9 KB a device, kept for the session's life:
 buffers the larger handshake had filled. With our copies of quinn and
 rustls, which let them go after the handshake, it costs 0.09 KB
-([below](#what-was-changed-to-make-it-cheap)).
+([below](#what-was-changed-to-make-it-cheap)). Devices that show a
+certificate each keep more: 37.0 KB on P-256 and 38.7 KB on the hybrid
+with a waiting SUBSCRIBE, measured before the change to rustls and not
+since.
 
 ### A reconnect storm
 
@@ -210,10 +224,12 @@ connected devices, a relay on 4 cores, 3 runs:
 
 - **No traffic more:** a call opens no connection, and its packets are
   the same size.
-- **CPU within the noise.** The relay load test on one core, 1,000 to
-  4,000 devices, has shown 2 to 8 % more a datagram for hybrid sessions,
-  and 3 to 5 % in its latest runs. Runs of one case differ by 9 to 88 %,
-  so that is within their spread.
+- **CPU: none more here, about 5 % in another test.** In the voice test of
+  one core with 4,000 devices a datagram cost 4.39 µs on hybrid sessions and
+  4.18 µs on P-256 (18 December 2026, medians of 5 runs whose ranges do not
+  overlap). With 1,000 devices the runs of one kind differ more than the two
+  kinds do. The cause is not known. What rustls kept of the larger handshake
+  was suspected, but the difference stayed after the change that lets it go.
 
 ### The director
 
@@ -263,8 +279,9 @@ rustls kept for the connection's whole life:
 
 Our copies of quinn and rustls let them go
 ([vendor/README.md](../../../vendor/README.md)). They saved memory with
-P-256 too: a device on P-256 keeps 20 to 25 % less with the quinn
-changes, and 1.3 KB less again with the rustls change.
+the classical exchange too: a device keeps 20 to 25 % less with the quinn
+changes (measured with X25519), and on P-256 1.3 KB less again with the
+rustls change.
 
 ## How it was measured
 
@@ -274,13 +291,16 @@ changes, and 1.3 KB less again with the rustls change.
   carries over.
 - CPU a connect on AWS: a relay with one core on an r8g.xlarge
   (Graviton4), pinned, the load on an r8g.4xlarge.
-- P-256 and the hybrid alternated in every case, against the same relay
-  program, so that a change in the machine's load falls on both.
+- P-256 and the hybrid alternated in every case, against the same program
+  (but for the location server, as said above), so that a change in the
+  machine's load falls on both.
 - The tools, all in `tools/`:
   - `moqt-idle-load`: memory, CPU a connect, the storm, the calls;
-  - `device-handshake-bench`: bytes, connect time, loss with `tc netem`;
+  - `device-handshake-bench`: bytes, connect time, loss with `tc netem`,
+    CPU of a full and a resumed handshake on loopback;
   - `moqt-relay-load`: CPU a datagram;
   - `director-load`: the director;
   - `moqt-location-load`: the location server.
-- Each takes `--key-exchange` for what its devices or askers offer:
-  `p256` by default, as devices offer today, or `hybrid-or-p256`.
+- Each but `moqt-location-load` takes `--key-exchange` for what its
+  devices or askers offer: `p256` by default, as devices offer today, or
+  `hybrid-or-p256`.

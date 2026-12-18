@@ -5,8 +5,9 @@
 daphnis is work in progress, nowhere near a release. It follows
 `draft-ietf-moq-transport-18`, an IETF draft that still changes; its own
 options, files and wire extensions change without notice. Nothing has run in
-production. What is described in this handbook is built, tested and, where
-figures are given, measured, as of the commit it is in.
+production. What this handbook describes is built and tested as of the commit
+it is in. Figures are from November and December 2026; those on AWS are from
+before the latest changes to the memory a connection takes.
 
 ## Not built
 
@@ -17,19 +18,20 @@ figures are given, measured, as of the commit it is in.
 - **A server in a call that moves** is not followed without a gap: its track
   from the new relay is taken a few milliseconds after the old one ends. A
   server in a call at a draining relay is not moved; its call ends with the
-  relay.
+  relay. The same when the server's own relay dies: its calls are lost, unless
+  the server connects again and publishes anew.
 - **Directors** send devices only where they ask; they do not yet move
   devices that are already connected to a better relay.
-- **A hard limit of calls per core.** A relay has a soft limit of sessions,
-  which sends new ones elsewhere; it does not refuse a call when its core is
-  near full.
+- **A hard limit of calls per core.** A relay can be given a soft limit of
+  sessions, which sends new ones elsewhere; it does not refuse a call when its
+  core is near full.
 - **A spare issuer** trusted in advance, for the case of a stolen issuer key.
 - **Permissions for one device to reach another directly**, and a role for
   operators who command relays.
 - **Of MoQT:** priorities, delivery timeouts, authorization tokens,
   REQUEST_UPDATE, TRACK_STATUS, joining fetches; see
   [What daphnis adds](../building/extensions.md#what-of-the-draft-is-not-handled).
-- **QUIC Retry**, against floods from forged addresses.
+- **QUIC Retry**, against floods from forged addresses (see the gap below).
 - **The call server's side.** A call server that uses this network is a
   separate project, [telesto](https://github.com/emblaze182/telesto).
 
@@ -48,13 +50,28 @@ figures are given, measured, as of the commit it is in.
 - **30,000 devices subscribing at the same moment** make the relay drop
   some datagrams at its socket, 640 to 11,400 in five runs, which QUIC sends
   again; no device is lost, with the 8 MB receive buffer.
-- **Two rare faults of the chaos test** stay open (see
+- **A flood of silent handshakes keeps new devices out.** About 100 a second
+  fill the places of one core while they last; connected devices and their
+  calls go on ([Security](security.md#where-the-protection-ends)).
+- **A stolen device key can be used to renew** until the name is blocked, and a
+  call server's or director's session is held to no list of names at a relay
+  ([Security](security.md#where-the-protection-ends)).
+- **An inventory file the issuer may not open counts as empty,** without an
+  alert: servers are then renewed as their last certificate said.
+- **A relay does not say when it cannot reach a location server.** Its devices
+  are then not found from elsewhere; the location server's figures show it
+  ([Common problems](../running/relay/operations.md#common-problems)).
+- **One stall not explained.** In one of the AWS runs of 10 minutes, with
+  150,000 devices and 300 calls on one core, about 2 s passed in which 50,353
+  datagrams were dropped.
+- **Two faults of the chaos test** stay open (see
   [Quality](quality.md#chaos-over-the-whole-network)).
 
 ## Not measured
 
 - The issuer's door under load.
-- Storms of hundreds of thousands of connects a second.
+- Storms above a few thousand connects a second on a core, or over many
+  servers at once.
 - CPU on AWS since the latest changes to the QUIC and TLS copies (memory and
   CPU are measured on one machine only since then).
 - Real devices on real mobile networks at scale.
@@ -64,9 +81,9 @@ figures are given, measured, as of the commit it is in.
 - **The draft changes.** MoQT is not a standard yet. Each new draft changes
   the wire format; the code keeps it in one crate, but every device and
   server must move with it.
-- **Changed libraries.** Three libraries are used as changed copies and must
-  be taken anew with each upstream release until the changes are upstream or
-  no longer needed.
+- **Changed libraries.** Three libraries are used as changed copies. New
+  upstream releases have to be taken by hand until the changes are upstream
+  or no longer needed; the lint run says when an advisory covers a copy.
 - **One issuer key.** Its theft is the worst case until a spare exists.
 - **Relays see the traffic** they carry: encryption is per hop.
 - **Figures from simulation.** Every figure in this handbook comes from

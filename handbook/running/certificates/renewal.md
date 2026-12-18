@@ -7,9 +7,9 @@ anyone's help. Nothing needs to reach the issuer's door for it.
 
 ## How it works
 
-1. A device or server makes a new key and publishes its request on the
-   track `cert-request` of its own namespace, then waits for the answer
-   on `cert`:
+1. A device or server makes a new key, subscribes to the track `cert` of
+   its own namespace, where the answer will come, and publishes its
+   request on `cert-request`:
    - a device in its own name, when its software decides;
    - a server on `.relay/<role>/<name>`, once a third of its
      certificate's life has passed.
@@ -19,10 +19,13 @@ anyone's help. Nothing needs to reach the issuer's door for it.
    namespace it came in.
 2. The request goes up to the core relay.
 3. The issuer, connected to every core relay, watches for requests and
-   answers each with a new certificate for the new key. It answers only
-   when the current certificate is its own and still valid, names the
-   same device or server as the request, the signature holds, the time is
-   within 10 minutes of its own clock, and the key is new.
+   answers each. It gives a certificate for the new key only when the
+   current certificate is its own and still valid, names the same device
+   or server as the request and is not blocked, the signature holds, the
+   time is within 10 minutes of its own clock, and the key is new; at most
+   once a minute through one relay, and not through a second relay within
+   ten minutes, which raises a clone alert. Otherwise it answers with the
+   reason.
 4. The device or server writes it and takes it at once. A server first
    checks that the answer is from the issuer, names it as its current
    certificate does and fits its new key; a wrong answer leaves its files
@@ -67,7 +70,7 @@ cores tells the issuer how many it has, and the issuer watches each core.
 | `location-server` | `--renew SECONDS --renew-at ADDRESS --renew-name NAME`, through a core relay |
 | `director` | `--renew SECONDS --renew-at ADDRESS --renew-name NAME`, through a core relay |
 
-`SECONDS` is how soon a failed try is retried. Both write the new
+`SECONDS` is how soon a failed try is retried. All three write the new
 certificate into their `--cert` and `--key` files.
 
 ## The deployment automation

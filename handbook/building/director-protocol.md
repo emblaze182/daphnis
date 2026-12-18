@@ -39,7 +39,9 @@ An answer:
 }
 ```
 
-- `valid_for`: seconds the asker keeps the answer before asking again.
+- `valid_for`: how many seconds the asker may use the answer without asking
+  again. A device is meant to ask again only when every relay it keeps has
+  failed.
 - `first`, `second`, `third`: the relays to try, in that order, each present
   only if chosen. An asker may race them and keep the fastest.
 - `failover`: up to two relays of other regions, for when none of the three
@@ -51,8 +53,8 @@ An answer:
 
 A place has `name` (the certificate the asker must find there), `address`
 (IPv4), `address6` (IPv6) or both, and `core` on a relay server of several
-cores. A reader takes no place without a name or an address, nor an address
-of the wrong family.
+cores. Our reader refuses the whole answer if one of its places has no name,
+no address, or an address of the wrong family.
 
 **Refusals** close the connection with an application error code:
 
@@ -68,7 +70,9 @@ refused before the handshake.
 
 ## Relays report
 
-Each core of a core relay, and each relay that carries relays below, connects
+A relay reports if it is given directors to report to (`--director` or
+`--directors`, with `--region` and `--announce`); one that takes its links up
+from the directors (`--upstream directors`) does not. Each core of it connects
 to every director with MoQT (`moqt-18`) on the director's port, with its
 server certificate, and publishes two tracks. The director takes them only
 from certificates of the roles `core-relay` and `relay`, under the name in

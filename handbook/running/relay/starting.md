@@ -49,7 +49,8 @@ moqt-relay --network relay-net --name c1 \
 - `--name c1` with `--device-issuer`: its certificate must name it
   `c1.core-relay.relay-net`.
 - `--location-server` is where it pushes its devices. Give several,
-  separated by commas, to push to each.
+  separated by commas, to push to each; they must all show the one name
+  given ([Location servers](relay-options.md#location-servers-core-relay)).
 - `--lookup` lets it find a device elsewhere: a subscription nobody here
   serves is looked up, and a device found at core relay `c2` is reached
   over a link to `c2`, at the address `--peer` gives. A track a server
@@ -79,9 +80,11 @@ moqt-relay --network relay-net --name l1 \
 ```
 
 Each `--upstream` is one link. `@LOCAL` sends it from that local
-address, as for a second provider. A link to another relay above makes
-the relay dual-homed. The first link carries everything; the others
-stand by. See [Relay options](relay-options.md#links-up).
+address, as for a second provider. Where certificates are checked, all
+links given this way go to the one relay `--upstream-name` names; for
+links to different relays above, take them from the directors
+(`--upstream directors`). The first link up carries everything; the
+others stand by. See [Relay options](relay-options.md#links-up).
 
 ## Several cores
 
@@ -99,7 +102,10 @@ left for the kernel's network work.
   meant for several cores and give them all to one; a relay on one core
   keeps it.
 - A device reaches the devices on its own core directly. Others are
-  reached over a link to their core, as to a peer.
+  reached over a link to their core, as to a peer, on a relay that looks
+  devices up (`--lookup` and `--name`, with its devices pushed to the
+  location servers). Without that, a device reaches only those on its own
+  core.
 - Each core pushes its own devices to the location servers.
 - Not yet with more than one core: `--upstream` and `--discovery`. A
   relay below runs on one core.

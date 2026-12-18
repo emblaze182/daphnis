@@ -1,12 +1,12 @@
 # What daphnis is for
 
-daphnis is a network of relays that keeps devices reachable. A device
-connects out to the nearest relay, once, and from then on any server can reach
-it, it can reach any server, its calls carry voice in real time, and its
-software is updated, all over that one connection. Every device and server
-proves who it is with a certificate on every connection. It is written from
-scratch in Rust on QUIC and MoQT (Media over QUIC Transport), and measured at
-a million devices on one server.
+daphnis is a network of relays that keeps devices reachable. A device connects
+out to the nearest relay, once, and from then on any server can reach it, it can
+reach any server, its calls carry voice in real time, and its software is
+updated, all over that one connection. With certificate checks turned on, every
+device and server proves who it is on every connection. It is written from
+scratch in Rust on QUIC and MoQT (Media over QUIC Transport), and measured at a
+million devices on one server.
 
 ## The problem
 
@@ -37,9 +37,10 @@ A network that serves devices in the field has to do all of this at once:
   keeps it alive cheaply. QUIC carries signals, voice and downloads side by
   side, and follows the device when its address changes.
 - **Publish and subscribe.** A device publishes under its own name and
-  subscribes to what it needs. A server that wants a device subscribes to its
-  name, even before it is online; the subscription waiting at the relay is
-  the device's registration, and cannot go stale.
+  subscribes to what it needs. It keeps a subscription waiting at the relay
+  for whatever is sent to it: that is its registration, and it ends with the
+  connection. A server publishes there to reach the device, or subscribes to
+  what the device publishes, even before it is online.
 - **Relays find each other's devices.** Core relays tell location servers
   which devices they have; whoever asks for a device is led to its relay.
   Location servers keep everything in memory and are filled again from the
@@ -47,15 +48,16 @@ A network that serves devices in the field has to do all of this at once:
 - **Directors send devices to the right relay,** by round trips measured from
   each network, and away from busy or draining relays.
 - **Make before break.** A device's call moving to another relay, a relay
-  hopping to a better uplink, a certificate being renewed, a relay being
-  taken down: the new path runs before the old one closes, and no voice is
-  lost. A server in a call does not move this way yet.
+  hopping to a better uplink, a certificate being renewed, a relay being taken
+  down: the new path runs before the old one closes, and no voice is lost as
+  long as the relay that takes over has room. A server in a call does not move
+  this way yet.
 - **Certificates that live days, not years.** Every device and server renews
   its certificate over the network itself, with a new key each time. A
   blocked device is renewed no more, and its certificate ends by itself: no
   revocation lists.
-- **Cheap refusals.** A relay refuses what it cannot finish before it does any
-  cryptography for it, so a storm costs it little.
+- **Cheap refusals.** A relay refuses what it cannot finish before the costly
+  part of a handshake, so a storm costs it little.
 
 ## What it is made of
 
@@ -114,10 +116,11 @@ Measured with the project's own load tools ([Capacity](capacity.md)):
   devices, each with its own checked certificate, plus a thousand calls, on
   about four of its fifteen relay cores and half its memory.
 - **One core, 4,000 voices:** one relay core forwards voice for about 4,000
-  devices talking at once.
+  devices talking at once, on loopback on an Apple M4 Max. A core of the AWS
+  servers measured needs two to three times the CPU for the same.
 - **A million devices in a location server:** 130 to 165 bytes each; one is
-  found in 63 to 72 ns, and one server answers about 460,000 lookups a second
-  over the network.
+  found in 63 to 72 ns, and one server answers about 460,000 lookups a second,
+  64 of them waiting at once, on loopback.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut
   no device and lost no voice up to 600 calls.
 

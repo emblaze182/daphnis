@@ -36,7 +36,7 @@ count.
 What idle devices cost: each holds a connection, keeps alive, and with
 `--subscribe 1` a waiting subscription. Measures memory a device, idle CPU,
 connects a second and their CPU, and how long it takes to reach a device each
-way; with `--drain 1` a drain.
+way; with `--drain` a drain instead.
 
 | Option | Default | |
 |---|---|---|
@@ -46,7 +46,7 @@ way; with `--drain 1` a drain.
 | `--concurrency` | 8 | Connects at once |
 | `--reach` | 1000 | Devices reached each way |
 | `--auth` | 0 | 1: every device with its own certificate |
-| `--drain` | 0 | 1: drain the relay at the end |
+| `--drain` | 0 | Drain at this many devices a second and measure the relay's CPU, instead of reaching devices; 0: no drain |
 | `--key-exchange` | `p256` | |
 
 `RESULT`: `connect_per_s`, `connect_cpu_us`, `relay_kb_per_device`,
@@ -61,7 +61,7 @@ Two more parts, for real servers:
   device fleets, then a drain or a fault (`--mean`: `drain`, `kill-a`,
   `kill-b`, `kill-location`, `both-down`, `nat-reboot`, `silent-b`,
   `cut-cores`), with calls that must move. Prints a timeline of voice lost a
-  second and each call leg's gap.
+  second, and the gap of each call leg that lost voice or did not move.
 
 ## moqt-location-load
 

@@ -1,8 +1,9 @@
 # Why it is built this way
 
 Each decision below says what was chosen, why, and what was turned down. The
-figures come from the project's own measurements; where a figure is from an
-earlier version of the code, it is said.
+figures come from the project's own measurements. Those from AWS, and those on
+certificates, are from November and December 2026, before the latest changes
+to the memory a connection takes; [Capacity](capacity.md) has the dates.
 
 ## The device connects out, once, over QUIC
 
@@ -11,8 +12,8 @@ signals, its voice and its downloads all travel on it.
 
 **Why.**
 - A device behind NAT, on a mobile line or on a network nobody controls can
-  always connect out; nothing can reliably connect in. One connection kept
-  alive is the whole of what a device needs from its network.
+  connect out wherever UDP is let through; nothing can reliably connect in. One
+  connection kept alive is the whole of what a device needs from its network.
 - QUIC carries independent streams, so a packet lost on one does not hold up
   the others, and datagrams, so voice never waits for a lost packet to be
   sent again.
@@ -20,8 +21,8 @@ signals, its voice and its downloads all travel on it.
   the connection is up, the device can be called and can talk.
 - QUIC survives a change of address (a new mobile cell, a NAT that restarts)
   without a new handshake.
-- A server can refuse a QUIC connection before doing any cryptography for it,
-  which is what keeps storms cheap.
+- A server can refuse a QUIC connection before the costly part of its
+  handshake, which is what keeps storms cheap.
 
 **Turned down.**
 - The classic way of calling devices: a signalling protocol whose devices
@@ -34,12 +35,14 @@ signals, its voice and its downloads all travel on it.
 
 **Chosen.** Everything is publish and subscribe, as Media over QUIC Transport
 (MoQT) defines it. A device publishes under its own name and subscribes to
-what it needs. A server that wants a device subscribes to its name, even
-before the device is online.
+what it needs. A device holds a waiting subscription to its own incoming
+track; a server that wants it publishes there, or subscribes to what the
+device publishes, even before the device is online.
 
 **Why.**
-- A waiting subscription is a registration that cannot go stale: it exists
-  as long as the connection does.
+- A waiting subscription is a registration that needs no renewal: it exists
+  as long as the connection does. Of a device that vanishes without a word,
+  that is until the connection's idle time is up.
 - Relays can be chained: a relay below forwards what is asked of it to the
   relay above, and many subscribers to one track cost one subscription
   upstream.
@@ -49,44 +52,51 @@ before the device is online.
 - It is an open IETF draft, so devices and servers can be written by anyone.
 
 **Pinned to one draft, written from it.** The code follows
-`draft-ietf-moq-transport-18` exactly and is the project's own: the wire
-format in one crate, with no I/O, so a new draft changes one place. Where the
-draft leaves room, the project adds a few extensions in the number ranges the
-draft keeps free ([What daphnis adds](../building/extensions.md)). Outside
-code for MoQT was not taken, so that nothing outside can change or break the
-heart of the network.
+`draft-ietf-moq-transport-18` for what it uses, and is the project's own; what
+it leaves out is
+[listed](../building/extensions.md#what-of-the-draft-is-not-handled). The wire
+format is one crate, with no I/O, so most of what a new draft changes is in one
+place. Where the draft leaves room, the project adds a few extensions in the
+number ranges the draft keeps free ([What daphnis
+adds](../building/extensions.md)). Outside code for MoQT was not taken, so that
+nothing outside can change or break the heart of the network.
 
 ## Rust, from scratch
 
 **Chosen.** Every part is new code in Rust. Outside libraries are used for
 QUIC (quinn), TLS (rustls), cryptography and the like, chosen with care and
-checked for known flaws on every build.
+checked for known flaws by the lint run.
 
 **Why.** The aims were a small program, little CPU per call, faults that stay
 where they happen, and parsers that cannot be made to misbehave by what they
 read. Rust gives memory safety without a garbage collector, so the relay's
 cost per packet is predictable. The code that is not safe Rust is small and
-kept apart; everything that reads from the network is fuzzed.
+kept apart, and the main readers of what comes from the network are fuzzed
+([which](quality.md#fuzzing)).
 
 ## No database anywhere
 
 **Chosen.** Where every device is lives in memory, in location servers that
 hold nothing else. Every location server of a region holds every device. A
-copy is made by subscribing to the relays, not by replicating another server.
+copy is made by the relays, each of which pushes its devices to every location
+server, not by replicating another server.
 
 **Why.**
 - Device locations change all the time. A database with disks, replication
   and locking breaks under that churn long before it runs out of space.
 - In memory the whole table is small: 130 to 165 bytes a device, about
   150 MB for a million.
-- A location server that starts empty is full again within a fraction of a
-  second, from the relays' snapshots (0.15 to 0.19 s for a million devices). So
+- A location server that starts empty is filled again from the relays'
+  snapshots: a million devices in 0.15 to 0.19 s once the relays have
+  connected again, which takes seconds (about 11 s in one test). So
   there is no primary, no consensus and no recovery: a broken copy is thrown
   away and started again.
 
 **Turned down.** A database of any kind; every core relay holding the whole
 table (every relay would pay for every device); a home relay for each device
-chosen by hash (one more hop on every call, and a single place to lose).
+chosen by hash (the table is better kept apart from the relays that carry the
+connections, and whole, so a region cut off from others still finds all its
+devices).
 
 ## Which session is newer: the device's clock
 
@@ -104,25 +114,30 @@ name for ever. A device without a clock gets one from the relay's SETUP.
 **Chosen.** A device asks a director where to connect. Directors hear every
 relay's load and its round-trip times to the networks its devices come from,
 and name the relay with the shortest measured round trip from the asker's
-network, unless it is busy, taken in turn among near-equals. The answer holds
-for an hour and names failover relays in other regions.
+network, unless it is busy, taken in turn among near-equals. For a network no
+relay has measured yet, the configured order of the regions and the load
+decide, and the device's race between the relays named brings the first
+measurement. The answer holds for an hour and names failover relays in other
+regions.
 
 **Why.**
 - Measured round trips are the truth about the path; an IP location database
-  is a guess, and needs a licence.
+  would estimate what is measured here. It may be added later, for networks no
+  relay has seen.
 - DNS sees the resolver, not the device, and its answers are cached for
   minutes to days. DNS is used only to find the directors themselves.
-- Directors keep no state but what relays tell them, and need no sync among
-  themselves: each hears every relay and forgets one silent for 15 s.
+- Directors keep no state but what relays tell them, and share none of it:
+  each hears every relay and forgets one silent for 15 s. A new director only
+  makes itself known to a running one.
 - Because an answer holds for an hour and carries failover relays, a storm
   after an outage goes to the relays and not to the directors.
 
 ## Certificates that live a short time, instead of revocation
 
-**Chosen.** Every device and server has a certificate: a device's lives 30
-days, a server's 7 (a site's relay 30). It is renewed over the network before
-it ends, with a new key each time. A blocked device is simply renewed no
-more.
+**Chosen.** Every device and server has a certificate: a device's lives 30 days,
+a server's 7 (a site's relay and the enrollment door 30). It is renewed over the
+network before it ends, with a new key each time. A blocked device is simply
+renewed no more.
 
 **Why.**
 - A certificate that is not renewed ends by itself. There is no revocation
@@ -130,8 +145,8 @@ more.
 - Any relay can check any device with nothing but the issuer's certificate:
   no call to a central service, so a site cut off from the rest still admits
   its devices.
-- Renewal runs over the connection the device already has; nothing else
-  needs to reach the issuer.
+- Renewal runs over the connection the device already has; for that, nothing
+  needs to reach the issuer directly. First enrollment does.
 
 **Turned down.** Shared secrets with a key service (a central verifier on
 every connect, and a master key to lose); tokens (more to operate);
@@ -142,15 +157,18 @@ are a third cheaper.
 ## One relay per CPU core, all on one port
 
 **Chosen.** A relay server runs an independent relay on each core. The kernel
-hands each packet to its core by one byte of the QUIC connection ID, which the
-client chose. The cores share nothing on the path of a packet; they share
-only the register of verified devices, touched when a device connects or
-leaves. One core is left to the kernel's network work.
+hands each packet to its core by one byte of the QUIC connection ID: the
+client's choice at first, then the ID the core gave out. The cores share nothing
+on the path of a packet; they share only the register of verified devices,
+touched when a device connects or leaves. One core is left to the kernel's
+network work.
 
 **Why.** Nothing shared means no locks, and a cost per packet that rises only
 by a third from one busy core to sixteen (9.3 µs a datagram on one core of a
-Graviton4 server, 12.6 µs with all sixteen busy). Leaving one core to the kernel saves about a
-quarter per datagram. A fault on one core stops only that core.
+Graviton4 server, 12.6 µs with all sixteen busy). Leaving one core to the
+kernel saved about a quarter per datagram on a server of four cores; on
+sixteen, each about half busy, it made no difference. A fault on one core
+stops only that core, if the relay has somewhere to send the others' devices.
 
 **Turned down.** A port per core (more to open and configure); one shared
 table of tracks (locks, and the linear scaling lost); choosing the core by the
@@ -161,25 +179,29 @@ thread).
 ## Limits before the handshake
 
 **Chosen.** A relay counts the handshakes it has in progress and refuses new
-connections beyond a limit (1,024 a core) before doing any cryptography for
-them. A handshake not done in 10 s is dropped.
+connections beyond a limit (1,024 a core) before the costly part, the key
+exchange and the certificates. A handshake not done in 10 s is dropped.
 
-**Why.** Refusing costs a few microseconds; a handshake costs hundreds. In a
-storm a relay that takes everything spends its CPU on handshakes that the
-devices have already given up on. With the limit it finishes what it takes:
-150,000 devices were back on one core in less than half the time. The limit
-counts handshakes in progress, so it follows what the core really finishes on
-any server. A limit per second also exists, off by default.
+**Why.** Refusing costs next to nothing; a handshake costs hundreds of
+microseconds. In a storm a relay that takes everything spends its CPU on
+handshakes that the devices have already given up on. With the limit it finishes
+what it takes: 150,000 devices were back on one core in half the time or less.
+The limit counts handshakes in progress, so it follows what the core really
+finishes on any server. A limit per second also exists, off by default.
 
-## Make before break, everywhere
+## Make before break
 
 **Chosen.** Whenever a session or link changes (a device moving to another
 relay, a relay hopping to a better uplink, a certificate being renewed, a
 relay draining), the new one is opened and running before the old one is
 closed.
 
-**Why.** A running call is never cut by anything the network does on purpose.
-Measured: no voice lost and none heard twice when calls move.
+**Why.** A device's running call is moved, not cut, when its relay drains or a
+certificate is renewed. Measured: no voice lost, and none heard twice, with up
+to 600 calls moving from a relay of two cores. The exceptions: a call server
+at a draining relay is not moved yet, a device that does not say it can move
+is ended when it connects again, and a call that is still running four hours
+after the certificate it was opened with has ended is cut.
 
 ## Draining at a pace
 
@@ -189,8 +211,10 @@ move too.
 
 **Why.** Sending every device away at once makes a storm at the next relay.
 Cutting devices after a fixed short time lost up to half the voice of running
-calls. At a pace nothing is lost; the price is time (about 260 s for 150,000
-devices on two cores), which the system that stops relays must allow.
+calls. At this pace no voice was lost with up to 600 calls; with 1,000, the
+relay that took them had no CPU left, and 7 % was. The price is time (about
+260 s for 150,000 devices on two cores), which the system that stops relays
+must allow.
 
 **What a call is.** A device "in a call" is one whose voice flowed in the last
 3 s. A track that merely has a listener does not count, or a device that is
@@ -223,36 +247,39 @@ alone from clients that do not offer the hybrid yet. Each server counts its
 handshakes of each kind; P-256 alone is turned off by configuration once
 nobody uses it.
 
-**Why.** Recorded traffic cannot be decrypted later by a quantum computer. The
-hybrid stays safe if a flaw is found in the new algorithm, because P-256 still
-protects it. The counts say when the old kind can go. The cost is measured:
-[Post-quantum key exchange](../running/relay/post-quantum.md).
+**Why.** Traffic recorded on a hybrid connection cannot be decrypted later by a
+quantum computer. The hybrid stays safe if a flaw is found in the new algorithm,
+because P-256 still protects it. The counts say when the old kind can go. The
+cost is measured: [Post-quantum key exchange](../running/relay/post-quantum.md).
 
 **Turned down.** ML-KEM alone: no safety net if it proves weak.
 
 ## Own copies of the QUIC and TLS libraries
 
 **Chosen.** Three libraries are used as copies with changes:
-- `quinn-proto` with a fix that is upstream but in no release yet;
+- `quinn-proto` with a fix that is upstream but in no release yet, and a
+  small change that lets rustls check a handshake more strictly;
 - `quinn` and `rustls` with changes of the project's own, which shrink what
   they keep for each connection.
 
 **Why.** The upstream fix saves about a fifth of the CPU of a connect. The
 changes in these copies, with others in the relay itself, halved the memory a
 device costs the relay: from 61 KB to 33 KB a device with a waiting
-subscription, on loopback. A copy is taken anew from each upstream release,
-and its changes measured before and after again. See
+subscription, on loopback. A new upstream release is taken by hand, with the
+changes carried over and measured before and after again. See
 [vendor/README.md](../../vendor/README.md).
 
 ## Tested and measured, not argued
 
-**Chosen.** Every change comes with a test that fails before it, the whole
-suite, randomised fault runs over the whole network, and its figures before
-and after. A second AI model reviews each change, and every finding is
+**Chosen.** A change comes with a test that fails before it and the whole
+suite, with randomised fault runs over a whole network in it, and one that
+touches a path under load with its figures before and after. Since 17 December
+2026 a second AI model reads each change to the code, and every finding is
 checked.
 
 **Why.** No published work covers MoQT at this scale for this use, so the
 project's own measurements are the evidence. Measuring also corrects the
 project itself: a storm that seemed to collapse a relay turned out to be the
-test's simulated devices behaving unlike real ones, and the test was fixed.
+test's simulated devices behaving unlike real ones. The test was fixed, and
+then the relay got its limit of handshakes in progress, which halved the time.
 See [Quality](quality.md).

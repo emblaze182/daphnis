@@ -8,7 +8,7 @@ need not be installed. `./run` alone lists every command with what it does.
 | Service | Network | Project folder | Used for |
 |---|---|---|---|
 | `dev` | none | read-only | build, test, lint, load tests, `./run shell` |
-| `net` | yes | read-only | `./run fetch`: crates and the advisory database |
+| `net` | yes | read-only | `./run fetch`: crates, the published ones the copies in `vendor/` stand for, and the advisory database |
 | `edit` | none | writable | `./run fmt`, the one command that changes the project |
 | `fuzz` | none | read-only | fuzzing, with its own image and nightly compiler |
 | `fuzz-net` | yes | read-only | the fuzz crate's dependencies |
@@ -32,7 +32,8 @@ need not be installed. `./run` alone lists every command with what it does.
 ```
 ./run fmt     format the code
 ./run lint    formatting, clippy with every warning an error, the
-              dependency checks, and that the fuzz targets build
+              dependency checks, the copies in vendor/ included, and that
+              the fuzz targets build
 ./run test    every saved test
 ./run check   lint, then test
 ```
@@ -56,7 +57,7 @@ ignored by default. In `./run shell`:
 | `CHAOS_SEED` | Replays a run's faults in the same order, though not its timing; a failing run prints its seed |
 | `CHAOS_STEPS` | Faults in a run |
 | `CHAOS_RELAY_CORES` | Cores per core relay; by default 1 to 3 from the seed |
-| `CHAOS_TRACE` | Prints every step |
+| `CHAOS_TRACE` | Adds to each step, which is always printed, which local relays have a relay above, and labels each failed fetch with its relay and step |
 
 ## Fuzzing
 
@@ -86,7 +87,7 @@ print what it gave; repeat them yourself before comparing.
 | `director-test` | What relays' reports and answers cost a director |
 | `device-auth-test` | Relay CPU per handshake with and without device certificates |
 | `moqt-drain-test` | A drain between two core relays with calls that move |
-| `discovery-test` | Local discovery on a dummy interface, IPv4 and IPv6 |
+| `discovery-test` | Local discovery over IPv6, on a dummy interface; IPv4 is in `./run test` |
 | `buffer-test`, `idle-cost` | Bare QUIC: UDP buffers, cores and sockets, idle cost |
 | `moqt-profile`, `device-cert-profile` | Where the relay spends its time, with perf |
 

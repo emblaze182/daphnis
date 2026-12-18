@@ -7,8 +7,9 @@ and tracks, and a few protocols beside MoQT on the same port. This page lists
 every one of them. A client that uses none of them still talks to a relay as
 the draft says; what each one is for says when a client needs it.
 
-All numbers of our own are in the ranges the draft leaves to extensions: SETUP
-options and parameters 0x3F00 and up, and namespaces that start with a dot.
+Our SETUP options and parameters are numbered 0x3F00 and up. Our namespaces
+start with a dot, but for the location feed's, `relay/<name>`
+([Location protocol](location-protocol.md)).
 
 ## SETUP options
 
@@ -18,11 +19,11 @@ carries bytes. A peer that does not know an option ignores it.
 | Option | Type | Sent by | Meaning |
 |---|---|---|---|
 | `0x3F01` device | bytes | a device | Its name, such as `xx/acme/site1/d7`. Where the relay checks certificates the name comes from the certificate, and this option, if given, must be the same |
-| `0x3F02` connect count | number | a device; a relay below | The sender's clock in milliseconds since 1970 when it connects, and at least one more than the last count it sent. Of two sessions of one device or relay, the higher count is the newer, everywhere in the network. Required of a device and of a relay below. A count more than `--count-ahead` (600 s) ahead of the relay's clock is refused |
+| `0x3F02` connect count | number | a device; a relay below; a relay or location server renewing its certificate | The sender's clock in milliseconds since 1970 when it connects, and at least one more than the last count it sent. Of two sessions of one device or relay, the higher count is the newer, everywhere in the network. Required of each of them. A count more than `--count-ahead` (600 s) ahead of the relay's clock is refused |
 | `0x3F05` relay | bytes | a relay below, linking up | Its name. The relay above enters it in its location feed as "this relay is below me", so devices below it are found through it |
 | `0x3F07` peer | bytes | a core relay, linking to another | Its name. Marks the session as a peer link, which carries what one core relay fetches from another for its own subscribers |
 | `0x3F08` wants REACH | number, 1 | a relay below; any session that wants it | Asks the relay for [REACH](#reach-0x3f10) messages |
-| `0x3F0A` move | number, 1 | a device | This session moves the device make before break: it takes over what the older session publishes, and the older session is ended once it carries no call. Without it a new session ends the older one at once, as after a crash |
+| `0x3F0A` move | number, 1 | a device | This session moves the device make before break: what it publishes again moves over from the older session, which is ended once it carries no call. Without it a new session ends the older one at once, as after a crash. Both hold at one relay server; a session at another relay is the device's to close |
 | `0x3F0C` cores | number | a relay | How many cores the relay runs, all behind one port. Absent: one. A server that needs every core connects to each by naming it (see [Cores](#reaching-a-given-core)) |
 | `0x3F0E` time | number | a relay | Its clock, Unix milliseconds, sent only while its clock is synchronised (Linux only). A device without a clock of its own sets it from this, so its next connect count is right. The relay sends it before it checks the device's count, so a device it refuses has the time already |
 
@@ -118,11 +119,12 @@ that does not care leaves it random.
 - A server's certificate names it `NAME.ROLE.NETWORK`, such as
   `l3.relay.relay-net`. The roles are `core-relay`, `relay`,
   `location-server`, `call-server`, `director`, `enroll` and `provisioner`.
-  Any other name is a device's.
+  A name that does not end in the network's name is a device's; one that does
+  but is no such server name is nobody's.
 - A relay below carries in its certificate what it may serve, as URIs:
   `<network>-serves:PATTERN` (devices it may have),
   `<network>-hears:PATTERN` (what its devices may subscribe to above) and
-  `<network>-relays:NAME` (relays it may have below it). See
+  `<network>-relays:PATTERN` (relays it may have below it). See
   [Files](../running/relay/files.md).
 
 ## What of the draft is not handled
@@ -131,7 +133,13 @@ that does not care leaves it random.
 - Delivery timeouts (`0x02`, `0x06`) are ignored.
 - Authorization tokens are kept as bytes and not read; identity comes from
   the certificate.
-- REQUEST_UPDATE and TRACK_STATUS are refused with NOT_SUPPORTED.
+- TRACK_STATUS is refused with NOT_SUPPORTED. So is REQUEST_UPDATE, and the
+  request it was sent on ends with it (PUBLISH_DONE UPDATE_FAILED for a
+  subscription): do not send one, ask anew.
+- A track has one publisher: a second PUBLISH of it is refused with
+  NOT_SUPPORTED.
+- A track with a property the relay would have to understand (0x4000 to
+  0x7FFF) is refused: it understands none.
 - FETCH is standalone and ascending only; a joining FETCH is refused.
 - A SUBSCRIBE with an AbsoluteRange filter is refused; every other filter
   means "from now".

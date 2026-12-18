@@ -19,8 +19,10 @@ by `/`:
 
 ## The rules file
 
-`--rules FILE` decides what devices may publish and subscribe beyond
-their own name. One rule per line: who, what, where.
+`--rules FILE` decides what devices may publish and subscribe beyond their own
+name. It needs `--device-issuer` to take effect: a relay that checks no
+certificates holds nobody to it, and does not say so. One rule per line: who,
+what, where.
 
 ```text
 # who                 what        where

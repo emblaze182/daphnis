@@ -41,8 +41,8 @@ director --network relay-net \
 | `--factory FILE` | required | The factory CA's certificate: askers with a birth certificate |
 | `--plan FILE` | required | The region order and the enrollment service |
 | `--announce ADDRESS` | required | An address askers and relays are to reach this director at, IPv4 or IPv6, with the port. Repeat for both |
-| `--join ADDRESS` | | An active director's address, for a new director: see [Adding a director](#adding-a-director) |
-| `--reload SECONDS` | `10` | How often the plan file is read again when it has changed |
+| `--join ADDRESS` | | An active director's address, for a new director; repeat for more: see [Adding a director](#adding-a-director) |
+| `--reload SECONDS` | `10` | How often the plan file and the `--cert` file are checked for a change |
 | `--per-address N` | `60` | New connections a minute from one address; more are refused before the handshake |
 | `--per-second N` | `1000` | New connections a second in all; more are refused before the handshake |
 | `--key-exchange NAME` | `hybrid-or-p256` | The key exchanges it takes, as the relay does ([Key exchange](relay-options.md#key-exchange)): `hybrid-or-p256`, `hybrid` or `p256` |
@@ -59,26 +59,28 @@ director --network relay-net \
 | `--enroll-name NAME` | | The name in the enrollment service's certificate |
 | `--name NAME` | | The director's own name, as in `d1.director.relay-net` |
 
-Its certificate is renewed like every server's (see
-[Certificate renewal](../certificates/renewal.md)): a `--cert` file
-written anew is taken while it runs (write the key first), and with
-`--renew` it renews itself on `.relay/director/<name>` through a core
-relay where the issuer service watches `.relay`. Each asker's
-connection lasts one answer, so none outlives a certificate.
+Its certificate is renewed like every server's (see [Certificate
+renewal](../certificates/renewal.md)): a `--cert` file written anew is
+taken while it runs (write the key first), and with `--renew` it renews
+itself on `.relay/director/<name>` through a core relay where the issuer
+service watches `.relay`. Each asker's connection lasts one answer. A
+relay's reporting connection lasts until either side ends it: its
+certificate is checked when it connects, and the connection is not ended
+when the certificate does.
 
 It prints `director listening on ADDRESS`, its name and announced
-addresses, one line about the plan, and
-`plan: N regions` whenever a changed plan is taken. Once a minute, when
-they have changed, it prints its handshakes since the start by the key
-exchange they chose, askers', relays' and other directors' together:
-`handshakes_hybrid=N handshakes_p256=N`. A device asks a director only
-on its first connect and when every relay it keeps has failed, so these
-counts do not show when every device has moved; the relays' do. With
-`--key-exchange hybrid` a device that offers P-256 alone, such as one
-long kept in its box, gets no answer. A plan with a mistake is not
-taken: it prints `plan not changed: line N: ...` and keeps the one it
-has. If its output goes away, as when the program reading its log ends,
-the director goes on without it.
+addresses, one line about the plan, and `plan: N regions` whenever a
+changed plan is taken. Once a minute, when they have changed, it prints
+its handshakes since the start by the key exchange they chose, askers',
+relays' and other directors' together: `handshakes_hybrid=N
+handshakes_p256=N`. A device is meant to ask a director only on its first
+connect and when every relay it keeps has failed, so these counts do not
+show when every device has moved; the relays' do. With `--key-exchange
+hybrid` a device that offers P-256 alone, such as one long kept in its
+box, gets no answer. A plan with a mistake is not taken: it prints `plan
+not changed: line N: ...` and keeps the one it has. If its output goes
+away, as when the program reading its log ends, the director goes on
+without it.
 
 Give the director a time service, such as chrony or systemd-timesyncd:
 it puts its clock in every answer only while the kernel says the clock
@@ -106,8 +108,10 @@ to learn of each other (see [Adding a director](#adding-a-director)).
 
 A director that knows no relay answers no asker: it closes the
 connection with code 2, `no relay known yet`, and the asker tries the
-next director. A director that has just started fills up within seconds,
-as the relays connect to it again.
+next director. One whose relays are all above `--out-above`, or in no
+region of the plan, does the same with `no relay of the plan's regions
+below its limit`. A director that has just started fills up within
+seconds, as the relays connect to it again.
 
 ## Adding a director
 
@@ -167,7 +171,8 @@ enroll e1.enroll.relay-net 198.51.100.50:17443
   asker, so that one relay is not given to everybody.
 - `third`: a relay with no time for the asker's network yet, of the same
   region as `first` if there is one. The asker's race to the three
-  measures it, and the relay reports the time from then on.
+  measures it, and the relay reports the time from then on. If every
+  relay has a time, it is the next best.
 - `failover`: the best relay of each region of the plan other than
   `first`'s, the first two in the plan's order.
 - For a network no relay has a time for, as a new provider's, the score
@@ -176,11 +181,11 @@ enroll e1.enroll.relay-net 198.51.100.50:17443
 
 The load of a relay is that of its least-loaded core, which the answer
 names: the higher of the share of a CPU it used and its sessions against
-its `--max-sessions`. Askers given a relay count as sessions there until
-its next report. Up to `--penalty-from` the load adds nothing; above, it
-adds up to `--penalty-max` at a full core, so a nearer relay that is
-busy gives way to a farther one that is not. A relay above `--out-above`
-is not given.
+its `--max-sessions`. Each asker counts as a session at its `first` until
+that relay's next report. Up to `--penalty-from` the load adds nothing;
+above, it adds up to `--penalty-max` at a full core, so a nearer relay
+that is busy gives way to a farther one that is not. A relay above
+`--out-above` is not given.
 
 The rest of the answer:
 

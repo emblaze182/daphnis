@@ -7,10 +7,11 @@ devices for it.
 
 ## What a server needs
 
-- A certificate of the role `call-server` (or another server role), named
-  `NAME.call-server.NETWORK`, from the issuer: made by hand
-  (`issuer server`), or enrolled with a code ([Certificates](../running/certificates/enrollment.md)).
-  Reference: `moqt_location::enroll::with_code`.
+- A certificate of the role `call-server`, named `NAME.call-server.NETWORK` (the
+  infrastructure's own roles are held to their own work), from the issuer: made
+  by hand (`issuer server`), or enrolled with a code
+  ([Certificates](../running/certificates/enrollment.md)). Reference:
+  `moqt_location::enroll::with_code`.
 - The working issuer's certificate, to check the relays.
 - The addresses and names of the core relays it uses.
 
@@ -19,30 +20,39 @@ devices for it.
 - ALPN `moqt-18`, the core relay's full name as the server name
   (`c1.core-relay.relay-net`), its own certificate as the client
   certificate.
-- A core relay's SETUP says how many cores it runs (`0x3F0C`). One connection
-  to any core reaches every device of that relay server: a core links to the
-  others as to peers. A server with much traffic opens a connection to each
-  core, naming it in the connection ID
-  ([Reaching a given core](extensions.md#reaching-a-given-core)).
+- A core relay's SETUP says how many cores it runs (`0x3F0C`). On a relay that
+  looks devices up (`--lookup`), one connection to any core reaches every device
+  of that relay server: a core links to the others as to peers. Without lookups,
+  connect to every core. A server with much traffic opens a connection to each
+  core, naming it in the connection ID ([Reaching a given
+  core](extensions.md#reaching-a-given-core)).
 - A server's session is not held to the rules file, which is for devices:
-  it may publish and subscribe anywhere but under another server's renewal
-  path. Servers are trusted; give their certificates with care.
+  it may publish and subscribe anywhere but in namespaces that start with a
+  dot, other than its own renewal path. Servers are trusted; give their
+  certificates with care.
 
 ## Hearing a device
 
 SUBSCRIBE to the device's track at a core relay: namespace the device's name
-(`xx/acme/site1/d7`), track name the application's (`out`). If the device is
-at another core relay, the relay looks it up and fetches the track from
-there over a peer link. With a rendezvous timeout (parameter `0x04`), the
-subscription waits for a device that is not connected yet and is served the
-moment it appears, at any relay of the network.
+(`xx/acme/site1/d7`), track name the application's (`out`).
+
+**Always give a rendezvous timeout** (parameter `0x04`, ms). With it, the
+relay looks up a device that is not at this relay and fetches the track from
+its core relay over a peer link; and the subscription waits for a device that
+is not connected or not publishing yet, and is served the moment it is, at
+any relay of the network. Without it, a track that is not live at this relay
+is refused at once (DOES_NOT_EXIST, "no publisher for this track"), wherever
+the device is.
 
 ## Sending to a device
 
 PUBLISH a track in the device's namespace (`xx/acme/site1/d7`, `in`) at a core
 relay. The relay offers it wherever the device holds a subscription for it,
-at this core relay or another, and follows the device when it moves. A track
-nobody takes is kept 6 minutes, then ended.
+at this core relay or another, and follows the device when it moves. If
+nobody takes it, the PUBLISH is refused (UNINTERESTED, "nobody listens"):
+offer it again later. A track the device took and then lost, as when its
+relay died, is kept for up to 6 minutes while the relay looks for the device,
+then ended. What is sent meanwhile is lost; only the track is kept.
 
 When the server's own session is lost, its calls are lost with it unless it
 connects again, to this core relay or another, and publishes and subscribes
@@ -55,14 +65,30 @@ anew. Nothing in the network does that for it.
   cores, its peers and the relays below, as each appears. With our parameter
   TRACK_NAME (`0x3F30`) only tracks of that name, such as every device's
   `out`. One request watches a whole customer.
-- **SUBSCRIBE_NAMESPACE** on a prefix: the namespaces published under it,
-  as they come and go.
+- **SUBSCRIBE_NAMESPACE** on a prefix: the namespaces announced under it with
+  PUBLISH_NAMESPACE, at this core or by the relays below it, as they come and
+  go. A device that only publishes tracks does not appear: use
+  SUBSCRIBE_TRACKS.
+
+A prefix needs at least one field: a server cannot watch everything with one
+request.
+
+## Offering files to fetch
+
+A FETCH goes to the session at its relay that announced the namespace with
+PUBLISH_NAMESPACE, or else to the relay above. A server that offers files,
+such as software images under `fw`, announces that namespace at the core
+relays and answers the FETCHes.
 
 ## Calls
 
 A call is two tracks, one each way, usually carried as datagrams. A relay
 counts a session as "in a call" while voice flowed on it in the last 3 s; it
-does not move or wind down such a session until the call ends.
+does not move or wind down such a session until the call ends, with two
+limits. A relay that drains sends devices still in calls away after
+`--drain-within` (25 s) and once its idle devices have gone, and they move
+their calls. And a session in a call ends at most `--longest-call` (4 h) after
+the certificate it was opened with.
 
 ## Asking where a device is
 
@@ -77,8 +103,11 @@ Subscribing at a core relay does the same without it.
   `.relay/call-server/<name>`, through the core relay
   ([Renewal over MoQT](certificate-protocols.md#renewal-over-moqt)). Reference:
   `moqt_location::renewal::keep_renewed`.
-- **GOAWAY with an empty URI**: connect to the same core relay again and move
-  over, make before break.
+- **GOAWAY with an empty URI**: connect to the same core relay again and
+  subscribe there before closing the old session. A track the server publishes
+  cannot be on both at once ("track already has a publisher"): end it on the
+  old session, then publish it on the new one. A server in a call is asked
+  only once the call is over.
 - **A draining core relay** does not move a server's calls: a server still
   in a call when the relay stops loses it. Moving them is not built yet
   ([Where it stands](../overview/status.md)).

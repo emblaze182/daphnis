@@ -10,17 +10,20 @@
 | `issuer.key.pem` | Its key. The most valuable file. Back it up and keep it private |
 | `inventory.txt` | What each server's certificate says. See [Enrollment](enrollment.md#the-inventory) |
 | `servers/<role>/` | The last certificate given to each server, which renewals copy |
-| `blocked.txt` | Names and serials never given a certificate again |
-| `enrolled.log` | Every certificate the issuer gives, one line each with how: at the door (`birth`, `code enrollment`, `provisioner renewal`), by renewal over the relays (`renewal`, `server renewal`), and by the `server` (`first`) and `provisioner` commands |
+| `blocked.txt` | Names and serials given no certificate any more, at the door or by renewal. The commands run by hand (`issuer server`, `issuer provisioner`) do not check it |
+| `enrolled.log` | Every certificate given to a device, server or provisioner, one line each with how: at the door (`birth`, `code enrollment`, `provisioner renewal`), by renewal over the relays (`renewal`, `server renewal`), and by the `server` (`first`) and `provisioner` commands |
 | `alerts.log` | Alerts, read by `status` |
 | `codes.key` | The key that signs enrollment codes |
 
-There is no database. Everything the issuer keeps is in these files.
+There is no database: everything that must survive a restart is in these
+files. Used codes and the latest renewals, for the clone alert, are kept in
+memory only.
 
 ## Its output
 
 The service notes every certificate it gives and every refusal on
-stderr. Once a minute, when they have changed, it prints the door's
+stderr; connections refused at the door's limits are noted at most once a
+minute. Once a minute, when they have changed, it prints the door's
 handshakes since the start by the key exchange they chose, on stdout:
 `handshakes_hybrid=N handshakes_p256=N`. Our own servers come with the
 hybrid, a device with what it offers. A device comes to the door only
@@ -37,15 +40,15 @@ below fail instead when they cannot write their output.
 issuer status --network relay-net --dir issuer
 ```
 
-It prints how many certificates the issuer gave, and what needs a look:
+It prints how many devices and servers have a certificate from the issuer,
+and what needs a look:
 
 - a certificate with less than `--left` percent (25) of its life left
   and no renewal;
 - one that ended and is not blocked;
-- an alert of the last `--alert-hours` (24): a name renewing from two
-  places, a code used again, the door's limit reached, an inventory that
-  could not be read, the door's own certificate that could not be made
-  anew;
+- an alert of the last `--alert-hours` (24): a name renewing from two places, a
+  code used again, the door's limit reached, an inventory with a line that could
+  not be understood, the door's own certificate that could not be made anew;
 - lines of `enrolled.log` it cannot read.
 
 It also lists servers in the inventory with no certificate yet; they do

@@ -61,7 +61,8 @@ wherever it connects.
   A relay can keep them, so many devices fetching one image cost one
   fetch upstream.
 - **Failover:** a relay below with several links up moves to a better
-  link before the current one fails, without losing a call.
+  link before the current one fails, without losing a call. A link that
+  fails at once is replaced within about 2 seconds at most.
 - **Local relays:** a relay can answer devices on its local network that
   look for a relay nearby, so they move to it.
 

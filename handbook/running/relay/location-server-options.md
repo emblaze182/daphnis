@@ -50,17 +50,16 @@ on both is in [The location service on the wire](../../building/location-protoco
 When its certificate is renewed:
 
 - relays' pushes are told to reconnect and move without a gap;
-- lookup connections are closed at a moment no lookup waits, at random
-  before the old certificate ends, and no later than `--expiry-margin`
-  before.
+- lookup connections are closed at the first moment no lookup waits, from
+  a random time no later than `--expiry-margin` before the old certificate
+  ends, and at the latest when it ends.
 
 ## Key exchange
 
-Only our own servers connect to the location server, and they offer
-ML-KEM-768 with P-256 first, so every connection should take it. Each
-period's figures end with the handshakes on both ports since it
-started, by the key exchange they chose: `handshakes_hybrid=N
-handshakes_p256=N`. A `handshakes_p256` that rises means a server of an
-older build; once it stays where it is, `--key-exchange hybrid` turns
-P-256 off. What a lookup costs on the hybrid:
-[The post-quantum key exchange](post-quantum.md#the-location-server).
+Our own servers offer ML-KEM-768 with P-256 first, so each of their connections
+should take it; a call server with a client of its own takes what that offers.
+Each period's figures end with the handshakes on both ports since it started, by
+the key exchange they chose: `handshakes_hybrid=N handshakes_p256=N`. A
+`handshakes_p256` that rises means a server of an older build; once it stays
+where it is, `--key-exchange hybrid` turns P-256 off. What a lookup costs on the
+hybrid: [The post-quantum key exchange](post-quantum.md#the-location-server).

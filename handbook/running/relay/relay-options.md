@@ -26,10 +26,10 @@ cert          = "/etc/daphnis/c1.der"
 key           = "/etc/daphnis/c1.key.der"
 device-issuer = "/etc/daphnis/issuer.der"
 
-# Location servers
+# Location servers: both certificates carry this name
 location-server      = "203.0.113.20:4460,203.0.113.21:4460"
 location-trust       = "/etc/daphnis/issuer.der"
-location-server-name = "ls1.location-server.relay-net"
+location-server-name = "ls.location-server.relay-net"
 
 # Limits per session
 device-requests = 64
@@ -43,7 +43,8 @@ cache-bytes = 67108864
 - The file is read once, at start. The rules, the relay scopes and the
   certificate are read again from their own files, as before.
 - An option on the command line wins over the file's. An option given
-  more than once, in the file and on the command line, adds up.
+  more than once, in the file and on the command line, adds up; so do the
+  addresses of `location-server` and `lookup`.
 - An option the relay does not know, a wrong value or a section
   (`[name]`) is refused at start, with the file's name and the line.
 - The location server, the director and `issuer serve` take `-f` the
@@ -140,10 +141,10 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 | `--requests-start N` | `8` | Where a session's request limit starts. It is raised as the session uses it |
 | `--streams N` | 1,048,576 | Most streams one session may have open at once |
 | `--streams-start N` | `8` | Where its stream limit starts, raised the same way |
-| `--device-requests N` | `64` | A device's request limit is raised no further. Each open request costs the relay about 10 KB |
+| `--device-requests N` | `64` | A device's request limit is raised no further. A waiting subscription costs the relay about 7.5 KB |
 | `--device-streams N` | `64` | A device's stream limit is raised no further |
 | `--wait SECONDS` | no limit | Longest a subscription is held waiting for a publisher |
-| `--max-sessions N` | no limit | Soft limit. Once this many sessions of any kind are open, a new device is sent to `--elsewhere` by GOAWAY |
+| `--max-sessions N` | no limit | Soft limit, for each core with `--cores`. Once this many sessions of any kind are open, a new device is sent to `--elsewhere` by GOAWAY |
 | `--elsewhere URI` | | Where devices beyond `--max-sessions` are sent. Needed with it |
 | `--goaway-timeout SECONDS` | `10` | A device sent away and still here after this is closed |
 
@@ -163,12 +164,12 @@ Each on every core with `--cores`.
 | `--handshake-within SECONDS` | `10` | A handshake not done by then is closed and gives its place back. It covers the session's SETUP too. At least 1 |
 | `--probes N` | `10000` | [NAT probes](../../building/probes-and-discovery.md#nat-probes) held at once. A probe beyond them is refused. A probe asks for a pong at most 300 s ahead, and at most 4 pongs wait |
 
-After an outage every device comes back at once. A handshake costs far
-more than a call's voice, so `--handshakes-per-second` keeps a share of
-each core for the calls it carries while the others come in. The
-refusal is known before the handshake: the relay cannot yet tell a
-device from a peer core relay or a server, so these limits count every
-connection.
+After an outage every device comes back at once. A handshake costs about
+as much CPU as a third of a second of a call, so thousands at once fill a
+core, and `--handshakes-per-second` keeps a share of each core for the
+calls it carries while the others come in. The refusal is known before
+the handshake: the relay cannot yet tell a device from a peer core relay
+or a server, so these limits count every connection.
 
 ## Checking certificates
 
@@ -218,7 +219,7 @@ measured: [The post-quantum key exchange](post-quantum.md).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--rules FILE` | none | Who may publish and subscribe beyond their own name. See [Files](files.md#the-rules-file) |
+| `--rules FILE` | none | Who may publish and subscribe beyond their own name. Takes effect only with `--device-issuer`: without it no name is checked, and every session may do everything. See [Files](files.md#the-rules-file) |
 | `--rules-reload SECONDS` | `10` | How often the rules file, the relay scopes file and the certificate file are checked for changes |
 | `--relay-scopes FILE` | none | Narrows what relays below may serve and hear. See [Files](files.md#the-relay-scopes-file). Needs `--device-issuer` |
 
@@ -228,10 +229,17 @@ measured: [The post-quantum key exchange](post-quantum.md).
 |---|---|---|
 | `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to. It connects out to each, and again after any break. Needs `--name` |
 | `--location-trust FILE` | | Their certificate, or their issuer's, DER |
-| `--location-server-name NAME` | `localhost` | The name in their certificates |
+| `--location-server-name NAME` | `localhost` | The name in their certificates, one for all of them (see below) |
 
 A relay with `--upstream` reports its devices through its link up, and
 takes no `--location-server`.
+
+**Several location servers must all show the one name** given with
+`--location-server-name`, and the same holds for `--lookup-name`. Give
+each server's certificate a common name as a further `host`, such as
+`ls.location-server.relay-net` ([The
+inventory](../certificates/enrollment.md#the-inventory)). With
+`--device-issuer` it must have the form of a location server's full name.
 
 ## Finding devices elsewhere (core relay)
 
@@ -239,7 +247,7 @@ takes no `--location-server`.
 |---|---|---|
 | `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, tried in order. A subscription nobody here serves is looked up there, and so is the device a track is published to (into its namespace), which the track then follows. Needs `--name` |
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
-| `--lookup-name NAME` | `localhost` | The name in their certificates |
+| `--lookup-name NAME` | `localhost` | The name in their certificates, one for all of them |
 | `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. Devices there are found, and what this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there too |
 | `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
 
@@ -247,9 +255,9 @@ takes no `--location-server`.
 
 | Option | Default | What it does |
 |---|---|---|
-| `--upstream ADDRESS[@LOCAL]` | none | A link to a relay above. Repeat for several. `@LOCAL` sends it from that local address |
+| `--upstream ADDRESS[@LOCAL]` | none | A link to a relay above. Repeat for several, all to the relay `--upstream-name` names. `@LOCAL` sends it from that local address |
 | `--upstream-trust FILE` | | The relay above's certificate, or issuer, DER. Needed with `--upstream` |
-| `--upstream-name NAME` | `localhost` | The name in its certificate |
+| `--upstream-name NAME` | `localhost` | The name in its certificate, one for all fixed links. Where certificates are checked it must be the relay's own full name, so fixed links cannot go to two different relays: use `--upstream directors` for that |
 | `--upstream directors[@LOCAL]` | off | Takes the links up from the directors instead (see below). `@LOCAL` sends links and asks from that local address |
 | `--ask-every SECONDS` | `300` | With `--upstream directors`: how often the relay asks while its path up works |
 | `--better-by MS` | `20` | With `--upstream directors`: how much shorter a relay's round-trip time must be for the relay to move there, or to have it stand by instead |
@@ -260,23 +268,25 @@ takes no `--location-server`.
 | `--cut-off-after SECONDS` | `5` | Tells the relays and devices below that it is cut off from the core once its path up has been broken this long and no other link reaches the core |
 | `--steady-for SECONDS` | `10` | It says it is connected again once its path has been good this long |
 
-The first link carries everything; the others stand by, kept alive every
-second. A link that breaks is replaced by a standby at once. A move to a
-better link is made before the old one is left, so no call is cut. A
-link that is down is tried again after a random delay that doubles, up to
-2 seconds.
+The first link up carries everything; the others stand by, kept alive
+every second. A link that closes is replaced by a standby at once; one
+that goes silent within about 2 seconds, and voice sent meanwhile is
+lost. A move to a better link is made before the old one is left, so no
+call is cut. A link that is down is tried again after a random delay that
+doubles, up to 2 seconds.
 
 ### Links from the directors
 
 A local or mobile relay can take its links up from the directors, with
 `--upstream directors` and the directors given as for reporting:
 `--director NAME=ADDRESS` or `--directors NAME[:PORT]`, and
-`--director-trust`. It asks a director once at start, every
-`--ask-every` seconds, and at once when its path up is lost and no other
-link offers a route. It tries the directors in turn: first the one that
-answered last, then the ones given, the ones the last answer named and
-the ones the DNS name finds. It holds no session at a director and
-reports nothing to it, so it takes no `--region` or `--announce`.
+`--director-trust`. It asks a director once at start, every `--ask-every`
+seconds, and at once when its path up is lost and no other link offers a
+route. It tries the directors in turn: first the one that answered last,
+then all the others it knows, starting at a random one: those given,
+those the last answer named and those the DNS name finds. It holds no
+session at a director and reports nothing to it, so it takes no
+`--region` or `--announce`.
 
 The relay connects to every relay the answer names at the same time. The
 first to complete carries everything and the next stands by. At each
@@ -289,8 +299,8 @@ swapped. A link the answers no longer name is let go once it is down.
 The relay needs `--device-issuer`, `--cert` and `--key`, as a director
 answers only a relay with a certificate, and `--upstream-trust`, the
 relays' issuer. Fixed `--upstream ADDRESS` links given with it are a
-fallback: held only while no director has answered and no link is up,
-and let go once a relay a director named carries everything. With
+fallback: taken whenever an ask leaves the relay without a link up, and
+let go once a relay a director named carries everything. With
 `--renew`, the certificate is renewed through the relay the active link
 goes to at each try, whichever a director named.
 
@@ -311,8 +321,8 @@ and groups.
 | Option | Default | What it does |
 |---|---|---|
 | `--cache PATTERN` | none | Keeps fetched objects under this pattern, such as `fw/**`. Repeat for more |
-| `--cache-bytes N` | 64 MiB | Most bytes kept in all |
-| `--fetch-streams N` | `8` | Most fetches served at once; others wait their turn. The default keeps calls through the relay unhurt |
+| `--cache-bytes N` | 64 MiB | Most bytes kept in all, on each core with `--cores` |
+| `--fetch-streams N` | `8` | Most fetches served at once, on each core with `--cores`; others wait their turn. At the default, calls through the relay kept a p99 delay of 1 to 5 ms while 3,000 devices fetched an image, with one spike of about 45 ms; an occasional slow run lost 1 to 2 % of the voice |
 
 ## Certificates while running
 
@@ -320,7 +330,7 @@ and groups.
 |---|---|---|
 | `--expiry-margin SECONDS` | `600` | Sessions on an old certificate are asked to reconnect no later than this before it ends |
 | `--wind-down SECONDS` | `86400` | A session whose peer's certificate ends is asked to reconnect within this before |
-| `--longest-call SECONDS` | `14400` | A session in a call is closed at most this long after its certificate ended, once its call is over |
+| `--longest-call SECONDS` | `14400` | A session in a call may go on after its certificate ended until its call is over, but no longer than this |
 | `--renew SECONDS` | off | Renews the relay's own certificate once a third of its life has passed, retrying within this. Needs `--device-issuer`, `--cert` and `--key` |
 | `--enroll-code FILE` | off | A new relay enrolls with the code in this file, while `--cert` does not exist yet. Needs `--cert`, `--key`, `--device-issuer` and `--name` |
 | `--enroll-at ADDRESS` | | The issuer's door. Needed with `--enroll-code` |

@@ -1,18 +1,19 @@
 # How it is checked
 
-Every change to daphnis is held to the same steps: a test that fails before
-the change, the whole test suite and the lint after it, the load test of what
-it touched with figures before and after, and a second reading by another AI
-model. This page says what each of those covers, and what none of them can.
+A change to daphnis goes through the same steps: a test that fails before the
+change, the whole test suite and the lint after it, the load test of what it
+touched with figures before and after, where it touches a path under load, and,
+since 17 December 2026, a second reading by another AI model. This page says
+what each of those covers, and what none of them can.
 
 ## Tests
 
-- **568 saved tests** run on every change (`./run test`); 28 more are run by
+- **572 saved tests** run on every change (`./run test`); 28 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 568 run over
-  real QUIC on loopback, not over mocks: a test of a call that moves starts
-  core relays, relays below, location servers, an issuer and devices, and
-  sends voice through them.
+  which needs a network of its own. Most of the 572 run over real QUIC on
+  loopback, not over mocks: the tests of a call that moves start three core
+  relays, relays below them, a location server and devices, and send voice
+  through them.
 - **The programs are tested as programs.** Tests start the relay, director,
   location server and issuer binaries with their options and files, and
   check what they print and how they stop.
@@ -24,13 +25,15 @@ model. This page says what each of those covers, and what none of them can.
 
 ## Chaos over the whole network
 
-One test builds a whole network over real QUIC: core relays of one to three
-cores, relays below with two uplinks, location servers, an issuer, devices in
-a call, devices fetching software. Then it does random harm, from a seed:
+One test builds a whole network over real QUIC: three core relays of one to
+three cores, three relays below, one of them with two uplinks, a location
+server, two devices in a call and others that fetch software. Every certificate
+is checked. A director and an issuer are not part of it. Then it does random
+harm, from a seed:
 
-- cuts paths and slows them;
+- cuts the links between relays and slows them;
 - shuts relays down, and kills them without a word;
-- renews certificates;
+- swaps a relay's certificate, as a renewal does;
 - moves devices and drops them off.
 
 When it stops, everything must settle: every device where the location
@@ -39,11 +42,12 @@ no relay holding anything left over. A short run of 40 faults is part of every
 `./run test`. A batch of 30 short and 30 long runs (400 faults each) checks
 larger changes; the last full batch (2026-12-02) settled 60 of 60, each long
 run with 15 to 35 renewals, 58 to 82 relay restarts and deaths, and 90 to 176
-reroutes. Batches since were of 30 short and 4 to 10 long runs. A failing run
+reroutes. Batches since were of 30 short and 4 to 10 long runs, the last on 5
+December 2026; changes after that have had the short run only. A failing run
 prints its seed, which replays the same faults in the same order
 (`CHAOS_SEED`); the timing between them still differs from run to run.
 
-Two rare faults stay open:
+Two faults stay open:
 
 - **Voice heard twice.** Three long runs, two of them since the full batch,
   ended with 2 to 8 packets of the call heard twice. A likely cause was found
@@ -57,11 +61,13 @@ Two rare faults stay open:
 
 ## Fuzzing
 
-Everything a relay reads from others is fuzzed with libFuzzer, guided by
+The main readers of what comes from others are fuzzed with libFuzzer, guided by
 coverage: certificates, MoQT messages, datagrams, subgroup and fetch streams,
-and the director's tracks and answers. What a reader accepts must be written
-back by its writer and read again the same. Fuzzing found two faults when it
-was introduced, both fixed with a test that failed first:
+and the director's tracks and answers. What a reader of MoQT or of the
+director's tracks accepts must be written back by its writer and read again the
+same. Local discovery, NAT probes, location updates and lookups, and renewal and
+enrollment requests are covered by tests, not fuzzed. Fuzzing found two faults
+when it was introduced, both fixed with a test that failed first:
 
 - an empty datagram that ends its group closed its publisher's session;
 - writing a fetch stream overflowed at the highest object ID.
@@ -74,13 +80,16 @@ the MoQT wire format).
 `./run lint` refuses a warning from the Rust linter and code not formatted
 the standard way, and checks every dependency against the published
 advisories, its source (crates.io only), its version range (no wildcards) and
-its licence (permissive only). Builds run with no network; dependencies are
+its licence (permissive only). The libraries used as changed copies are
+checked by the published version each copy was made from. The advisories are
+those of the last `./run fetch`. Builds run with no network; dependencies are
 downloaded in a separate step and the build images are pinned by digest.
 
 ## Measuring, before and after
 
-- **Load tools** drive the real programs with thousands to a million
-  simulated devices and report one line of figures per run: relay CPU per
+- **Load tools** drive the real programs or, for voice, locations and
+  downloads, the same libraries inside the tool, with thousands to a million
+  simulated devices, and report one line of figures per run: relay CPU per
   datagram and per connect, memory per device, latency, what was delivered
   ([the tools](../inside/tools.md)).
 - **Before and after**: a change that touches a hot path is measured with the
@@ -91,13 +100,16 @@ downloaded in a separate step and the build images are pinned by digest.
   servers, run, collect and delete everything.
 - **The simulated devices follow real ones.** A storm that seemed to collapse
   a relay turned out to be the simulator reconnecting faster than a device
-  does; the simulator was fixed, not the relay.
+  does. The simulator was fixed first; the relay then got a limit on
+  handshakes in progress, which halved the time to recover.
 
 ## Review
 
-Each change written by Claude is read by a second AI model, Qwen, before it is
-committed, in a sandbox with no write access. Claude checks every finding
-against the code and records whether it holds and what was done.
+Since 17 December 2026 each change to the code written by Claude is read by a
+second AI model, Qwen, before it is committed, in a sandbox with no write
+access. Claude checks every finding against the code and records whether it
+holds and what was done. The code before that was reviewed by Claude alone. A
+few parts were written by Qwen and reviewed by Claude.
 
 ## What none of this shows
 

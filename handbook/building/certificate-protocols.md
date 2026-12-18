@@ -34,13 +34,15 @@ What the client writes depends on what it shows in the TLS handshake:
 
 Anyone else gets `not for this door: with a valid certificate, renew over
 MoQT`. A device's name must come from its serial by the door's
-`--birth-name` template, and the serial must not be blocked; a serial seen at
-the door from two places within ten minutes raises a clone alert.
+`--birth-name` template, and the serial must not be blocked. A serial that
+enrolls from a second IP address within ten minutes is refused, with a clone
+alert; a device whose address changed has to wait that long.
 
 **Codes** read `role:name:expires:nonce:mac`: the role and name the code is
 for, when it expires (Unix seconds, 15 minutes after it was made), 16
 hexadecimal digits of random nonce, and an HMAC-SHA256 under a key only the
-issuer has. A code works once.
+issuer has. A code works once. The issuer keeps used codes in memory only, so
+after its restart one works again until it expires.
 
 **Limits.** The door refuses connections beyond `--door-per-address` (30) a
 minute from one address and `--door-per-second` (100) in all, before the
@@ -51,8 +53,10 @@ Reference: `moqt_location::enroll::ask` (birth certificate) and
 
 ## Renewal over MoQT
 
-A device or server renews over the connection it has, through its relay. Its
-namespace:
+A device renews over the connection it has, through its relay. A server opens
+a connection of its own to a core relay, or to the relay above it, for the
+renewal alone; it sends the connect count (`0x3F02`) and no name, or the relay
+closes it ("no connect count"). The namespace:
 
 - a device: its own name, such as `xx/acme/site1/d7`;
 - a server: `.relay/<role>/<name>`, such as `.relay/core-relay/c1`.
@@ -87,17 +91,17 @@ byte from the version to the end of the request.
 **The issuer checks** that the current certificate is its own and valid now;
 that its name and the request's name are the namespace's; that the clock is
 within 10 minutes of its own; that the signature holds; and that the key is
-new. Besides:
+new. The name must not be blocked; it gets at most one renewal a minute
+through the same relay; and a renewal through another relay within ten minutes
+is refused, with a clone alert. Besides:
 
 - **for a device**, that its name comes from a serial by the `--birth-name`
-  template; that it is not blocked; at most one renewal a minute through the
-  same relay; and the same name through another relay within ten minutes is
-  refused, with a clone alert. The new certificate names the device and
-  nothing else, valid `--days`.
+  template. The new certificate names the device and nothing else, valid
+  `--days`.
 - **for a server**, that the issuer has a record of it (it was given a
-  certificate before), and that the inventory can be read. The new
-  certificate says what the inventory line says now, or what the last one
-  said if the line is gone; it is valid `--server-days`, or `--relay-days`
+  certificate before), and that every line of the inventory can be understood.
+  The new certificate says what the inventory line says now, or what the last
+  one said if the line is gone; it is valid `--server-days`, or `--relay-days`
   for a relay that carries no relays below.
 
 **When.** A server renews once a third of its certificate's life has passed.
