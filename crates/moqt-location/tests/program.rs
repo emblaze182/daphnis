@@ -313,15 +313,15 @@ async fn the_location_server_takes_its_options_from_a_file() {
     assert!(started, "the location server did not start from its file");
 }
 
-/// Two location servers as programs, the second told of the first: it has
-/// the devices though the relay pushes to the first alone.
+/// Location servers as programs, two of them told of the first, as the
+/// region's other one and as another region's: each has the devices though
+/// the relay pushes to the first alone.
 #[tokio::test]
-async fn a_second_location_server_is_filled_from_the_first() {
+async fn a_location_server_gets_the_devices_from_another_one() {
     LocalSet::new()
         .run_until(async {
             let base = std::env::temp_dir().join(format!("location-fills-{}", std::process::id()));
-            let (first_file, second_file) =
-                (base.with_extension("1.der"), base.with_extension("2.der"));
+            let first_file = base.with_extension("1.der");
             let start = |file: &std::path::Path, more: &[&str]| {
                 let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
                     .args(["--network", device_auth::DEFAULT_NETWORK])
@@ -375,36 +375,44 @@ async fn a_second_location_server_is_filled_from_the_first() {
             line_with(&first_lines, "devices: 100,").await;
 
             let (pushed, trust) = (pushed.to_string(), first_file.to_str().unwrap());
-            let (mut second, second_lines) = start(
-                &second_file,
-                &["--fill-from", &pushed, "--fill-trust", trust],
-            );
-            let lookups = address(line_with(&second_lines, "lookups on").await);
-            let filled = line_with(&second_lines, "filled from").await;
-            let asker = moqt_location::lookup::LookupClient::new(
-                Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
-                moqt_location::lookup::client_config(roots(&second_file)).unwrap(),
-                vec![lookups],
-                "localhost",
-            );
-            let answers = [
-                within(asker.lookup(b"xx/acme/7", Duration::ZERO)).await,
-                within(asker.lookup(b"xx/acme/100", Duration::ZERO)).await,
-            ];
-            for child in [&mut first, &mut second] {
-                let _ = child.kill();
-                let _ = child.wait();
+            // Where nobody is: the next one is asked.
+            let region = format!("127.0.0.1:9,{pushed}");
+            let mut seen = Vec::new();
+            for (option, from, said) in [
+                ("--fill-from", &pushed, "filled from"),
+                ("--other-region", &region, "told by another region"),
+            ] {
+                let file = base.with_extension("2.der");
+                let (mut second, lines) = start(&file, &[option, from, "--location-trust", trust]);
+                let lookups = address(line_with(&lines, "lookups on").await);
+                let filled = line_with(&lines, said).await;
+                let asker = moqt_location::lookup::LookupClient::new(
+                    Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+                    moqt_location::lookup::client_config(roots(&file)).unwrap(),
+                    vec![lookups],
+                    "localhost",
+                );
+                let answers = [
+                    within(asker.lookup(b"xx/acme/7", Duration::ZERO)).await,
+                    within(asker.lookup(b"xx/acme/100", Duration::ZERO)).await,
+                ];
+                let _ = second.kill();
+                let _ = second.wait();
+                let _ = std::fs::remove_file(&file);
+                seen.push((filled, answers));
             }
-            for file in [&first_file, &second_file] {
-                let _ = std::fs::remove_file(file);
-            }
-            assert!(filled.contains("100 devices"), "{filled}");
+            let _ = first.kill();
+            let _ = first.wait();
+            let _ = std::fs::remove_file(&first_file);
             use moqt_location::lookup::Answer;
-            assert!(
-                matches!(&answers[0], Ok(Answer::Found { relay, .. }) if relay == "c1"),
-                "{answers:?}"
-            );
-            assert_eq!(answers[1], Ok(Answer::NotFound));
+            for (filled, answers) in seen {
+                assert!(filled.contains("100 devices"), "{filled}");
+                assert!(
+                    matches!(&answers[0], Ok(Answer::Found { relay, .. }) if relay == "c1"),
+                    "{answers:?}"
+                );
+                assert_eq!(answers[1], Ok(Answer::NotFound), "{filled}");
+            }
         })
         .await;
 }

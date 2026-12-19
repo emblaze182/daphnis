@@ -44,7 +44,8 @@ A network that serves devices in the field has to do all of this at once:
 - **Relays find each other's devices.** Core relays tell location servers
   which devices they have; whoever asks for a device is led to its relay.
   Location servers keep everything in memory, and one that starts is filled
-  from another and from the relays: there is no database.
+  from another and from the relays: there is no database. Those of different
+  regions tell each other, so a device is found from everywhere.
 - **Directors send devices to the right relay,** by round trips measured from
   each network, and away from busy or draining relays.
 - **Make before break.** A device's call moving to another relay, a relay

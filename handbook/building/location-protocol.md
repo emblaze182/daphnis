@@ -33,6 +33,8 @@ There is no disk and no list of relays. A location server that starts empty
 is filled from another one of its region, if it is told of one
 ([below](#filling-a-location-server-port-4460)), and by the relays' snapshots
 as they connect again (a million devices in 0.11 to 0.14 s in the load test).
+The devices of other regions it is told by a location server of each
+([below](#the-other-regions-port-4460)).
 
 A departure takes a device's entry away if it has the entry's count and comes
 from the relay that reported it, or if its count is higher: the device was
@@ -53,8 +55,8 @@ only from a core relay whose certificate names that relay
 "only location updates here" or "one track per session", UNAUTHORIZED "only
 that core relay".
 
-Each group is one subgroup stream and starts with a snapshot of every device
-the relay has, then carries the changes. A new group starts a new snapshot; its
+Each group is one subgroup stream: a snapshot of every device the relay has,
+and the changes since it began. A new group starts a new snapshot; its
 number must be higher than the last one's, or its stream is stopped. One
 object's payload:
 
@@ -81,9 +83,11 @@ PROTOCOL_VIOLATION "bad location update".
 The relay writes a snapshot in portions of 250 to 500 devices, about 1,000
 with a million on the core, and everything else on that core, voice too, has
 its turn after each. With nothing else to do, the next portion follows at
-once. The devices may change meanwhile: the changes since the snapshot began
-follow it in order, so a device in a snapshot may already have left, and the
-changes say so.
+once. The devices may change meanwhile: before each portion go the changes
+so far, in order, so few ever wait, however long the list and however slow the
+way. A change may therefore come before the snapshot is complete, for a device
+the snapshot named already or is still to name; the connect counts say which
+word is the last.
 
 A core relay's track carries its whole subtree: its own devices, the devices
 of the relays below it (with `at`), and those relays (`relay:<name>`). A relay
@@ -126,28 +130,34 @@ table; any other is refused with UNAUTHORIZED "only location servers". A
 server that is still being filled itself refuses with DOES_NOT_EXIST "not full
 itself yet" and a retry interval of 1 s.
 
-Each group is one subgroup stream: the whole table, then what changes in it.
-An object's payload is records back to back, at most about 32 KiB, each
-beginning with one byte:
+Each group is one subgroup stream: the whole table, and what the relays that
+push there change in it. An object's payload is records back to back, at most
+about 32 KiB, each beginning with one byte:
 
 ```
 0 line       source, then one change as in a relay's track
-1 source     source, name_len, name, core_plus1 (0 for none)
+1 source     source, name_len, name, core_plus1 (0 for none), has
 2 lost       source
 3 complete
+4 whole      source
 ```
 
 - `source` is the giving server's number for a relay, or for one core of it.
   Every number is named by a record 1 before any other record about it. A
   relay without a device is named too.
-- `lost`: that relay's session at the giving server ended, and all its lines
-  go.
+- `has` says what the giving server has of that relay: 0 all its lines, from
+  the relay itself; 1 the same, but not all yet, as the relay's first snapshot
+  there is still coming; 2 or more: it is a relay of another region, whose
+  lines are last known for `has` - 2 seconds more.
+- `lost`: that relay's session at the giving server ended.
 - `complete` comes behind the table and every change made while it was read.
-  Records 0 to 2 go on after it.
+  All other records go on after it.
+- `whole`: the first snapshot of a relay named with `has` 1 is complete.
 
-The table is read in portions of 250 to 500 devices, with everything else on
-that thread between, as a relay's snapshot is. A server more than 65,536
-changes behind loses its group and gets a new one.
+The table is read in portions of 250 to 500 devices, with the changes so far
+before each and everything else on that thread between, as a relay's snapshot
+is. A server more than 65,536 changes behind loses its group and gets a new
+one.
 
 **What the new server believes.** The copy counts for a relay until that relay
 pushes to the new server itself. From the start of its first snapshot there,
@@ -168,6 +178,61 @@ relay; a server that was full by then answers "not found" for that relay's
 devices until the copy has them again, as any location server does that loses
 a relay. If the giving server is lost, the new one asks all it knows again,
 every second; what it was given stays for 90 s.
+
+## The other regions, port 4460
+
+Location servers started with `--other-region` tell each other what their own
+relays have, so that every region knows every device, and a device found in
+one is found in all. The relays have no part in it: they push to the
+location servers of their own region and to nobody else.
+
+A location server asks one location server of each other region, as above but
+for namespace `location-server`, `own`, track `locations`. The records are the
+same. It is sent the lines of the relays that push to the other server
+themselves, and their changes, never what that one was told by a third
+region: so nothing goes round in circles. Behind the snapshot the changes of
+0.1 s are sent together, as single lines would cost several times the traffic.
+
+**One of them does.** Which one of a region's servers it asks first is drawn
+at random. When that one is lost it asks the next, and all of them again every
+second. A server that its neighbour is still filling refuses with
+DOES_NOT_EXIST "not full itself yet": the neighbour has more relays.
+
+**What is lost there stays here, as last known.** The link between two regions
+may be cut while both are well. So when the other server is gone, or says that
+a relay is `lost`, the relay's lines stay. They go
+
+- when the device connects anywhere with a higher connect count, or a
+  departure with a higher count comes;
+- when the region tells of the relay again, from the same or another location
+  server, and the relay's lines are complete (`complete`, or `whole` for a
+  relay named with `has` 1) without that device;
+- after a day.
+
+Until then a lookup is answered with the last known relay. It may be out of
+reach: an asker that cannot reach it asks again, as a core relay does, and
+gets the new place as soon as the device has connected somewhere.
+
+**A region whose location servers all start again** has no neighbour to fill
+them. They are told by the others, with `has` 2 or more, what those last knew
+of it, and answer with that until the relays push again. Such lines are
+taken only of a relay nothing is known of. The others must have noticed that
+the servers were gone, which takes them 10 s if nobody said so: servers that
+are all back sooner get nothing this way, and have the devices when the relays
+have connected again.
+
+**Until every other region has told all it has,** a server that has just
+started answers "busy" for a device it does not know, for 90 s at most. One
+that its neighbour fills gets the other regions' devices from it as well. A
+region whose own servers have just started, with no neighbour to fill them,
+tells of the relays that are connected so far, and that counts: the devices of
+the others may be "not found" elsewhere until those relays have connected
+too, within a minute.
+
+**One relay, one region.** A core relay pushes to the location servers of one
+region. If two regions tell of a relay of the same name, the first is
+believed, and the other server's lines of it are ignored; a relay that pushes
+here itself is believed over both.
 
 ## Lookups
 
@@ -217,8 +282,9 @@ the core relays by name, as a core relay knows its peers from `--peer`.
   follow a device that moved, without asking again and again.
 - A connection holds at most `--max-waiting` (10,000) waiting lookups; one
   more is answered "busy".
-- A server that is being filled answers "busy" at once for a device it does
-  not know, whatever the wait: the device may be connected all the same.
+- A server that is being filled, or has not heard of every other region yet,
+  answers "busy" at once for a device it does not know, whatever the wait: the
+  device may be connected all the same.
 
 **Keeping the connection.** A lookup connection stays open. When a certificate
 on it nears its end, the location server closes it at a moment when no lookup

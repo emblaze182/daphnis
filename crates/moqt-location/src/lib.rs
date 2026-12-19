@@ -18,13 +18,13 @@
 //!   server of a region has every device. One that starts is filled from
 //!   another one of its region, if it is told of one
 //!   ([`LocationServer::fill_from`]), and from then on by the relays alone.
+//!   The devices of other regions it is told by a location server of each
+//!   ([`LocationServer::follow_regions`]).
 //!
-//! Each subscriber gets the track as groups. A group starts with a snapshot
-//! of the relay's devices, then carries the changes. A subscriber that falls
+//! Each subscriber gets the track as groups. A group is a snapshot of the
+//! relay's devices and the changes since it began. A subscriber that falls
 //! too far behind loses its group and gets a new one with a fresh snapshot,
 //! so it never has to be told what it missed.
-//!
-//! What is left out for now: the sync between regions.
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.

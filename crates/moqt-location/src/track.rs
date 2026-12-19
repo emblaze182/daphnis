@@ -5,7 +5,8 @@ use crate::hash::PARTS;
 use crate::MAX_PAYLOAD;
 use moqt::{ObjectContent, SubgroupHeader, SubgroupId, SubgroupObject};
 use moqt_quic::{Error, Publication, RequestEnd, Responder, Session, SubgroupWriter};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 /// The Track Alias of a track sent to or by a location server: the only
 /// one on its session.
@@ -83,36 +84,51 @@ impl Ending<'_> {
     }
 }
 
-/// Sends a table as a track of groups, each a snapshot and then the
-/// changes, until the receiver ends it. The groups are numbered from
-/// `group` on. `listen` gives the changes from now on; `portion` writes one
-/// portion of the table from a part on and gives the part to go on from, and
-/// after the last one says that the snapshot is complete; `put` writes one
-/// change.
+/// A track to be sent on a session.
+pub(crate) struct Track<'a> {
+    pub(crate) session: &'a Session,
+    pub(crate) alias: u64,
+    pub(crate) ending: Ending<'a>,
+    /// The number of its first group.
+    pub(crate) group: u64,
+    /// How long a change behind the snapshot waits for others.
+    pub(crate) gather: Duration,
+}
+
+/// Sends a table as a track of groups, each a snapshot and the changes,
+/// until the receiver ends it. `listen` gives the changes from now on;
+/// `portion` writes one portion of the table from a part on and gives the
+/// part to go on from, and after the last one says that the snapshot is
+/// complete; `put` writes one change.
 ///
 /// Everything else on the thread has its turn after each portion; with
 /// nothing else to do the next follows at once.
 pub(crate) async fn send<Line>(
-    session: &Session,
-    track_alias: u64,
-    mut ending: Ending<'_>,
-    mut group: u64,
+    track: Track<'_>,
     listen: impl Fn() -> mpsc::Receiver<Line>,
     mut portion: impl FnMut(usize, &mut Objects) -> usize,
     mut put: impl FnMut(Line, &mut Objects),
 ) {
+    let Track {
+        session,
+        alias,
+        mut ending,
+        mut group,
+        gather,
+    } = track;
     let mut out = Objects {
         bytes: Vec::with_capacity(MAX_PAYLOAD + 256),
         ends: Vec::new(),
     };
     loop {
-        // The changes are kept from before the snapshot is read and go
-        // out after it, in order. So whatever the table did meanwhile,
-        // in a part already read or not, the receiver ends where the
-        // table is.
+        // The changes are kept from before the snapshot is read and go out
+        // in order, those so far before each portion. One may be older than
+        // what a portion said, never newer than what is still to come. So
+        // whatever the table did meanwhile, in a part already read or not,
+        // the receiver ends where the table is.
         let mut changes = listen();
         let header = SubgroupHeader {
-            track_alias,
+            track_alias: alias,
             group,
             subgroup: SubgroupId::Zero,
             priority: None,
@@ -128,31 +144,36 @@ pub(crate) async fn send<Line>(
             _ = ending.ended() => return,
         };
         let (mut object, mut part) = (0, 0);
-        while part < PARTS {
-            out.clear();
-            part = portion(part, &mut out);
-            if out.write(&mut writer, &mut object).await.is_err() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
         loop {
-            let first = tokio::select! {
-                change = changes.recv() => change,
-                _ = ending.ended() => return,
-            };
-            // Dropped for being too far behind: a new group follows.
-            let Some(first) = first else { break };
             out.clear();
-            put(first, &mut out);
-            while out.bytes.len() < MAX_PAYLOAD {
-                match changes.try_recv() {
-                    Ok(change) => put(change, &mut out),
-                    Err(_) => break,
+            if part == PARTS {
+                let first = tokio::select! {
+                    change = changes.recv() => change,
+                    _ = ending.ended() => return,
+                };
+                // Dropped for being too far behind: a new group follows.
+                let Some(first) = first else { break };
+                put(first, &mut out);
+                if !gather.is_zero() {
+                    tokio::time::sleep(gather).await;
                 }
             }
+            let mut last = Ok(());
+            while out.bytes.len() < MAX_PAYLOAD && last.is_ok() {
+                last = changes.try_recv().map(|change| put(change, &mut out));
+            }
+            if part < PARTS {
+                if last == Err(TryRecvError::Disconnected) {
+                    break;
+                }
+                out.close();
+                part = portion(part, &mut out);
+            }
             if out.write(&mut writer, &mut object).await.is_err() {
                 return;
+            }
+            if part < PARTS {
+                tokio::task::yield_now().await;
             }
         }
         writer.finish();

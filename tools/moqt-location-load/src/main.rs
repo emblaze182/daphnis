@@ -39,9 +39,19 @@
 //!    20,000 devices a second move. The time until it has the whole table,
 //!    the CPU of both, and the longest A's thread was away from a 1 ms
 //!    timer: a lookup at A waits as long.
+//! 9. The same for a location server of another region, which follows what
+//!    the relay pushes to A. Its end of that connection is 127.0.0.2, so
+//!    that a distance can be simulated there (`tc ... netem`).
+//! 10. Devices move while 0, 1 and 5 servers of other regions follow A: A's
+//!     CPU per change, and the bytes on the loopback interface, where the
+//!     relay's push is the same each time.
+//!
+//! In phases 8 and 9 `--told-moves` devices move a second, for
+//! `--told-seconds`: longer than it takes over a simulated distance.
 //!
 //! Usage: moqt-location-load [--devices N] [--rates R,R,...] [--seconds S]
 //!                           [--lookup-windows W,W,...] [--waiting W,W,...]
+//!                           [--told-moves N] [--told-seconds S]
 
 use moqt::session::Role;
 use moqt::{Message, Parameters};
@@ -62,6 +72,9 @@ use tokio::task::spawn_local;
 /// How long the relay waits after it connected, and then again idle, before
 /// it pushes: its gaps are read after each. Not counted as catching up.
 const QUIET: Duration = Duration::from_millis(200);
+
+/// The connections to location servers are kept alive, as the programs do.
+const KEEP_ALIVE: Option<Duration> = Some(Duration::from_secs(5));
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -120,6 +133,15 @@ enum RelayCommand {
     },
 }
 
+/// Who tells a location server that starts what it does not hear itself.
+#[derive(Clone, Copy)]
+enum Told {
+    /// The other one of its region.
+    Neighbour(SocketAddr),
+    /// One of another region.
+    Region(SocketAddr),
+}
+
 enum ServerCommand {
     /// So many lookups in the table, and the time they took.
     Lookups {
@@ -128,6 +150,16 @@ enum ServerCommand {
     },
     /// Measure the thread's gaps from now on.
     Gaps,
+}
+
+/// Bytes sent on the loopback interface so far.
+fn loopback_bytes() -> u64 {
+    let devices = std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let line = devices
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("lo:"));
+    line.and_then(|line| line.split_whitespace().nth(8)?.parse().ok())
+        .unwrap_or(0)
 }
 
 fn thread_cpu() -> Duration {
@@ -197,7 +229,7 @@ fn relay_thread(
     local.block_on(&runtime, async move {
         let mut roots = RootCertStore::empty();
         roots.add(certificate).expect("root");
-        let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
+        let limits = transport(4, 4, Duration::from_secs(60), KEEP_ALIVE).expect("transport");
         let config = client_config(roots, limits).expect("client config");
         let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint");
         let feed = Feed::new();
@@ -422,11 +454,11 @@ fn settled(gauge: &Gauge) {
 }
 
 /// A location server the relay pushes to, with a probe task that waits
-/// for each probe device in turn; or one that another fills.
+/// for each probe device in turn; or one that another tells.
 #[allow(clippy::too_many_arguments)]
 fn location_thread(
     index: usize,
-    fill_from: Option<SocketAddr>,
+    told: Option<Told>,
     certificate: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     address: std_mpsc::Sender<(SocketAddr, SocketAddr)>,
@@ -453,17 +485,27 @@ fn location_thread(
             ))
             .expect("main waits");
         let server = LocationServer::new();
-        if let Some(from) = fill_from {
+        // Closed at the end, or the other server would send on to nobody.
+        let mut asking = None;
+        if let Some(told) = told {
             let mut roots = RootCertStore::empty();
             roots.add(trusted).expect("root");
-            let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
-            spawn_local(server.fill_from(
-                Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint"),
-                client_config(roots, limits).expect("client config"),
-                vec![from],
-                "localhost".to_string(),
-                moqt_location::FILL_TIME,
-            ));
+            let limits = transport(4, 4, Duration::from_secs(60), KEEP_ALIVE).expect("transport");
+            let config = client_config(roots, limits).expect("client config");
+            let from = |last| Endpoint::client(([127, 0, 0, last], 0).into()).expect("endpoint");
+            let name = "localhost".to_string();
+            let within = moqt_location::FILL_TIME;
+            match told {
+                Told::Neighbour(at) => {
+                    let endpoint = asking.insert(from(1)).clone();
+                    spawn_local(server.fill_from(endpoint, config, vec![at], name, within));
+                }
+                Told::Region(at) => {
+                    let regions = vec![vec![at]];
+                    let endpoint = asking.insert(from(2)).clone();
+                    spawn_local(server.follow_regions(endpoint, config, regions, name, within));
+                }
+            }
             let (server, gauge, started) = (server.clone(), gauge.clone(), Instant::now());
             spawn_local(async move {
                 while server.filling() {
@@ -545,6 +587,10 @@ fn location_thread(
             assert_eq!(found as u64, count, "every device is found");
             let _ = done.send(elapsed);
         }
+        if let Some(endpoint) = asking {
+            endpoint.close(0u32.into(), b"over");
+            endpoint.wait_idle().await;
+        }
     });
 }
 
@@ -572,6 +618,7 @@ fn main() -> Result<(), Failure> {
     let mut seconds = 10u64;
     let mut lookup_windows: Vec<usize> = vec![1, 64];
     let mut waiting: Vec<u64> = vec![10_000, 50_000];
+    let (mut told_moves, mut told_seconds) = (20_000, 2);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
@@ -582,6 +629,8 @@ fn main() -> Result<(), Failure> {
             "--lookup-windows" => {
                 lookup_windows = value.split(',').map(str::parse).collect::<Result<_, _>>()?
             }
+            "--told-moves" => told_moves = value.parse()?,
+            "--told-seconds" => told_seconds = value.parse()?,
             "--waiting" => waiting = value.split(',').map(str::parse).collect::<Result<_, _>>()?,
             other => return Err(format!("unknown option {other}").into()),
         }
@@ -866,65 +915,104 @@ fn main() -> Result<(), Failure> {
         }
     }
 
-    // 8. A new location server is filled from A.
+    // 8. and 9. A new location server is told by A.
     lookup_senders[0].send(ServerCommand::Gaps)?;
-    for (step, per_second) in [("still", 0), ("moving", 20_000)] {
-        settled(&gauges[0]);
-        let new = Arc::new(Gauge::default());
-        let (_commands, commands) = mpsc::unbounded_channel();
-        let (address_tx, _address_rx) = std_mpsc::channel();
-        let (moved, done) = std_mpsc::channel();
-        if per_second > 0 {
-            relay_commands.send(RelayCommand::Moves {
-                per_second,
-                seconds: 2,
-                done: moved,
+    let start = |told: Told| -> Result<_, Failure> {
+        let gauge = Arc::new(Gauge::default());
+        // It ends when its commands do.
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (address_tx, address_rx) = std_mpsc::channel();
+        let (certificate, key, its) = (certificate.clone(), key.clone_key(), gauge.clone());
+        let probes = Arc::new(Probes::default());
+        std::thread::Builder::new()
+            .name("told".into())
+            .spawn(move || {
+                location_thread(
+                    0,
+                    Some(told),
+                    certificate,
+                    key,
+                    address_tx,
+                    its,
+                    probes,
+                    receiver,
+                    devices,
+                )
             })?;
+        address_rx.recv()?;
+        Ok((gauge, commands))
+    };
+    let moving = |per_second, seconds| -> Result<_, Failure> {
+        let (moved, done) = std_mpsc::channel();
+        relay_commands.send(RelayCommand::Moves {
+            per_second,
+            seconds,
+            done: moved,
+        })?;
+        Ok(done)
+    };
+    let a = &gauges[0];
+    let told_by = push_addresses[0];
+    for (phase, told, step, per_second) in [
+        ("fill", Told::Neighbour(told_by), "still", 0),
+        ("fill", Told::Neighbour(told_by), "moving", told_moves),
+        ("region", Told::Region(told_by), "still", 0),
+        ("region", Told::Region(told_by), "moving", told_moves),
+    ] {
+        settled(a);
+        let mut done = None;
+        if per_second > 0 {
+            done = Some(moving(per_second, told_seconds)?);
             std::thread::sleep(QUIET);
         }
-        let (before, cpu) = (rss(), gauges[0].cpu());
-        gauges[0].gap_us.store(0, Ordering::Relaxed);
-        {
-            let (certificate, key, gauge) = (certificate.clone(), key.clone_key(), new.clone());
-            let (probes, from) = (Arc::new(Probes::default()), push_addresses[0]);
-            std::thread::Builder::new()
-                .name(format!("filled-{step}"))
-                .spawn(move || {
-                    location_thread(
-                        0,
-                        Some(from),
-                        certificate,
-                        key,
-                        address_tx,
-                        gauge,
-                        probes,
-                        commands,
-                        devices,
-                    )
-                })?;
-        }
-        wait_until("filling", Duration::from_secs(60), || {
+        let (before, cpu) = (rss(), a.cpu());
+        a.gap_us.store(0, Ordering::Relaxed);
+        let (new, _commands) = start(told)?;
+        wait_until(phase, moqt_location::FILL_TIME, || {
             new.filled_us.load(Ordering::Relaxed) > 0
         });
         std::thread::sleep(Duration::from_millis(20));
-        let gap = gauges[0].gap_us.load(Ordering::Relaxed);
-        let a_cpu = gauges[0].cpu() - cpu;
+        let gap = a.gap_us.load(Ordering::Relaxed);
+        let a_cpu = a.cpu() - cpu;
         let grown = rss().saturating_sub(before);
         let new_cpu = new.cpu();
-        if per_second > 0 {
+        if let Some(done) = done {
             done.recv()?;
         }
         wait_until("the same devices", Duration::from_secs(10), || {
-            new.devices.load(Ordering::Relaxed) == gauges[0].devices.load(Ordering::Relaxed)
+            new.devices.load(Ordering::Relaxed) == a.devices.load(Ordering::Relaxed)
         });
         println!(
-            "RESULT phase=fill step={step} devices={} seconds={:.3} a_cpu_s={:.3} a_gap_ms={:.1} new_cpu_s={:.3} rss_growth_bytes_per_device={:.0}",
+            "RESULT phase={phase} step={step} devices={} seconds={:.3} a_cpu_s={:.3} a_gap_ms={:.1} new_cpu_s={:.3} rss_growth_bytes_per_device={:.0}",
             new.devices.load(Ordering::Relaxed),
             new.filled_us.load(Ordering::Relaxed) as f64 / 1e6,
             a_cpu.as_secs_f64(),
             gap as f64 / 1e3,
             new_cpu.as_secs_f64(),
             grown as f64 / devices as f64,
+        );
+    }
+
+    // 10. Servers of other regions follow A while devices move.
+    for followers in [0, 1, 5] {
+        let mut told = Vec::new();
+        for _ in 0..followers {
+            let new = start(Told::Region(told_by))?;
+            wait_until("a follower", Duration::from_secs(80), || {
+                new.0.filled_us.load(Ordering::Relaxed) > 0
+            });
+            told.push(new);
+        }
+        settled(a);
+        let (cpu, changes, bytes) = (a.cpu(), a.changes.load(Ordering::Relaxed), loopback_bytes());
+        moving(2_000, 2)?.recv()?;
+        std::thread::sleep(QUIET);
+        settled(a);
+        let changes = (a.changes.load(Ordering::Relaxed) - changes) as f64;
+        println!(
+            "RESULT phase=followers count={followers} changes={changes} a_ns_per_change={:.0} loopback_bytes_per_change={:.0}",
+            (a.cpu() - cpu).as_nanos() as f64 / changes,
+            (loopback_bytes() - bytes) as f64 / changes,
         );
     }
     Ok(())

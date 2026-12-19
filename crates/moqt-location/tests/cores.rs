@@ -276,3 +276,33 @@ async fn what_changes_while_a_whole_list_is_sent_arrives_too() {
     })
     .await;
 }
+
+/// More changes come while the whole list is sent than are kept for one
+/// subscriber. They go out between its portions, so the list is complete
+/// all the same, and is not begun again and again.
+#[tokio::test]
+async fn a_list_goes_out_once_however_many_changes_come_meanwhile() {
+    const DEVICES: u64 = 100_000;
+    /// At each turn of the thread: a portion of the list goes out at one.
+    const CHANGES: u64 = 700;
+    run(async {
+        let setup = setup(1, DEVICES).await;
+        let (server, feed) = (&setup.server, &setup.feeds[0]);
+        let mut changes = 0;
+        within(async {
+            while server.stats().devices < DEVICES {
+                for _ in 0..CHANGES {
+                    changes += 1;
+                    feed.arrived(b"xx/acme/0/0", 1 + changes, 0);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        until(|| server.lookup(b"xx/acme/0/0").unwrap().connect_count == 1 + changes).await;
+        assert!(changes > 2 << 16, "only {changes} changes came meanwhile");
+        assert_eq!(server.stats().snapshots, 1, "{changes} changes meanwhile");
+        assert_eq!(server.stats().devices, DEVICES);
+    })
+    .await;
+}

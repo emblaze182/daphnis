@@ -9,7 +9,7 @@
 //! so a location server that starts catches up from one snapshot.
 
 use crate::hash::{part_of, PARTS};
-use crate::track::{self, Ending, Objects, BACKLOG, TRACK_ALIAS};
+use crate::track::{self, Ending, Objects, Track, BACKLOG, TRACK_ALIAS};
 use crate::{next_connect_count, put_change, track_namespace_of};
 use crate::{Change, Kind, NameMap, MAX_PAYLOAD, TRACK_NAME};
 use moqt::{Message, Parameters};
@@ -17,6 +17,7 @@ use moqt_quic::{Error, Request, Session};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Work over many devices is done in portions: a snapshot is written, and
@@ -445,11 +446,15 @@ impl Feed {
 
     /// Sends the track until the receiver ends it, its groups from `group` on.
     async fn send(&self, session: &Session, track_alias: u64, ending: Ending<'_>, group: u64) {
-        track::send(
+        let track = Track {
             session,
-            track_alias,
+            alias: track_alias,
             ending,
             group,
+            gather: Duration::ZERO,
+        };
+        track::send(
+            track,
             || {
                 let (sender, changes) = mpsc::channel(BACKLOG);
                 self.state.borrow_mut().listeners.push(sender);

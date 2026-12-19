@@ -98,20 +98,24 @@ also holds a SUBSCRIBE for its incoming track. Median of 5 runs.
 ## The location service
 
 `./run moqt-location-test`: two location servers, a relay pushing a million
-devices to both, lookups over the network, and a new location server filled
-from another one, all on loopback. 3 runs, all alike.
+devices to both, lookups over the network, a new location server filled
+from another one, and one of another region that follows it, all on loopback.
+2 to 3 runs each, all alike.
 
 | | Measured |
 |---|---|
 | Memory | 119 to 121 bytes a device: about 120 MB for a million |
 | A location server started empty catches up with a million devices from a relay | in 0.11 to 0.14 s, for 0.11 s of its CPU |
-| The same from another location server | in 0.10 to 0.13 s; the other one spends 0.03 to 0.04 s of CPU, and is away from a 1 ms timer for 3.3 ms at most |
+| The same from another location server | in 0.10 to 0.14 s; the other one spends 0.03 to 0.04 s of CPU, and is away from a 1 ms timer for 3.3 ms at most |
 | With five million | 0.54 to 0.58 s from a relay, 0.52 to 0.61 s from another location server |
-| Meanwhile the relay's thread, which also carries voice, is away from a 1 ms timer | for 2.8 to 3.1 ms; 3.0 to 3.1 ms when idle |
+| Meanwhile a relay's thread, which also carries voice, is away from a 1 ms timer | for 2.8 to 3.1 ms; 3.0 to 3.1 ms when idle |
 | 100,000 devices changing relay every second | 8 to 9 % of a core at each location server, about 0.4 µs a change; 0.2 ms behind at p99 and at most; none needed a new snapshot |
 | The same at the relay that pushes | 10 % of a core, 1.0 µs a move |
 | Finding a device in memory | 92 to 101 ns |
 | Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 52 µs at the median and 62 to 68 µs at p99, 21 µs of the server's CPU each |
+| A location server of another region is told a million devices | in 0.20 to 0.22 s, 0.1 s of it waiting for more to send along; five million in 0.60 s |
+| The same with 200 ms there and back, simulated | a million in 5.4 s; five million in 19 s, also while 3,300 changes a second come; the one that tells is away from a 1 ms timer for 7.4 ms at most (30 ms once, with a build running beside it) |
+| Each server of another region that follows, at 4,000 changes a second | 17 to 24 bytes a change on the way to it, and 0.6 to 1.9 µs of CPU at the one that tells, with five following |
 | Lookups over the network, 64 waiting at once | 392,000 to 396,000 a second at 71 % of a core, 1.8 µs each; answered in 162 to 164 µs at the median and 289 to 291 µs at p99 |
 
 The same test lets a core relay take that list as the list of a relay below,

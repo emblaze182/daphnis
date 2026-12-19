@@ -71,8 +71,11 @@ feed, a location server catching up, devices moving at rising rates
 network with 1 and 64 in flight (`--lookup-windows`), a core relay that takes
 the feed as a relay below's, over two links that then close, and a relay below
 with 10,000 and 50,000 waiting subscriptions (`--waiting`) whose link closes,
-and a new location server filled from another, while nothing changes and while
-20,000 devices a second move.
+a new location server filled from another, and one of another region that
+follows it, each while nothing changes and while 20,000 devices a second move
+(`--told-moves`, for `--told-seconds`), and devices moving while 0, 1 and 5
+servers of other regions follow. The follower connects from 127.0.0.2, so that
+`tc` can give that connection alone a long way.
 Where a relay's thread also carries voice, the longest it was away from a 1 ms
 timer.
 One `RESULT phase=…` line per phase or step.

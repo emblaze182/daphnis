@@ -11,8 +11,12 @@ before the latest changes to the memory a connection takes.
 
 ## Not built
 
-- **Regions that share locations.** Location servers of one region know every
-  device in it; a region does not yet tell another.
+- **Core relays that find each other across regions.** Location servers of all
+  regions know every device, but a core relay reaches only the relays given to
+  it as `--peer`, and asks each of them for what is watched by prefix. That
+  is a list to keep by hand, and grows with every relay.
+- **Less traffic when a relay connects again to a location server:** it
+  sends its whole list, though the server may have most of it.
 - **A relay of several cores** cannot yet link up to a relay above or answer
   local discovery: relays below run on one core.
 - **A server in a call that moves** is not followed without a gap: its track

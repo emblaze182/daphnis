@@ -11,7 +11,8 @@ dropped, unless it has connected again meanwhile.
 It needs no disk and no database. A location server that starts is filled
 from another one of its region, within a second or so
 ([below](#a-server-that-starts)), and by the relays as they connect again,
-which takes them up to a minute.
+which takes them up to a minute. The devices of other regions it learns from
+their location servers ([Other regions](#other-regions)).
 
 | Option | Default | What it does |
 |---|---|---|
@@ -20,8 +21,9 @@ which takes them up to a minute.
 | `--listen ADDRESS` | `[::]:4460` | Where core relays push their devices |
 | `--lookup-listen ADDRESS` | `[::]:4461` | Where call servers and core relays ask where a device is. Same certificate |
 | `--fill-from ADDRESS[,ADDRESS]` | none | The region's other location servers, where relays push to them (port 4460): a server that starts takes the whole table from one of them |
-| `--fill-name NAME` | `localhost` | The name in their certificates, one for all, as relays use |
-| `--fill-trust FILE` | `--issuer` | Their certificate, or their issuer's, DER. Needed only without `--issuer` |
+| `--other-region ADDRESS[,ADDRESS]` | none | The location servers of another region, where relays push to them (port 4460). Repeat for each other region: this server follows one location server of each |
+| `--location-server-name NAME` | `localhost` | The name in the certificates of all these location servers, one for all, as relays use |
+| `--location-trust FILE` | `--issuer` | Their certificate, or their issuer's, DER. Needed only without `--issuer` |
 | `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
 | `--cert FILE`, `--key FILE` | | Its certificate and PKCS#8 key, DER. Give these or `--self-signed` |
 | `--max-waiting N` | `10000` | Most lookups one lookup connection may have waiting at once; one more is answered busy. A core relay keeps one waiting for each track it sends after a device |
@@ -44,7 +46,7 @@ With `--issuer`:
 - Only a core relay may push, and only under its own name.
 - Only call servers and core relays may look devices up; anyone else is
   closed with application error 1, `not allowed to look up`.
-- Only another location server is given the whole table.
+- Only another location server is given the table.
 
 Without `--issuer`, anyone may push and look up: for trying it out only.
 
@@ -61,7 +63,7 @@ list may go to all: a server's own address in it does no harm.
 ```sh
 location-server --network relay-net \
   --cert ls2.der --key ls2.key.der --issuer issuer.der \
-  --fill-from 10.0.0.5:4460 --fill-name ls.location-server.relay-net
+  --fill-from 10.0.0.5:4460 --location-server-name ls.location-server.relay-net
 ```
 
 - It asks them in turn, about every second, until one that is full itself
@@ -81,6 +83,35 @@ location-server --network relay-net \
 
 Without `--fill-from` a server that starts says "not found" of every device
 whose relay has not connected to it yet.
+
+## Other regions
+
+Give every location server the location servers of each other region, one
+`--other-region` a region, and in those regions the ones of this. In a file it
+is a list:
+
+```toml
+fill-from    = "10.0.0.6:4460"
+other-region = ["10.1.0.5:4460,10.1.0.6:4460", "10.2.0.5:4460,10.2.0.6:4460"]
+```
+
+- It follows one server of each region and prints `told by another region's
+  location server at ADDRESS in T: N devices known`. When that one is lost, it
+  follows the region's next one.
+- It then knows every device of every region: plan memory for all of them, 150
+  MB a million.
+- Core relays push to the location servers of their own region only. Relay
+  names must differ between regions: `relay NAME pushes in two regions: one is
+  ignored` says that two have the same.
+- While a region is cut off, its devices are still found where they were
+  last known, for a day at most. One that connects in another region is found
+  there at once.
+- A server that starts answers "busy" for a device it does not know until it
+  has heard of every region, 90 s at most: `N other regions not heard of
+  within 90s`.
+
+To reach a device in another region, a core relay needs the relay that has it
+as a `--peer` ([Core relay](relay-options.md#location-servers-core-relay)).
 
 ## Renewal
 

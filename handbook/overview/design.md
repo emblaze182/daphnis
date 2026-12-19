@@ -78,9 +78,10 @@ kept apart, and the main readers of what comes from the network are fuzzed
 
 **Chosen.** Where every device is lives in memory, in location servers that
 hold nothing else. Every location server of a region holds every device, from
-the relays, each of which pushes its devices to every location server. Only a
-server that starts takes the table from another one, until the relays have
-connected to it.
+the relays, each of which pushes its devices to every location server of its
+region. Only a server that starts takes the table from another one, until the
+relays have connected to it. The regions tell each other: a location server
+follows one of each other region, so each holds every device of the network.
 
 **Why.**
 - Device locations change all the time. A database with disks, replication
@@ -93,13 +94,20 @@ connected to it.
   which takes them up to a minute. So there is no primary, no consensus and no
   recovery: a broken copy is thrown away and started again.
 - The core relays carry voice. A server that fills another carries none, so
-  the relays may take their time.
+  the relays may take their time; and a relay that pushed to every region
+  would send each change as often as there are location servers.
+- A region cut off from the others is not a region without devices: what it
+  told stays as last known. The device's connect count decides which of two
+  reports is newer, so no region needs to agree with another on anything.
 
 **Turned down.** A database of any kind; every core relay holding the whole
 table (every relay would pay for every device); a home relay for each device
 chosen by hash (the table is better kept apart from the relays that carry the
 connections, and whole, so a region cut off from others still finds all its
-devices).
+devices); every core relay pushing to the location servers of every region (it
+costs the relays, which carry voice, and each new region means new settings at
+every relay); three location servers for the whole world (a region cut off
+could not find even its own devices).
 
 ## Which session is newer: the device's clock
 

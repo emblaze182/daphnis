@@ -11,7 +11,7 @@ something goes wrong. The commands and options are in Part 2:
 |---|---|---|
 | Core relays | as many as the devices need, in each region | servers with public addresses, one relay per CPU core |
 | Relays below | one or more per site or access network, as wanted | at the site; a relay below runs on one core |
-| Location servers | two or more per region | any server; memory for 150 MB per million devices |
+| Location servers | two or more per region | any server; memory for 150 MB per million devices, of all regions together |
 | Directors | two or more | servers with public addresses |
 | Issuer | one | a host of its own, its keys protected |
 | Factory CA | one | an offline station where devices are made |
@@ -85,6 +85,7 @@ Renewal needs nobody. The operator's part:
 | A relay dies | Its devices notice at their idle time, then reconnect at a random moment within their window. A running call is silent until then (85 s in a test with a 75 s idle time) and goes on when the device is back, within 6 minutes; voice sent meanwhile is lost. A call whose server was connected to that relay is lost, unless the server connects again and publishes anew. |
 | A relay core panics | On a relay of several cores that can drain: that core refuses new connections at once, its devices reconnect elsewhere, the other cores drain, and the program exits for its supervisor to start it again. Any other relay exits at once. |
 | A location server | Nothing, if there is another: relays push to all, askers use the next. One that comes back is filled from another in about a second, answers "busy" until then, and the relays push to it again within a minute. |
+| All location servers of a region, or the way to it | Other regions go on finding its devices where they were last known, for a day at most, and a device that connects elsewhere is found there at once. Location servers that start again are told by the other regions what those last knew. Calls that run go on. |
 | A director | Nothing for devices that have an answer: it holds an hour. Others ask the next director. |
 | The issuer | Nothing for days (see above). |
 | The link between core relays | Calls across it pause; they were back 0.9 s after the path at the median, 1.9 s at most. A device whose track ended meanwhile has to publish it again ([Writing a device](../building/device.md#sending-and-receiving)). |

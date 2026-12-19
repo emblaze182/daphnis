@@ -47,7 +47,8 @@ polls. Something sent to a device that moves follows it to its new relay.
 `a_track_sent_after_a_device_that_was_gone_reaches_it_when_it_comes_back`,
 `a_publish_into_a_device_follows_it_to_another_core_relay_and_loses_nothing`,
 `a_new_server_is_filled_by_its_neighbour_before_any_relay_connects`,
-`a_server_being_filled_is_busy_and_the_asker_goes_on`.
+`a_server_being_filled_is_busy_and_the_asker_goes_on`,
+`every_region_knows_every_device`, `a_region_cut_off_is_last_known`.
 Measured (`./run moqt-location-test`): a location server holds a million
 devices in about 120 bytes each; one that starts empty has them all in 0.10 to
 0.14 s, from a relay or from another location server; 100,000 devices changing
@@ -56,8 +57,8 @@ answered in 52 µs at the median. When it
 was built, a relay followed a device that moved, with nothing else running,
 in 70 to 88 µs.
 
-**Built:** yes, within one region. Location servers of different regions do
-not share their tables yet.
+**Built:** yes, across regions too. A core relay must be told of every other
+one it is to reach, in its own region and in others.
 
 ### 3. A server watches many devices across the network
 

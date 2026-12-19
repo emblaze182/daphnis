@@ -110,7 +110,9 @@ A new device shows its birth certificate, to a director and to the door only.
   further.
 - **Location servers** take device locations only from core relays, each only
   under its own name, answer lookups only from call servers and core
-  relays, and give the whole table only to another location server.
+  relays, and give their table only to another location server. Those of
+  different regions believe each other: one that was broken into could
+  misplace any device, in every region.
 - **Names the network keeps.** Namespaces that start with a dot are the
   network's own. A device may only read the list of directors there, and
   each server may use only its own renewal path.

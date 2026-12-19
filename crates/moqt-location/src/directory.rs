@@ -1,12 +1,19 @@
 //! The table of where every device is, as a location server keeps it. No
-//! I/O: [`crate::LocationServer`] feeds it from the relays, and while the
-//! server is being filled from another location server of its region.
+//! I/O: [`crate::LocationServer`] feeds it from the relays of its region,
+//! from the location servers of the others, and while it is being filled from
+//! another one of its own.
 
 use crate::hash::{part_of, PARTS};
-use crate::records::{put_line, put_source, Record};
+use crate::records::{put_line, put_source, Has, Record};
 use crate::track::Objects;
 use crate::{Change, NameMap, MAX_PAYLOAD, PORTION};
 use std::rc::Rc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// How long a device of another region is last known for, once nobody there
+/// tells of its relay any more.
+pub(crate) const KEEP: Duration = Duration::from_secs(86_400);
 
 /// Where a device was last seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +153,14 @@ pub(crate) enum Told {
     Soon,
     /// The source itself.
     ByItself,
+    /// A location server of the source's own region, which is another than
+    /// this one's, and does not have all its lines itself yet.
+    RegionSoon,
+    /// A location server of the source's own region, another than this one's.
+    ByRegion,
+    /// Nobody now. What a server of its region told stays until then, unless
+    /// that region tells again: only the way to it may be cut.
+    LastKnown { until: Instant },
 }
 
 struct RelayState {
@@ -195,6 +210,8 @@ pub struct Directory {
     /// The table, in `PARTS` parts.
     parts: Box<[Part]>,
     relays: Vec<RelayState>,
+    /// The relays' numbers, by their names.
+    numbers: NameMap<Box<[u8]>, u32>,
     stats: DirectoryStats,
     /// The highest connect count accepted; set from the clock.
     count_limit: u64,
@@ -205,6 +222,7 @@ impl Default for Directory {
         Directory {
             parts: (0..PARTS).map(|_| Part::default()).collect(),
             relays: Vec::new(),
+            numbers: NameMap::default(),
             stats: DirectoryStats::default(),
             count_limit: u64::MAX,
         }
@@ -230,20 +248,27 @@ impl Directory {
     /// Registers core `core` of a relay server with a relay per core,
     /// or finds it again: a source of its own.
     pub fn relay_core(&mut self, name: &str, core: Option<u8>) -> u32 {
-        if let Some(at) = self
-            .relays
-            .iter()
-            .position(|relay| &*relay.name == name && relay.core == core)
-        {
-            return at as u32;
+        let of_core;
+        let key = match core {
+            None => name.as_bytes(),
+            // No name has this byte: names are UTF-8.
+            Some(core) => {
+                of_core = [name.as_bytes(), &[0xFF, core]].concat();
+                &of_core
+            }
+        };
+        if let Some(&number) = self.numbers.get(key) {
+            return number;
         }
+        let number = self.relays.len() as u32;
+        self.numbers.insert(key.into(), number);
         self.relays.push(RelayState {
             name: name.into(),
             core,
             told: Told::ByNobody,
             generation: 0,
         });
-        (self.relays.len() - 1) as u32
+        number
     }
 
     pub fn lookup(&self, device: &[u8]) -> Option<Found> {
@@ -283,10 +308,15 @@ impl Directory {
 
     /// The relay's snapshot is complete: its devices that the snapshot did
     /// not confirm are gone. `left` is told of each: its name, its connect
-    /// count, and the relay it was at if that is another one.
-    pub fn snapshot_ended(&mut self, relay: u32, mut left: impl FnMut(&[u8], u64, Option<&str>)) {
+    /// count, and the relay it was at if that is another one. Returns whether
+    /// it is the relay's first since it tells its devices itself.
+    pub fn snapshot_ended(
+        &mut self,
+        relay: u32,
+        mut left: impl FnMut(&[u8], u64, Option<&str>),
+    ) -> bool {
         let relays = &mut self.relays;
-        relays[relay as usize].told = Told::ByItself;
+        let told = std::mem::replace(&mut relays[relay as usize].told, Told::ByItself);
         let generation = relays[relay as usize].generation;
         self.stats.dropped += drop_everywhere(
             &mut self.parts,
@@ -296,6 +326,7 @@ impl Directory {
                 left(device, entry.connect_count, at);
             },
         );
+        told != Told::ByItself
     }
 
     /// The relay is lost: none of the devices it reported can be reached
@@ -303,7 +334,7 @@ impl Directory {
     /// Returns whether the relay told its devices itself until now.
     pub fn relay_lost(&mut self, relay: u32) -> bool {
         let told = self.relays[relay as usize].told;
-        if matches!(told, Told::ByCopy | Told::Before) {
+        if !matches!(told, Told::ByNobody | Told::Soon | Told::ByItself) {
             return false;
         }
         self.relays[relay as usize].told = Told::ByNobody;
@@ -325,7 +356,17 @@ impl Directory {
             self.stats.counts_ahead += 1;
             return Applied::Nothing;
         }
-        let generation = self.relays[source as usize].generation;
+        let RelayState {
+            generation, told, ..
+        } = self.relays[source as usize];
+        // Another region's servers hear of a relay once it pushes here, so
+        // every line of its first snapshot is news to them, also one known
+        // here from elsewhere.
+        let confirmed = if told == Told::Soon {
+            Applied::Here
+        } else {
+            Applied::Nothing
+        };
         let relay = match &change.at {
             Some(at) => self.relay(&String::from_utf8_lossy(at)),
             None => source,
@@ -374,7 +415,7 @@ impl Directory {
             Some(entry) if entry.connect_count == change.connect_count && entry.relay == relay => {
                 if entry.source == source {
                     entry.generation = generation;
-                    return Applied::Nothing;
+                    return confirmed;
                 }
                 // Reported by one more core relay: a claim more, whatever
                 // order the reports come in.
@@ -382,7 +423,7 @@ impl Directory {
                 let list = others.entry(device.into()).or_default();
                 if let Some(claim) = list.iter_mut().find(|claim| claim.source == source) {
                     claim.generation = generation;
-                    return Applied::Nothing;
+                    return confirmed;
                 }
                 list.push(Claim { source, generation });
             }
@@ -435,20 +476,31 @@ impl Directory {
         }
     }
 
-    /// The other server names a source that tells it its devices.
-    pub(crate) fn copy_names(&mut self, source: u32) {
+    /// The other server names a source that tells it its devices, or one of
+    /// another region: what it has of that one is last known here.
+    pub(crate) fn copy_names(&mut self, source: u32, has: Has, now: Instant) {
         let told = &mut self.relays[source as usize].told;
-        if matches!(told, Told::ByNobody | Told::Before) {
-            *told = Told::ByCopy;
+        if matches!(told, Told::ByNobody | Told::Before | Told::LastKnown { .. }) {
+            *told = match has {
+                Has::All | Has::Part => Told::ByCopy,
+                Has::Heard(keep) => {
+                    let keep = Duration::from_secs(keep.into()).min(KEEP);
+                    Told::LastKnown { until: now + keep }
+                }
+            };
         }
     }
 
     /// Applies one line of the other server's table, or a change of it.
     pub(crate) fn copy_line(&mut self, source: u32, change: &Change) -> Applied {
-        if self.relays[source as usize].told == Told::ByCopy {
+        if matches!(
+            self.relays[source as usize].told,
+            Told::ByCopy | Told::LastKnown { .. }
+        ) {
             return self.apply(source, change);
         }
-        // The source tells this line itself, or has taken it back already.
+        // The source tells this line itself, here or to a server of its own
+        // region that this one follows, or has taken it back already.
         // But the device did connect there, so an older line is outdated.
         self.stats.changes += 1;
         let device = change.device.as_slice();
@@ -496,7 +548,219 @@ impl Directory {
     }
 }
 
-/// Filling another location server from this table.
+/// The sources one location server of another region tells of, by their
+/// numbers here.
+#[derive(Default)]
+pub(crate) struct Region {
+    told: Vec<InRegion>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InRegion {
+    #[default]
+    No,
+    /// Not named again yet since it began to tell all it has once more.
+    Before,
+    Yes,
+    /// It tells what it last knew of it, nobody here having known it.
+    LastKnown,
+}
+
+impl Region {
+    /// It begins to tell all it has, or begins again.
+    pub(crate) fn started(&mut self) {
+        for told in &mut self.told {
+            *told = match told {
+                InRegion::Yes | InRegion::Before => InRegion::Before,
+                InRegion::No | InRegion::LastKnown => InRegion::No,
+            };
+        }
+    }
+
+    fn of(&self, source: u32) -> InRegion {
+        self.told.get(source as usize).copied().unwrap_or_default()
+    }
+}
+
+/// Being told by a location server of another region what its own relays
+/// have. Nothing is dropped because someone was lost there: it stays as last
+/// known until the device connects elsewhere or its relay is told of again.
+/// The other server also tells what it last knew of relays nobody tells it
+/// of, as those of a region whose servers have all just started: that is
+/// taken where nothing is known of the relay.
+impl Directory {
+    /// The other server names a source, all of whose lines follow. They are
+    /// not taken if another region tells of it already, or it pushes here
+    /// itself. Returns false if that should not be, as both regions have it:
+    /// what one only last knew of it is no such case.
+    pub(crate) fn region_names(
+        &mut self,
+        region: &mut Region,
+        source: u32,
+        has: Has,
+        now: Instant,
+    ) -> bool {
+        let tells = self.tells_of(region, source);
+        let relay = &mut self.relays[source as usize];
+        let (told, as_what) = match has {
+            Has::All => (Told::ByRegion, InRegion::Yes),
+            Has::Part => (Told::RegionSoon, InRegion::Yes),
+            Has::Heard(keep) => {
+                let keep = Duration::from_secs(keep.into()).min(KEEP);
+                (Told::LastKnown { until: now + keep }, InRegion::LastKnown)
+            }
+        };
+        let free = match relay.told {
+            Told::ByNobody => true,
+            Told::LastKnown { .. } => as_what == InRegion::Yes,
+            _ => tells && as_what == InRegion::Yes,
+        };
+        if free {
+            relay.generation = relay.generation.wrapping_add(1);
+            relay.told = told;
+            let at = source as usize;
+            if region.told.len() <= at {
+                region.told.resize(at + 1, InRegion::No);
+            }
+            region.told[at] = as_what;
+        }
+        free || as_what == InRegion::LastKnown
+    }
+
+    /// Applies one line of the other server's, or a change of it.
+    pub(crate) fn region_line(&mut self, region: &Region, source: u32, change: &Change) -> Applied {
+        let last_known = region.of(source) == InRegion::LastKnown
+            && matches!(self.relays[source as usize].told, Told::LastKnown { .. });
+        if !last_known && !self.tells_of(region, source) {
+            return Applied::Nothing;
+        }
+        self.apply(source, change)
+    }
+
+    /// Whether that server is the one to tell of a source: it named it, and
+    /// the source has not begun to push here itself since.
+    fn tells_of(&self, region: &Region, source: u32) -> bool {
+        matches!(region.of(source), InRegion::Before | InRegion::Yes)
+            && matches!(
+                self.relays[source as usize].told,
+                Told::RegionSoon | Told::ByRegion
+            )
+    }
+
+    /// The other server has all lines of a source now, and has sent them
+    /// unless it is still `telling` all it has.
+    pub(crate) fn region_whole(&mut self, region: &Region, source: u32, telling: bool) {
+        if !self.tells_of(region, source) {
+            return;
+        }
+        let relay = &mut self.relays[source as usize];
+        relay.told = Told::ByRegion;
+        let generation = relay.generation;
+        if !telling {
+            self.stats.dropped += drop_everywhere(
+                &mut self.parts,
+                |claim| claim.source == source && claim.generation != generation,
+                |_, _| {},
+            );
+        }
+    }
+
+    /// Nobody tells of a source of another region any more.
+    pub(crate) fn region_lost(&mut self, region: &mut Region, source: u32, now: Instant) {
+        if self.tells_of(region, source) {
+            self.relays[source as usize].told = Told::LastKnown { until: now + KEEP };
+        }
+        if let Some(told) = region.told.get_mut(source as usize) {
+            *told = InRegion::No;
+        }
+    }
+
+    /// The other server has told all it has: of each source it has whole, a
+    /// device it did not confirm is gone, and a source it did not name is
+    /// lost there.
+    pub(crate) fn region_told(&mut self, region: &mut Region, now: Instant) {
+        for source in 0..region.told.len() as u32 {
+            if region.of(source) == InRegion::Before {
+                self.region_lost(region, source, now);
+            }
+        }
+        let relays = &self.relays;
+        self.stats.dropped += drop_everywhere(
+            &mut self.parts,
+            |claim| {
+                let source = &relays[claim.source as usize];
+                source.told == Told::ByRegion
+                    && claim.generation != source.generation
+                    && region.of(claim.source) == InRegion::Yes
+            },
+            |_, _| {},
+        );
+    }
+
+    /// The other server is gone, with all it told of.
+    pub(crate) fn region_gone(&mut self, mut region: Region, now: Instant) {
+        for source in 0..region.told.len() as u32 {
+            self.region_lost(&mut region, source, now);
+        }
+    }
+
+    /// Forgets what was last known for long enough.
+    pub(crate) fn forget_last_known(&mut self, now: Instant) {
+        let over = |told: Told| matches!(told, Told::LastKnown { until } if until <= now);
+        if !self.relays.iter().any(|relay| over(relay.told)) {
+            return;
+        }
+        let relays = &self.relays;
+        self.stats.dropped += drop_everywhere(
+            &mut self.parts,
+            |claim| over(relays[claim.source as usize].told),
+            |_, _| {},
+        );
+        for relay in &mut self.relays {
+            if over(relay.told) {
+                relay.told = Told::ByNobody;
+            }
+        }
+    }
+}
+
+/// What of the table another location server is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// All of it: to a server of this region that starts.
+    Whole,
+    /// What the relays that push here have, and what was last known of relays
+    /// nobody tells of: to a server of another region.
+    Own,
+}
+
+impl RelayState {
+    /// Whether another server is given its lines.
+    fn within(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Whole => self.told != Told::ByNobody,
+            Scope::Own => matches!(
+                self.told,
+                Told::Soon | Told::ByItself | Told::LastKnown { .. }
+            ),
+        }
+    }
+
+    /// What this server has of its lines, for another one.
+    fn has(&self) -> Has {
+        match self.told {
+            Told::ByItself | Told::ByCopy | Told::Before => Has::All,
+            Told::Soon | Told::ByNobody => Has::Part,
+            Told::RegionSoon | Told::ByRegion => Has::Heard(KEEP.as_secs() as u32),
+            Told::LastKnown { until } => {
+                let left = until.saturating_duration_since(Instant::now());
+                Has::Heard(left.min(KEEP).as_secs() as u32)
+            }
+        }
+    }
+}
+
+/// Telling another location server from this table.
 impl Directory {
     /// The record that names a source.
     pub(crate) fn source(&self, source: u32) -> Record {
@@ -505,6 +769,7 @@ impl Directory {
             source,
             name: relay.name.clone(),
             core: relay.core,
+            has: relay.has(),
         }
     }
 
@@ -517,20 +782,26 @@ impl Directory {
         }
         if !std::mem::replace(&mut named[at], true) {
             let relay = &self.relays[at];
-            put_source(&mut out.bytes, source, &relay.name, relay.core);
+            put_source(&mut out.bytes, source, &relay.name, relay.core, relay.has());
         }
     }
 
     /// Writes one portion of the table, from `part` on, as records, and
     /// returns the part to go on from. `named` has the sources named so far.
-    pub(crate) fn portion(&self, part: usize, named: &mut Vec<bool>, out: &mut Objects) -> usize {
+    pub(crate) fn portion(
+        &self,
+        scope: Scope,
+        part: usize,
+        named: &mut Vec<bool>,
+        out: &mut Objects,
+    ) -> usize {
         let mut until = part;
         let mut lines = 0;
         while until < PARTS && lines < PORTION {
             lines += self.parts[until].entries.len();
             until += 1;
         }
-        self.parts_until(part, until, named, out);
+        self.parts_until(scope, part, until, named, out);
         until
     }
 
@@ -538,6 +809,7 @@ impl Directory {
     /// the start are named there, as one may have no line.
     pub(crate) fn parts_until(
         &self,
+        scope: Scope,
         part: usize,
         until: usize,
         named: &mut Vec<bool>,
@@ -546,7 +818,7 @@ impl Directory {
         if part == 0 {
             named.clear();
             for (source, relay) in self.relays.iter().enumerate() {
-                if relay.told != Told::ByNobody {
+                if relay.within(scope) {
                     self.name(source as u32, named, out);
                 }
             }
@@ -556,6 +828,9 @@ impl Directory {
                 let further = entry.shared.then(|| &others[device]);
                 let further = further.into_iter().flatten().map(|claim| claim.source);
                 for source in std::iter::once(entry.source).chain(further) {
+                    if !self.relays[source as usize].within(scope) {
+                        continue;
+                    }
                     if out.open() >= MAX_PAYLOAD {
                         out.close();
                     }
@@ -750,5 +1025,154 @@ mod tests {
         directory.apply(core, &below("4711", "l2"));
         directory.relay_lost(core);
         assert_eq!(directory.stats().devices, 0);
+    }
+
+    /// A relay known from another region begins to push here: those who
+    /// follow this server are told each of its lines, as they hear of it for
+    /// the first time.
+    #[test]
+    fn a_relay_that_pushes_here_at_last_is_news_line_by_line() {
+        let mut directory = Directory::new();
+        let source = directory.relay("w1");
+        let now = Instant::now();
+        directory.copy_names(source, Has::Heard(100), now);
+        assert_eq!(directory.copy_line(source, &here("4711", 1)), Applied::Here);
+        assert!(directory.snapshot_started(source));
+        assert_eq!(directory.apply(source, &here("4711", 1)), Applied::Here);
+        assert!(directory.snapshot_ended(source, |_, _, _| {}));
+        assert!(!directory.snapshot_started(source));
+        assert_eq!(directory.apply(source, &here("4711", 1)), Applied::Nothing);
+        assert!(!directory.snapshot_ended(source, |_, _, _| {}));
+    }
+
+    /// What was last known goes after a day, or after what was left of it at
+    /// the server that passed it on. Nothing else does.
+    #[test]
+    fn what_was_last_known_is_forgotten_after_a_day() {
+        let mut directory = Directory::new();
+        let now = Instant::now();
+        let seconds = |seconds| now + Duration::from_secs(seconds);
+        let [own, lost, passed_on] = ["e1", "w1", "s1"].map(|name| directory.relay(name));
+        directory.snapshot_started(own);
+        directory.apply(own, &here("1", 1));
+        directory.snapshot_ended(own, |_, _, _| {});
+        let mut region = Region::default();
+        assert!(directory.region_names(&mut region, lost, Has::All, now));
+        directory.region_line(&region, lost, &here("2", 1));
+        directory.region_told(&mut region, now);
+        directory.copy_names(passed_on, Has::Heard(100), now);
+        directory.copy_line(passed_on, &here("3", 1));
+        let left = |directory: &mut Directory, at| {
+            directory.forget_last_known(at);
+            ["1", "2", "3"].map(|device| directory.lookup(device.as_bytes()).is_some())
+        };
+        assert_eq!(left(&mut directory, seconds(99)), [true, true, true]);
+        assert_eq!(left(&mut directory, seconds(100)), [true, true, false]);
+        directory.region_gone(region, seconds(200));
+        assert_eq!(left(&mut directory, seconds(86_599)), [true, true, false]);
+        assert_eq!(left(&mut directory, seconds(86_600)), [true, false, false]);
+        assert_eq!(left(&mut directory, seconds(200_000)), [true, false, false]);
+    }
+
+    /// Two regions tell of their relays at the same time. The end of what
+    /// one tells takes away nothing of the other, which is not through.
+    #[test]
+    fn a_region_that_has_told_all_takes_nothing_from_another() {
+        let mut directory = Directory::new();
+        let now = Instant::now();
+        let [west, south] = ["w1", "s1"].map(|name| directory.relay(name));
+        let mut regions = [Region::default(), Region::default()];
+        for (region, source, device) in [(0, west, "1"), (1, south, "2")] {
+            let region = &mut regions[region];
+            assert!(directory.region_names(region, source, Has::All, now));
+            directory.region_line(region, source, &here(device, 1));
+            directory.region_told(region, now);
+        }
+        let [west_tells, south_tells] = &mut regions;
+        // Both begin again; the west is through, with nothing.
+        south_tells.started();
+        assert!(directory.region_names(south_tells, south, Has::All, now));
+        west_tells.started();
+        assert!(directory.region_names(west_tells, west, Has::All, now));
+        directory.region_told(west_tells, now);
+        assert_eq!(directory.lookup(b"1"), None);
+        assert!(directory.lookup(b"2").is_some());
+        directory.region_told(south_tells, now);
+        assert_eq!(directory.lookup(b"2"), None);
+    }
+
+    /// Two regions tell of a relay of the same name: the first is believed,
+    /// for as long as it tells of it.
+    #[test]
+    fn of_two_regions_with_one_relay_the_first_is_believed() {
+        let mut directory = Directory::new();
+        let now = Instant::now();
+        let relay = directory.relay("c1");
+        let [mut west, mut south] = [Region::default(), Region::default()];
+        assert!(directory.region_names(&mut west, relay, Has::All, now));
+        directory.region_line(&west, relay, &here("1", 1));
+        directory.region_told(&mut west, now);
+        assert!(!directory.region_names(&mut south, relay, Has::All, now));
+        assert_eq!(
+            directory.region_line(&south, relay, &here("2", 1)),
+            Applied::Nothing
+        );
+        directory.region_told(&mut south, now);
+        directory.region_gone(south, now);
+        assert!(directory.lookup(b"1").is_some());
+        assert_eq!(directory.lookup(b"2"), None);
+        directory.region_gone(west, now);
+        let mut south = Region::default();
+        assert!(directory.region_names(&mut south, relay, Has::All, now));
+        assert_eq!(
+            directory.region_line(&south, relay, &here("2", 1)),
+            Applied::Here
+        );
+    }
+
+    /// A server of another region that was too far behind to be told that a
+    /// relay was lost there, and is told everything again, does not hear of
+    /// the relay: it is last known from then on, not told of for ever.
+    #[test]
+    fn a_relay_not_named_again_is_last_known() {
+        let mut directory = Directory::new();
+        let now = Instant::now();
+        let west = directory.relay("w1");
+        let mut region = Region::default();
+        assert!(directory.region_names(&mut region, west, Has::All, now));
+        directory.region_line(&region, west, &here("1", 1));
+        directory.region_told(&mut region, now);
+        region.started();
+        directory.region_told(&mut region, now);
+        assert!(directory.lookup(b"1").is_some());
+        assert!(matches!(
+            directory.relays[west as usize].told,
+            Told::LastKnown { .. }
+        ));
+        directory.forget_last_known(now + KEEP);
+        assert_eq!(directory.lookup(b"1"), None);
+    }
+
+    /// What this server last knew of a relay is not mixed with what another
+    /// one did: it may know of a device that it is gone.
+    #[test]
+    fn what_is_last_known_here_counts_over_what_another_last_knew() {
+        let mut directory = Directory::new();
+        let now = Instant::now();
+        let west = directory.relay("w1");
+        let mut region = Region::default();
+        assert!(directory.region_names(&mut region, west, Has::All, now));
+        directory.region_line(&region, west, &here("1", 1));
+        directory.region_line(&region, west, &gone("1", 1));
+        directory.region_gone(region, now);
+        let mut other = Region::default();
+        directory.region_names(&mut other, west, Has::Heard(100), now);
+        directory.region_line(&other, west, &here("1", 1));
+        directory.region_told(&mut other, now);
+        assert_eq!(directory.lookup(b"1"), None);
+        // Its region's word does.
+        assert!(directory.region_names(&mut other, west, Has::Part, now));
+        directory.region_line(&other, west, &here("1", 1));
+        assert!(directory.lookup(b"1").is_some());
     }
 }

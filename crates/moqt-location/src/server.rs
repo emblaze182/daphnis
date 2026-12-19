@@ -10,6 +10,9 @@
 //! core relays.
 
 mod copy;
+mod region;
+#[cfg(test)]
+mod simulation;
 
 pub use copy::FILL_TIME;
 
@@ -40,11 +43,14 @@ struct Inner {
     /// devices when the old one ends.
     current: RefCell<HashMap<u32, u64>>,
     next_session: Cell<u64>,
-    /// The location servers being filled from this table: every change in
-    /// it goes to each.
+    /// The location servers being filled from this table, and those of other
+    /// regions: every change that a relay tells here goes to each.
     copies: RefCell<Vec<mpsc::Sender<Record>>>,
     /// This one being filled itself.
     filling: copy::Filling,
+    /// Other regions that have not told all their relays have since this
+    /// server started.
+    untold: Cell<usize>,
     /// Peers must show a certificate with a role allowed here.
     checking: bool,
     /// What it shows, when it renews: no connection outlives the
@@ -480,14 +486,16 @@ impl LocationServer {
             let refused = match relay_name(&request) {
                 Some(relay) if self.may_push(session, relay) => break request,
                 Some(_) => refusal(request_error::UNAUTHORIZED, "only that core relay"),
-                None if copy::asked(&request) => match self.copy_refused(session) {
-                    Some(refused) => refused,
-                    None => {
-                        self.give_copy(request, session).await;
-                        return Followed::Nothing;
-                    }
+                None => match copy::asked(&request) {
+                    Some(scope) => match self.copy_refused(session, scope) {
+                        Some(refused) => refused,
+                        None => {
+                            self.give_copy(request, session, scope).await;
+                            return Followed::Nothing;
+                        }
+                    },
+                    None => refusal(request_error::NOT_SUPPORTED, "only location updates here"),
                 },
-                None => refusal(request_error::NOT_SUPPORTED, "only location updates here"),
             };
             let _ = request.reject(refused).await;
         };
@@ -532,7 +540,7 @@ impl LocationServer {
         self.apply(relay, changes);
         if kind == Kind::SnapshotEnd {
             let mut directory = self.inner.directory.borrow_mut();
-            directory.snapshot_ended(relay, |device, connect_count, at| {
+            let first = directory.snapshot_ended(relay, |device, connect_count, at| {
                 self.pass_on(|| Record::Line {
                     source: relay,
                     change: Change {
@@ -543,6 +551,9 @@ impl LocationServer {
                     },
                 });
             });
+            if first {
+                self.pass_on(|| Record::Whole { source: relay });
+            }
             self.relays_changed(&directory);
         }
         Ok(())

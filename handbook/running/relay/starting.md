@@ -36,6 +36,9 @@ location-server --network relay-net \
 - A second one gets `--fill-from` with the address of the first, and the
   first that of the second: one that starts is then filled from the other
   ([A server that starts](location-server-options.md#a-server-that-starts)).
+- With several regions, each location server gets the others' with
+  `--other-region` ([Other
+  regions](location-server-options.md#other-regions)).
 
 Start the core relay:
 

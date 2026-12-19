@@ -63,6 +63,7 @@ of this name under the prefix. The issuer uses it to see only the
 | `.relay` | `directors` | the relay itself | The directors it holds, as JSON, one object a group. Served to devices only |
 | `relay/<name>` or `relay/<name>/<core>` | `locations` | a core relay; a relay below | Which devices it has, to the location servers and to the relay above ([Location](location-protocol.md)) |
 | `location-server` | `locations` | a location server | Its whole table, to another one that starts ([Filling](location-protocol.md#filling-a-location-server-port-4460)) |
+| `location-server/own` | `locations` | a location server | What the relays that push to it have, to those of other regions ([The other regions](location-protocol.md#the-other-regions-port-4460)) |
 | `.director/state`, `.director/state/<core>` | `state` | a relay | Its region, addresses, load and draining, to the directors ([Director](director-protocol.md)) |
 | `.director/times`, `.director/times/<core>` | `times` | a relay | Round-trip times to its devices' networks |
 | `.director/directors` | `directors` | a director | The directors of the network |
@@ -80,7 +81,7 @@ The same UDP port serves more than MoQT. TLS chooses by ALPN.
 | `nat-probe/1` | 17443 | relays | [NAT probes](probes-and-discovery.md#nat-probes): how long a device's NAT keeps a mapping |
 | `<network>-direct-1` | 17443 | directors | [Asking where to connect](director-protocol.md#asking-the-director) |
 | `<network>-enroll-1` | 17443 | the issuer's door | [First certificates and codes](certificate-protocols.md#the-door) |
-| `moqt-18` | 4460 | location servers | Location pushes from core relays; filling another location server |
+| `moqt-18` | 4460 | location servers | Location pushes from core relays; filling another location server; telling those of other regions |
 | `<network>-lookup-3` | 4461 | location servers | [Lookups](location-protocol.md#lookups) |
 | (plain UDP) | 17373 | relays with `--discovery` | [Local discovery](probes-and-discovery.md#local-discovery) |
 

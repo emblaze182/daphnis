@@ -5,8 +5,10 @@
 //!
 //! Usage: location-server [-f FILE] --network NAME
 //!                        [--listen ADDRESS] [--lookup-listen ADDRESS]
-//!                        [--fill-from ADDRESS[,ADDRESS]
-//!                         --fill-name NAME --fill-trust FILE]
+//!                        [--fill-from ADDRESS[,ADDRESS]]
+//!                        [--other-region ADDRESS[,ADDRESS]]...
+//!                        [--location-trust FILE]
+//!                        [--location-server-name NAME]
 //!                        [--self-signed FILE] [--cert FILE --key FILE]
 //!                        [--max-waiting N] [--stats SECONDS]
 //!                        [--issuer FILE] [--reload SECONDS]
@@ -39,10 +41,17 @@
 //! until every relay pushes to it. A device it does not know is meanwhile
 //! answered "busy" instead of "not found", so that the asker turns to
 //! another server: until it has the table, or for 90 s if none of the others
-//! can give it. It connects as a relay does, to a server whose certificate
-//! shows `--fill-name` (`localhost` by default) and is from the issuer in
-//! `--issuer`, or trusted through `--fill-trust`. Without `--fill-from` a
-//! server is filled by the relays alone, as they connect again.
+//! can give it. Without `--fill-from` a server is filled by the relays alone,
+//! as they connect again.
+//!
+//! `--other-region`, once for each other region, names the location servers
+//! there. This one follows what that region's relays push to one of them, so
+//! that it knows every device of every region; when that one is lost it
+//! follows the next, and keeps what it knew meanwhile, for a day at most.
+//!
+//! It connects to other location servers as a relay does: their certificates
+//! show `--location-server-name` (`localhost` by default) and are from the
+//! issuer in `--issuer`, or trusted through `--location-trust`.
 //!
 //! `--key-exchange` is what both endpoints take, as a relay does:
 //! `hybrid-or-p256` (the default), ML-KEM-768 with P-256, which is
@@ -90,6 +99,11 @@ use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// Addresses with commas between them.
+fn addresses(value: &str) -> Result<Vec<SocketAddr>, std::net::AddrParseError> {
+    value.split(',').map(str::parse).collect()
+}
+
 fn main() -> Result<(), Failure> {
     // A panic ends the program at once.
     moqt_quic::panics::end_program();
@@ -114,8 +128,9 @@ fn main() -> Result<(), Failure> {
     let mut name = None;
     let mut key_exchange = moqt_quic::KeyExchange::HybridOrP256;
     let mut fill_from: Vec<SocketAddr> = Vec::new();
-    let mut fill_name = "localhost".to_string();
-    let mut fill_trust = None;
+    let mut other_regions: Vec<Vec<SocketAddr>> = Vec::new();
+    let mut location_server_name = "localhost".to_string();
+    let mut location_trust = None;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -142,13 +157,12 @@ fn main() -> Result<(), Failure> {
             "--enroll-name" => enroll_name = Some(value.clone()),
             "--name" => name = Some(value.clone()),
             "--key-exchange" => key_exchange = value.parse()?,
-            "--fill-from" => {
-                for address in value.split(',') {
-                    fill_from.push(address.parse()?);
-                }
+            "--fill-from" => fill_from.extend(addresses(value)?),
+            "--other-region" => other_regions.push(addresses(value)?),
+            "--location-server-name" => location_server_name = value.clone(),
+            "--location-trust" => {
+                location_trust = Some(CertificateDer::from(std::fs::read(value)?));
             }
-            "--fill-name" => fill_name = value.clone(),
-            "--fill-trust" => fill_trust = Some(CertificateDer::from(std::fs::read(value)?)),
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -229,18 +243,26 @@ fn main() -> Result<(), Failure> {
         }
         None => None,
     };
-    let filling = if fill_from.is_empty() {
+    let others = if fill_from.is_empty() && other_regions.is_empty() {
         None
     } else {
         let mut roots = quinn::rustls::RootCertStore::empty();
         roots.add(
-            fill_trust
+            location_trust
                 .or(issuer.clone())
-                .ok_or("--fill-from needs --issuer or --fill-trust")?,
+                .ok_or("--fill-from and --other-region need --issuer or --location-trust")?,
         )?;
-        // A neighbour gone without a word is noticed while nothing changes.
+        // One gone without a word is noticed while nothing changes.
         let limits = transport(4, 4, Duration::from_secs(10), Some(Duration::from_secs(3)))?;
-        Some(moqt_quic::client_config_from(roots, limits, &credentials)?)
+        let config = moqt_quic::client_config_from(roots, limits, &credentials)?;
+        // From an IPv6 socket those with an IPv4 address are reached too.
+        let mut all = fill_from.iter().chain(other_regions.iter().flatten());
+        let any: SocketAddr = if all.any(SocketAddr::is_ipv6) {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+        } else {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+        };
+        Some((any, config))
     };
     // Each relay holds one request and one subgroup stream at a time.
     let limits = transport(4, 4, Duration::from_secs(30), None)?;
@@ -259,18 +281,24 @@ fn main() -> Result<(), Failure> {
             None => LocationServer::new(),
         };
         server.set_credentials(credentials.clone(), margin, window);
-        if let Some(config) = filling {
-            let any: SocketAddr = match fill_from[0] {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => ([0u16; 8], 0).into(),
-            };
-            tokio::task::spawn_local(server.fill_from(
-                Endpoint::client(any)?,
-                config,
-                fill_from,
-                fill_name,
-                moqt_location::FILL_TIME,
-            ));
+        if let Some((any, config)) = others {
+            let endpoint = Endpoint::client(any)?;
+            let name = location_server_name;
+            let within = moqt_location::FILL_TIME;
+            if !fill_from.is_empty() {
+                tokio::task::spawn_local(server.fill_from(
+                    endpoint.clone(),
+                    config.clone(),
+                    fill_from,
+                    name.clone(),
+                    within,
+                ));
+            }
+            if !other_regions.is_empty() {
+                let following =
+                    server.follow_regions(endpoint, config, other_regions, name, within);
+                tokio::task::spawn_local(following);
+            }
         }
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         {

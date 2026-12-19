@@ -2,201 +2,19 @@
 //! and answers "busy" for a device it does not know until it has the whole
 //! table. Over real QUIC on loopback, with certificates checked.
 
-use device_auth::pki::{Issuer, Leaf};
+mod servers;
+
 use device_auth::ServerRole;
 use moqt::session::Role;
-use moqt_location::lookup::{self, Answer, LookupClient};
-use moqt_location::{Feed, LocationServer};
-use moqt_quic::{
-    device_server_config, implementation_option, server_client_config, transport, Session,
+use moqt_location::lookup::Answer;
+use moqt_quic::{device_server_config, implementation_option, transport, Session};
+use quinn::Endpoint;
+use servers::{
+    asker, close, device, loopback, run, until, within, Network, Relay, Server, LONG, WAIT,
 };
-use quinn::rustls::RootCertStore;
-use quinn::{ClientConfig, Endpoint};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::task::{spawn_local, JoinHandle, LocalSet};
-
-const WAIT: Duration = Duration::from_secs(10);
-/// How long a server is filled at most, in tests that do not wait for it.
-const LONG: Duration = Duration::from_secs(60);
-
-async fn within<F: Future>(future: F) -> F::Output {
-    tokio::time::timeout(WAIT, future).await.expect("timed out")
-}
-
-async fn run<F: Future>(test: F) -> F::Output {
-    LocalSet::new().run_until(test).await
-}
-
-async fn until(check: impl Fn() -> bool) {
-    within(async {
-        while !check() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-}
-
-fn loopback() -> SocketAddr {
-    ([127, 0, 0, 1], 0).into()
-}
-
-fn device(number: u32) -> Vec<u8> {
-    format!("xx/acme/{number}").into_bytes()
-}
-
-/// A network's issuer, and what its servers show.
-struct Network(Issuer);
-
-impl Network {
-    fn new() -> Network {
-        Network(Issuer::new("issuer").unwrap())
-    }
-
-    fn leaf(&self, role: ServerRole, name: &str) -> Leaf {
-        self.0.server_role(role, name, "localhost").unwrap()
-    }
-
-    fn roots(&self) -> RootCertStore {
-        let mut roots = RootCertStore::empty();
-        roots.add(self.0.certificate()).unwrap();
-        roots
-    }
-
-    /// How a server with this role and name connects to another.
-    fn shows(&self, role: ServerRole, name: &str) -> ClientConfig {
-        let leaf = self.leaf(role, name);
-        let limits = transport(4, 4, WAIT, Some(Duration::from_secs(1))).unwrap();
-        server_client_config(
-            self.roots(),
-            limits,
-            leaf.certificate.clone(),
-            leaf.private_key(),
-        )
-        .unwrap()
-    }
-}
-
-/// A checking location server, alive as long as its tasks.
-struct Server {
-    server: LocationServer,
-    pushed: SocketAddr,
-    lookups: SocketAddr,
-    endpoints: Vec<Endpoint>,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Server {
-    /// Started, and filled from `others` unless that is empty.
-    fn start(network: &Network, name: &str, others: &[SocketAddr], fill: Duration) -> Server {
-        let own = network.leaf(ServerRole::LocationServer, name);
-        let server = LocationServer::checking();
-        let mut tasks = Vec::new();
-        if !others.is_empty() {
-            let filling = server.fill_from(
-                Endpoint::client(loopback()).unwrap(),
-                network.shows(ServerRole::LocationServer, name),
-                others.to_vec(),
-                "localhost".to_string(),
-                fill,
-            );
-            tasks.push(spawn_local(filling));
-        }
-        let certificate = || vec![own.certificate.clone()];
-        let issuer = network.0.certificate();
-        let limits = transport(4, 4, WAIT, None).unwrap();
-        let config =
-            device_server_config(certificate(), own.private_key(), limits, issuer.clone()).unwrap();
-        let endpoint = Endpoint::server(config, loopback()).unwrap();
-        let config =
-            lookup::checking_server_config(certificate(), own.private_key(), issuer).unwrap();
-        let asked = Endpoint::server(config, loopback()).unwrap();
-        let (pushed, lookups) = (endpoint.local_addr().unwrap(), asked.local_addr().unwrap());
-        let endpoints = vec![endpoint.clone(), asked.clone()];
-        let serving = server.clone();
-        tasks.push(spawn_local(async move { serving.serve(endpoint).await }));
-        let serving = server.clone();
-        tasks.push(spawn_local(async move {
-            serving.serve_lookups(asked, 100).await
-        }));
-        Server {
-            server,
-            pushed,
-            lookups,
-            endpoints,
-            tasks,
-        }
-    }
-
-    fn end(&self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-        for endpoint in &self.endpoints {
-            endpoint.close(0u32.into(), b"over");
-        }
-    }
-
-    /// The connect count of a device here, and where it is reached.
-    fn knows(&self, number: u32) -> Option<(String, u64)> {
-        let located = self.server.locate(&device(number))?;
-        Some((located.relay.to_string(), located.connect_count))
-    }
-}
-
-/// A core relay that pushes its feed to location servers.
-struct Relay {
-    name: &'static str,
-    feed: Feed,
-    config: ClientConfig,
-}
-
-impl Relay {
-    fn new(network: &Network, name: &'static str) -> Relay {
-        Relay {
-            name,
-            feed: Feed::new(),
-            config: network.shows(ServerRole::CoreRelay, name),
-        }
-    }
-
-    /// Pushes to one server until the session given back is closed.
-    async fn push(&self, to: &Server) -> Session {
-        let endpoint = Endpoint::client(loopback()).unwrap();
-        let connecting = endpoint
-            .connect_with(self.config.clone(), to.pushed, "localhost")
-            .unwrap();
-        let options = vec![implementation_option()];
-        let session = Session::start(within(connecting).await.unwrap(), Role::Client, options);
-        let session = within(session).await.unwrap();
-        let (feed, name, pushing) = (self.feed.clone(), self.name, session.clone());
-        spawn_local(async move {
-            let _keep = endpoint;
-            let _ = feed.push(&pushing, name).await;
-        });
-        session
-    }
-}
-
-fn close(session: &Session) {
-    session.close(moqt::session_error::NO_ERROR, "over");
-}
-
-fn asker(network: &Network, endpoint: &Endpoint, servers: &[&Server]) -> LookupClient {
-    let leaf = network.leaf(ServerRole::CallServer, "t1");
-    let config = lookup::identified_client_config(
-        network.roots(),
-        leaf.certificate.clone(),
-        leaf.private_key(),
-    );
-    LookupClient::new(
-        endpoint.clone(),
-        config.unwrap(),
-        servers.iter().map(|server| server.lookups).collect(),
-        "localhost",
-    )
-}
+use tokio::task::spawn_local;
 
 /// The new server has every device of both relays, though neither has
 /// connected to it, follows what changes, and ends the copy once both push
@@ -429,17 +247,22 @@ async fn what_a_lost_neighbour_brought_goes_after_a_while() {
     .await;
 }
 
-/// The whole table goes to location servers alone.
+/// The whole table, and what the server's own relays push, go to location
+/// servers alone.
 #[tokio::test]
 async fn only_a_location_server_is_given_the_table() {
     run(async {
         let network = Network::new();
         let old = Server::start(&network, "ls1", &[], LONG);
-        for (role, allowed) in [
-            (ServerRole::LocationServer, true),
-            (ServerRole::CoreRelay, false),
-            (ServerRole::CallServer, false),
-            (ServerRole::Relay, false),
+        let whole: &[&str] = &["location-server"];
+        let own: &[&str] = &["location-server", "own"];
+        for (role, table, allowed) in [
+            (ServerRole::LocationServer, whole, true),
+            (ServerRole::LocationServer, own, true),
+            (ServerRole::CoreRelay, whole, false),
+            (ServerRole::CoreRelay, own, false),
+            (ServerRole::CallServer, own, false),
+            (ServerRole::Relay, own, false),
         ] {
             let endpoint = Endpoint::client(loopback()).unwrap();
             let connecting = endpoint
@@ -449,18 +272,18 @@ async fn only_a_location_server_is_given_the_table() {
             let session = Session::start(within(connecting).await.unwrap(), Role::Client, options);
             let session = within(session).await.unwrap();
             let asked = session.subscribe(
-                moqt::Namespace::new(["location-server"]),
+                moqt::Namespace::new(table.iter().copied()),
                 moqt_location::TRACK_NAME.to_vec(),
                 moqt::Parameters::default(),
             );
             let given = within(asked).await;
             match given {
-                Ok(_) => assert!(allowed, "{role:?}"),
+                Ok(_) => assert!(allowed, "{role:?} {table:?}"),
                 Err(moqt_quic::Error::Refused(refused)) => {
-                    assert!(!allowed, "{role:?}: {refused:?}");
+                    assert!(!allowed, "{role:?} {table:?}: {refused:?}");
                     assert_eq!(refused.code, moqt::request_error::UNAUTHORIZED);
                 }
-                Err(error) => panic!("{role:?}: {error}"),
+                Err(error) => panic!("{role:?} {table:?}: {error}"),
             }
         }
     })

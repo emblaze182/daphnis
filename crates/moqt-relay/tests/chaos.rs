@@ -2,7 +2,8 @@
 //! takes random faults, then must settle into a correct state.
 //!
 //! The network: two location servers, each filled from the other when it
-//! starts; core relays c1, c2 and c3, which find
+//! starts, and one of another region that follows either of them; core relays
+//! c1, c2 and c3, which find
 //! devices through them and know each other; local relays l1 below c1, l2
 //! below c2, and l3 dual-homed below c1 and c3, each link through a path
 //! that can be cut or slowed down. Idle devices wait on their incoming
@@ -27,8 +28,9 @@
 //! Once the faults stop and every path is whole again, the network must
 //! settle:
 //!
-//! - every device is where both location servers say, under the core relay
-//!   at the top of its relay's chain, with its latest connect count;
+//! - every device is where both location servers say, and the other
+//!   region's, under the core relay at the top of its relay's chain, with its
+//!   latest connect count;
 //! - a server reaches every device, looking it up as telesto would;
 //! - the call carries voice again, never carried a datagram twice, and the
 //!   callee's subscription never ended;
@@ -735,6 +737,8 @@ struct Network {
     locations_down: [Cell<Option<tokio::time::Instant>>; 2],
     /// Location servers that were filled from the other one so far.
     filled: Rc<Cell<u64>>,
+    /// Another region's location server, which follows one of the two.
+    elsewhere: LocationServer,
     /// c1, c2, c3, l1, l2, l3: devices connect to any of them.
     relays: Vec<Named>,
     /// The paths of l1's link, l2's link, and l3's two links.
@@ -774,6 +778,14 @@ async fn network(cores_each: usize) -> Network {
     let filled = Rc::default();
     let first = location_server(&pki, at[0], None, &filled).await;
     let second = location_server(&pki, at[1], Some(at[0].pushed), &filled).await;
+    let elsewhere = LocationServer::checking();
+    spawn_local(elsewhere.follow_regions(
+        client_of(&Arc::new(AtomicBool::new(false))),
+        pki.server_client(ServerRole::LocationServer, "ls2"),
+        vec![at.map(|at| at.pushed).to_vec()],
+        ls1(),
+        FILL,
+    ));
 
     let mut relays = Vec::new();
     for name in ["c1", "c2", "c3"] {
@@ -802,6 +814,7 @@ async fn network(cores_each: usize) -> Network {
         locations: [RefCell::new(first), RefCell::new(second)],
         locations_down: Default::default(),
         filled,
+        elsewhere,
         relays,
         paths,
         discovery,
@@ -941,11 +954,13 @@ impl Network {
         self.locations_down[which].set(Some(tokio::time::Instant::now() + lasts));
     }
 
-    /// The location servers as they are now.
-    fn ls(&self) -> [LocationServer; 2] {
-        self.locations
+    /// The location servers as they are now, the other region's last.
+    fn ls(&self) -> [LocationServer; 3] {
+        let [first, second] = self
+            .locations
             .each_ref()
-            .map(|locations| locations.borrow().server.clone())
+            .map(|locations| locations.borrow().server.clone());
+        [first, second, self.elsewhere.clone()]
     }
 
     /// Devices whose session has closed, as when their relay fell silent
@@ -1862,7 +1877,7 @@ async fn chaos(steps: u64) {
         }
     }
 
-    // Every device is where both location servers say.
+    // Every device is where all location servers say.
     for device in &devices {
         let at = device.at.get().expect("connected");
         let local = (at >= CORES).then(|| net.relays[at].name);
