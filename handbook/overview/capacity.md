@@ -98,19 +98,21 @@ also holds a SUBSCRIBE for its incoming track. Median of 5 runs.
 ## The location service
 
 `./run moqt-location-test`: two location servers, a relay pushing a million
-devices to both, and lookups over the network, all on loopback. 3 runs, all
-alike.
+devices to both, lookups over the network, and a new location server filled
+from another one, all on loopback. 3 runs, all alike.
 
 | | Measured |
 |---|---|
-| Memory | 130 to 165 bytes a device: about 150 MB for a million |
-| A location server started empty catches up with a million devices | in 0.12 to 0.16 s, for 0.13 s of its CPU |
-| Meanwhile the relay's thread, which also carries voice, is away from a 1 ms timer | for 3.0 ms (median), 3.5 ms at most; 2.6 ms when idle |
-| 100,000 devices changing relay every second | 18 to 20 % of a core at each location server, about 1 µs a change; 2.1 to 3.3 ms behind at p99, 14 ms at most; none needed a new snapshot |
-| The same at the relay that pushes | 32 % of a core, 3.2 µs a move |
-| Finding a device in memory | 63 to 72 ns |
-| Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 51 µs at the median and 74 to 79 µs at p99, 19 µs of the server's CPU each |
-| Lookups over the network, 64 waiting at once | 456,000 to 468,000 a second at 75 % of a core, 1.6 µs each; answered in 134 to 137 µs at the median and 267 to 278 µs at p99 |
+| Memory | 119 to 121 bytes a device: about 120 MB for a million |
+| A location server started empty catches up with a million devices from a relay | in 0.11 to 0.14 s, for 0.11 s of its CPU |
+| The same from another location server | in 0.10 to 0.13 s; the other one spends 0.03 to 0.04 s of CPU, and is away from a 1 ms timer for 3.3 ms at most |
+| With five million | 0.54 to 0.58 s from a relay, 0.52 to 0.61 s from another location server |
+| Meanwhile the relay's thread, which also carries voice, is away from a 1 ms timer | for 2.8 to 3.1 ms; 3.0 to 3.1 ms when idle |
+| 100,000 devices changing relay every second | 8 to 9 % of a core at each location server, about 0.4 µs a change; 0.2 ms behind at p99 and at most; none needed a new snapshot |
+| The same at the relay that pushes | 10 % of a core, 1.0 µs a move |
+| Finding a device in memory | 92 to 101 ns |
+| Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 52 µs at the median and 62 to 68 µs at p99, 21 µs of the server's CPU each |
+| Lookups over the network, 64 waiting at once | 392,000 to 396,000 a second at 71 % of a core, 1.8 µs each; answered in 162 to 164 µs at the median and 289 to 291 µs at p99 |
 
 The same test lets a core relay take that list as the list of a relay below,
 over a first link and then a second, as while the relay below changes links,

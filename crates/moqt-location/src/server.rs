@@ -9,8 +9,13 @@
 //! relay's certificate of that name, and lookups only from telesto and
 //! core relays.
 
+mod copy;
+
+pub use copy::FILL_TIME;
+
+use crate::records::Record;
 use crate::TRACK_NAME;
-use crate::{read_payload, Change, Directory, DirectoryStats, Found, Kind};
+use crate::{read_payload, Applied, Change, Directory, DirectoryStats, Found, Kind};
 use moqt::session::Role;
 use moqt::{request_error, reset, Message, ObjectContent, Parameters};
 use moqt_quic::{implementation_option, refusal, Request, Session};
@@ -18,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 struct Inner {
@@ -35,6 +40,11 @@ struct Inner {
     /// devices when the old one ends.
     current: RefCell<HashMap<u32, u64>>,
     next_session: Cell<u64>,
+    /// The location servers being filled from this table: every change in
+    /// it goes to each.
+    copies: RefCell<Vec<mpsc::Sender<Record>>>,
+    /// This one being filled itself.
+    filling: copy::Filling,
     /// Peers must show a certificate with a role allowed here.
     checking: bool,
     /// What it shows, when it renews: no connection outlives the
@@ -273,7 +283,8 @@ impl LocationServer {
     /// is where others reach the device; `local` is the device's own relay
     /// when that is not the top one. A chain longer than [`MAX_CHAIN`]
     /// relays above the device's own, or one that loops, is answered as
-    /// nowhere rather than with a relay short of the top.
+    /// nowhere rather than with a relay short of the top; so is one whose
+    /// next line may still come, while the server is being filled.
     pub fn locate(&self, device: &[u8]) -> Option<Located> {
         let first = self.lookup(device)?;
         let mut relay = first.relay.clone();
@@ -281,6 +292,9 @@ impl LocationServer {
         let mut local = None;
         for _ in 0..=MAX_CHAIN {
             let Some(above) = self.lookup(&crate::relay_entry(relay.as_bytes())) else {
+                if self.filling() && !self.inner.directory.borrow().tells(&relay) {
+                    return None;
+                }
                 return Some(Located {
                     relay,
                     local,
@@ -385,12 +399,18 @@ impl LocationServer {
         });
     }
 
-    fn apply(&self, relay: u32, changes: &[Change]) {
+    /// Applies what a relay reports, and passes on what it changed.
+    fn apply(&self, relay: u32, changes: Vec<Change>) {
         let mut directory = self.inner.directory.borrow_mut();
         directory.set_count_limit(crate::count_limit(crate::COUNT_AHEAD_MAX));
         for change in changes {
-            if directory.apply(relay, change) {
+            let applied = directory.apply(relay, &change);
+            if applied == Applied::Here {
                 self.wake(&change.device);
+            }
+            if applied != Applied::Nothing {
+                let source = relay;
+                self.pass_on(|| Record::Line { source, change });
             }
         }
     }
@@ -447,7 +467,8 @@ impl LocationServer {
 
     /// Receives one relay's location-update track on an established
     /// session, until the session or the track ends. The first PUBLISH of
-    /// a location-update track is taken; anything else is refused.
+    /// a location-update track is taken; anything else is refused, but for
+    /// another location server's request to be filled.
     pub async fn receive(&self, session: &Session) -> Followed {
         let request = loop {
             let Ok(incoming) = session.accept_request().await else {
@@ -459,6 +480,13 @@ impl LocationServer {
             let refused = match relay_name(&request) {
                 Some(relay) if self.may_push(session, relay) => break request,
                 Some(_) => refusal(request_error::UNAUTHORIZED, "only that core relay"),
+                None if copy::asked(&request) => match self.copy_refused(session) {
+                    Some(refused) => refused,
+                    None => {
+                        self.give_copy(request, session).await;
+                        return Followed::Nothing;
+                    }
+                },
                 None => refusal(request_error::NOT_SUPPORTED, "only location updates here"),
             };
             let _ = request.reject(refused).await;
@@ -476,73 +504,48 @@ impl LocationServer {
                 return Followed::Lost;
             }
         };
-        // Requests after the track are refused while it runs.
-        let refusing = async {
-            while let Ok(incoming) = session.accept_request().await {
-                if let Ok(Some(other)) = incoming.request().await {
-                    let refused = refusal(request_error::NOT_SUPPORTED, "one track per session");
-                    let _ = other.reject(refused).await;
-                }
-            }
-        };
+        let taking = objects(
+            session,
+            subscription,
+            || self.started(relay),
+            |payload| self.take(relay, payload),
+        );
         tokio::select! {
-            _ = self.objects(relay, session, subscription) => {}
-            _ = refusing => {}
+            _ = taking => {}
+            _ = refuse_others(session) => {}
         }
         self.lost(relay, id);
         Followed::Lost
     }
 
-    /// Applies the track's objects as they come, group after group.
-    async fn objects(
-        &self,
-        relay: u32,
-        session: &Session,
-        mut subscription: moqt_quic::Subscription,
-    ) {
-        let mut current: Option<u64> = None;
-        'streams: loop {
-            let stream = tokio::select! {
-                stream = session.accept_subgroup() => stream,
-                _ = subscription.done() => break,
-            };
-            let Ok(mut stream) = stream else { break };
-            let group = stream.header.group;
-            if stream.header.track_alias != subscription.track_alias
-                || current.is_some_and(|current| group <= current)
-            {
-                // Not ours, or an old group that arrived late.
-                stream.stop(reset::CANCELLED);
-                continue;
-            }
-            current = Some(group);
-            self.inner.directory.borrow_mut().snapshot_started(relay);
-            loop {
-                let next = tokio::select! {
-                    next = stream.next() => next,
-                    _ = subscription.done() => break 'streams,
-                };
-                let received = match next {
-                    Ok(Some(received)) => received,
-                    // The group ended, or was given up: a new one follows.
-                    Ok(None) | Err(_) => break,
-                };
-                let ObjectContent::Payload(payload) = received.object.content else {
-                    continue;
-                };
-                let Ok((kind, changes)) = read_payload(payload) else {
-                    session.close(
-                        moqt::session_error::PROTOCOL_VIOLATION,
-                        "bad location update",
-                    );
-                    break 'streams;
-                };
-                self.apply(relay, &changes);
-                if kind == Kind::SnapshotEnd {
-                    self.inner.directory.borrow_mut().snapshot_ended(relay);
-                }
-            }
+    /// A relay's track starts a new group, with a snapshot.
+    fn started(&self, relay: u32) {
+        let mut directory = self.inner.directory.borrow_mut();
+        if directory.snapshot_started(relay) {
+            self.pass_on(|| directory.source(relay));
         }
+    }
+
+    /// Takes one object of a relay's track.
+    fn take(&self, relay: u32, payload: &[u8]) -> Result<(), &'static str> {
+        let (kind, changes) = read_payload(payload)?;
+        self.apply(relay, changes);
+        if kind == Kind::SnapshotEnd {
+            let mut directory = self.inner.directory.borrow_mut();
+            directory.snapshot_ended(relay, |device, connect_count, at| {
+                self.pass_on(|| Record::Line {
+                    source: relay,
+                    change: Change {
+                        device: device.to_vec(),
+                        connect_count,
+                        here: false,
+                        at: at.map(|at| at.as_bytes().to_vec()),
+                    },
+                });
+            });
+            self.relays_changed(&directory);
+        }
+        Ok(())
     }
 
     /// A relay's session is over: its devices are dropped, unless a newer
@@ -551,7 +554,70 @@ impl LocationServer {
         let mut current = self.inner.current.borrow_mut();
         if current.get(&relay) == Some(&id) {
             current.remove(&relay);
-            self.inner.directory.borrow_mut().relay_lost(relay);
+            if self.inner.directory.borrow_mut().relay_lost(relay) {
+                self.pass_on(|| Record::Lost { source: relay });
+                self.relay_lost_here();
+            }
+        }
+    }
+}
+
+/// Refuses every further request on a session that has its one track, until
+/// the session ends.
+async fn refuse_others(session: &Session) {
+    while let Ok(incoming) = session.accept_request().await {
+        if let Ok(Some(other)) = incoming.request().await {
+            let refused = refusal(request_error::NOT_SUPPORTED, "one track per session");
+            let _ = other.reject(refused).await;
+        }
+    }
+}
+
+/// Gives a track's objects to `take` as they come, group after group, until
+/// the track ends, and tells `started` of each group before its first.
+async fn objects(
+    session: &Session,
+    mut subscription: moqt_quic::Subscription,
+    mut started: impl FnMut(),
+    mut take: impl FnMut(&[u8]) -> Result<(), &'static str>,
+) {
+    let mut current: Option<u64> = None;
+    loop {
+        let stream = tokio::select! {
+            stream = session.accept_subgroup() => stream,
+            _ = subscription.done() => return,
+        };
+        let Ok(mut stream) = stream else { return };
+        let group = stream.header.group;
+        if stream.header.track_alias != subscription.track_alias
+            || current.is_some_and(|current| group <= current)
+        {
+            // Not ours, or an old group that arrived late.
+            stream.stop(reset::CANCELLED);
+            continue;
+        }
+        current = Some(group);
+        started();
+        loop {
+            let next = tokio::select! {
+                next = stream.next() => next,
+                _ = subscription.done() => return,
+            };
+            let received = match next {
+                Ok(Some(received)) => received,
+                // The group ended, or was given up: a new one follows.
+                Ok(None) | Err(_) => break,
+            };
+            let ObjectContent::Payload(payload) = received.object.content else {
+                continue;
+            };
+            if take(payload).is_err() {
+                session.close(
+                    moqt::session_error::PROTOCOL_VIOLATION,
+                    "bad location update",
+                );
+                return;
+            }
         }
     }
 }
@@ -633,7 +699,7 @@ mod tests {
             here: true,
             at: Some(at.as_bytes().to_vec()),
         };
-        server.apply(source, &[change]);
+        server.apply(source, vec![change]);
     }
 
     /// A device at `r<depth>`, below `r<depth-1>` and so on up to `r1`,
@@ -682,7 +748,7 @@ mod tests {
             here,
             at: at.map(|at| at.as_bytes().to_vec()),
         };
-        server.apply(source, &[change]);
+        server.apply(source, vec![change]);
     }
 
     #[tokio::test]

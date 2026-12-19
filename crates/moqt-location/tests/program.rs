@@ -313,6 +313,102 @@ async fn the_location_server_takes_its_options_from_a_file() {
     assert!(started, "the location server did not start from its file");
 }
 
+/// Two location servers as programs, the second told of the first: it has
+/// the devices though the relay pushes to the first alone.
+#[tokio::test]
+async fn a_second_location_server_is_filled_from_the_first() {
+    LocalSet::new()
+        .run_until(async {
+            let base = std::env::temp_dir().join(format!("location-fills-{}", std::process::id()));
+            let (first_file, second_file) =
+                (base.with_extension("1.der"), base.with_extension("2.der"));
+            let start = |file: &std::path::Path, more: &[&str]| {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
+                    .args(["--network", device_auth::DEFAULT_NETWORK])
+                    .args(["--listen", "127.0.0.1:0", "--lookup-listen", "127.0.0.1:0"])
+                    .arg("--self-signed")
+                    .arg(file)
+                    .args(more)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let stdout = child.stdout.take().unwrap();
+                let (sender, lines) = mpsc::channel();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if sender.send(line).is_err() {
+                            return;
+                        }
+                    }
+                });
+                (child, lines)
+            };
+            let address = |line: String| -> std::net::SocketAddr {
+                line.rsplit(' ').next().unwrap().parse().unwrap()
+            };
+            let roots = |file: &std::path::Path| {
+                let mut roots = RootCertStore::empty();
+                let certificate = CertificateDer::from(std::fs::read(file).unwrap());
+                roots.add(certificate).unwrap();
+                roots
+            };
+            let (mut first, first_lines) = start(&first_file, &["--stats", "1"]);
+            let pushed = address(line_with(&first_lines, "listening on").await);
+            line_with(&first_lines, "lookups on").await;
+            let feed = moqt_location::Feed::new();
+            for number in 0..100 {
+                feed.arrived(format!("xx/acme/{number}").as_bytes(), 1, 1);
+            }
+            let limits = transport(4, 4, WAIT, None).unwrap();
+            let config = moqt_quic::client_config(roots(&first_file), limits).unwrap();
+            let relay = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+            spawn_local(moqt_location::push_to(
+                feed,
+                "c1".to_string(),
+                None,
+                relay,
+                config,
+                pushed,
+                "localhost".to_string(),
+            ));
+            line_with(&first_lines, "devices: 100,").await;
+
+            let (pushed, trust) = (pushed.to_string(), first_file.to_str().unwrap());
+            let (mut second, second_lines) = start(
+                &second_file,
+                &["--fill-from", &pushed, "--fill-trust", trust],
+            );
+            let lookups = address(line_with(&second_lines, "lookups on").await);
+            let filled = line_with(&second_lines, "filled from").await;
+            let asker = moqt_location::lookup::LookupClient::new(
+                Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+                moqt_location::lookup::client_config(roots(&second_file)).unwrap(),
+                vec![lookups],
+                "localhost",
+            );
+            let answers = [
+                within(asker.lookup(b"xx/acme/7", Duration::ZERO)).await,
+                within(asker.lookup(b"xx/acme/100", Duration::ZERO)).await,
+            ];
+            for child in [&mut first, &mut second] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            for file in [&first_file, &second_file] {
+                let _ = std::fs::remove_file(file);
+            }
+            assert!(filled.contains("100 devices"), "{filled}");
+            use moqt_location::lookup::Answer;
+            assert!(
+                matches!(&answers[0], Ok(Answer::Found { relay, .. }) if relay == "c1"),
+                "{answers:?}"
+            );
+            assert_eq!(answers[1], Ok(Answer::NotFound));
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn the_location_server_takes_only_the_key_exchange_it_is_told_to() {
     use moqt_quic::KeyExchange;

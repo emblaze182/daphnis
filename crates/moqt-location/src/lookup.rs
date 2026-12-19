@@ -20,7 +20,10 @@
 //! count, the relay where others reach it (the top of its chain),
 //! its own relay when that is a different one (empty otherwise), and the
 //! core of the top relay one plus its number, 0 when it names none. Waiting lookups per connection are
-//! limited: beyond the limit a waiting lookup is answered `BUSY`.
+//! limited: beyond the limit a waiting lookup is answered `BUSY`. So is at
+//! once any lookup of a device that a location server does not know while it
+//! is being filled, as the device may be connected all the same: the asker
+//! turns to another server.
 //!
 //! Not MoQT: a subscription per lookup would cost a stream each, many
 //! times the lookup itself, which takes about 50 ns in the table.
@@ -39,7 +42,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -61,7 +64,8 @@ pub const MAX_WAITING: usize = 10_000;
 pub mod status {
     pub const FOUND: u8 = 0;
     pub const NOT_FOUND: u8 = 1;
-    /// Too many waiting lookups on this connection.
+    /// Too many waiting lookups on this connection, or a device not known
+    /// to a server that is still being filled.
     pub const BUSY: u8 = 2;
 }
 
@@ -311,7 +315,9 @@ pub enum Answer {
         core: Option<u8>,
     },
     NotFound,
-    /// The location server holds too many waiting lookups of this asker.
+    /// The location server holds too many waiting lookups of this asker, or
+    /// does not know the device and is still being filled. From a
+    /// [`LookupClient`]: every server it reached said so.
     Busy,
 }
 
@@ -388,18 +394,6 @@ fn read_answer(input: &[u8]) -> Result<Option<(u64, Answer, usize)>, ()> {
     Ok(Some((id, answer, at)))
 }
 
-fn answer_of(located: Option<crate::Located>) -> Answer {
-    match located {
-        Some(located) => Answer::Found {
-            relay: located.relay.to_string(),
-            local: located.local.map(|local| local.to_string()),
-            connect_count: located.connect_count,
-            core: located.core,
-        },
-        None => Answer::NotFound,
-    }
-}
-
 impl LocationServer {
     /// Answers lookups on the endpoint until it is closed. The endpoint
     /// uses [`server_config`]. `max_waiting` limits the waiting lookups of
@@ -430,6 +424,19 @@ impl LocationServer {
                     });
                 }
             });
+        }
+    }
+
+    fn answer_of(&self, located: Option<crate::Located>) -> Answer {
+        match located {
+            Some(located) => Answer::Found {
+                relay: located.relay.to_string(),
+                local: located.local.map(|local| local.to_string()),
+                connect_count: located.connect_count,
+                core: located.core,
+            },
+            None if self.filling() => Answer::Busy,
+            None => Answer::NotFound,
         }
     }
 
@@ -474,13 +481,14 @@ impl LocationServer {
                 used += lookup.length;
                 let located = self.locate(lookup.device);
                 let answered = match lookup.away_from {
+                    _ if located.is_none() && self.filling() => true,
                     None => located.is_some(),
                     Some(from) => located
                         .as_ref()
                         .is_some_and(|located| (&*located.relay, located.core) != from),
                 };
                 if answered || lookup.wait.is_zero() {
-                    put_answer(&mut output, lookup.id, &answer_of(located));
+                    put_answer(&mut output, lookup.id, &self.answer_of(located));
                 } else if waiting.get() >= max_waiting {
                     put_answer(&mut output, lookup.id, &Answer::Busy);
                 } else {
@@ -507,7 +515,7 @@ impl LocationServer {
                             }
                         };
                         let mut answer = Vec::new();
-                        put_answer(&mut answer, id, &answer_of(located));
+                        put_answer(&mut answer, id, &server.answer_of(located));
                         let _ = answers.send(answer);
                     }));
                 }
@@ -564,21 +572,29 @@ enum LinkState {
     Up(Arc<Link>),
 }
 
+/// One location server, and the link to it. The lock is never held across an
+/// await: the connect runs outside it.
+struct Server {
+    address: SocketAddr,
+    link: Mutex<LinkState>,
+}
+
 struct ClientInner {
     endpoint: Endpoint,
     config: ClientConfig,
-    servers: Vec<SocketAddr>,
+    servers: Vec<Server>,
+    /// The server asked first: the one that answered last.
+    first: AtomicUsize,
     server_name: String,
-    /// Never held across an await: the connect runs outside it.
-    link: Mutex<LinkState>,
     answer_within: Duration,
     next_id: AtomicU64,
 }
 
 /// An asker's link to the location servers of its region (telesto, or
 /// a core relay). Clones share the link. It connects on first use,
-/// and again after the link breaks, trying the servers in order: the two
-/// copies of a region.
+/// and again after the link breaks, trying the servers in turn, and stays
+/// with the first that answers. A lookup one of them is too busy for goes to
+/// the next.
 #[derive(Clone)]
 pub struct LookupClient {
     inner: Arc<ClientInner>,
@@ -597,9 +613,15 @@ impl LookupClient {
             inner: Arc::new(ClientInner {
                 endpoint,
                 config,
-                servers,
+                servers: servers
+                    .into_iter()
+                    .map(|address| Server {
+                        address,
+                        link: Mutex::new(LinkState::Down),
+                    })
+                    .collect(),
+                first: AtomicUsize::new(0),
                 server_name: server_name.to_string(),
-                link: Mutex::new(LinkState::Down),
                 answer_within: ANSWER_TIMEOUT,
                 next_id: AtomicU64::new(0),
             }),
@@ -652,52 +674,36 @@ impl LookupClient {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let mut request = Vec::with_capacity(device.len() + 32);
         put_lookup(&mut request, id, wait, device, away_from);
-        let link = self.link().await?;
-        let (sender, answer) = oneshot::channel();
-        link.waiters
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(id, sender);
-        let asking = async {
-            {
-                let mut send = link.send.lock().await;
-                // A write cut short before ours leaves the stream broken.
-                if !link.alive.load(Ordering::Relaxed) {
-                    return Err(LookupError::Unavailable);
-                }
-                // So also when this lookup is dropped inside the write.
-                let cut = CutShort(&link.alive);
-                if send.write_all(&request).await.is_err() {
-                    return Err(LookupError::Unavailable);
-                }
-                std::mem::forget(cut);
-            }
-            answer.await.map_err(|_| LookupError::Unavailable)
-        };
         let limit = wait.saturating_add(self.inner.answer_within);
-        match tokio::time::timeout(limit, asking).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) | Err(_) => {
-                link.alive.store(false, Ordering::Relaxed);
-                link.waiters
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .remove(&id);
-                Err(LookupError::Unavailable)
+        let servers = &self.inner.servers;
+        let first = self.inner.first.load(Ordering::Relaxed);
+        let mut outcome = Err(LookupError::Unavailable);
+        for at in (first..servers.len()).chain(0..first) {
+            let Ok(link) = self.link(at).await else {
+                continue;
+            };
+            outcome = link.ask(id, &request, limit).await;
+            match outcome {
+                Ok(Answer::Busy) => continue,
+                Ok(_) if at != first => {
+                    // Asked first from now on. The other link closes when the
+                    // last lookup still waiting on it has its answer.
+                    self.inner.first.store(at, Ordering::Relaxed);
+                    *servers[first].state() = LinkState::Down;
+                }
+                _ => {}
             }
+            break;
         }
+        outcome
     }
 
-    /// The link, connected if it must be. One try to connect runs at a
-    /// time, on a task of its own, and every lookup that comes meanwhile
-    /// waits for that one and shares what it finds.
-    async fn link(&self) -> Result<Arc<Link>, LookupError> {
+    /// The link to a server, connected if it must be. One try to connect
+    /// runs at a time, on a task of its own, and every lookup that comes
+    /// meanwhile waits for that one and shares what it finds.
+    async fn link(&self, at: usize) -> Result<Arc<Link>, LookupError> {
         let mut connecting = {
-            let mut state = self
-                .inner
-                .link
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.inner.servers[at].state();
             match &*state {
                 LinkState::Up(link) if link.alive.load(Ordering::Relaxed) => {
                     return Ok(link.clone())
@@ -709,12 +715,9 @@ impl LookupClient {
                     *state = LinkState::Connecting(running.clone());
                     let client = self.clone();
                     tokio::spawn(async move {
-                        let connected = client.connect().await.map(Arc::new);
-                        *client
-                            .inner
-                            .link
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner()) = match &connected {
+                        let server = &client.inner.servers[at];
+                        let connected = client.connect(server.address).await.map(Arc::new);
+                        *server.state() = match &connected {
                             Ok(link) => LinkState::Up(link.clone()),
                             Err(_) => LinkState::Down,
                         };
@@ -731,7 +734,7 @@ impl LookupClient {
         connected.clone().unwrap_or(Err(LookupError::Unavailable))
     }
 
-    async fn connect(&self) -> Result<Link, LookupError> {
+    async fn connect(&self, address: SocketAddr) -> Result<Link, LookupError> {
         let ClientInner {
             endpoint,
             config,
@@ -739,41 +742,82 @@ impl LookupClient {
             ..
         } = &*self.inner;
         let server = format!("location server {server_name}");
-        for &address in &self.inner.servers {
-            let opening = async {
-                let connection = endpoint
-                    .connect_with(config.clone(), address, server_name)
-                    .map_err(|error| format!("not reached: {error}"))?
-                    .await
-                    .map_err(|error| unreached::why(&error))?;
-                let (send, receive) = connection
-                    .open_bi()
-                    .await
-                    .map_err(|error| unreached::why(&error))?;
-                Ok((connection, send, receive))
-            };
-            let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening)
+        let opening = async {
+            let connection = endpoint
+                .connect_with(config.clone(), address, server_name)
+                .map_err(|error| format!("not reached: {error}"))?
                 .await
-                .unwrap_or_else(|_| Err("not reached: timed out".to_string()));
-            let (connection, send, receive) = match opened {
-                Ok(opened) => opened,
-                Err(why) => {
-                    unreached::say(&server, address, &why);
-                    continue;
+                .map_err(|error| unreached::why(&error))?;
+            let (send, receive) = connection
+                .open_bi()
+                .await
+                .map_err(|error| unreached::why(&error))?;
+            Ok((connection, send, receive))
+        };
+        let opened = tokio::time::timeout(CONNECT_TIMEOUT, opening)
+            .await
+            .unwrap_or_else(|_| Err("not reached: timed out".to_string()));
+        let (connection, send, receive) = opened.map_err(|why| {
+            unreached::say(&server, address, &why);
+            LookupError::Unavailable
+        })?;
+        unreached::reached(&server, address);
+        let waiters: Waiters = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        tokio::spawn(read_answers(receive, waiters.clone(), alive.clone()));
+        Ok(Link {
+            send: tokio::sync::Mutex::new(send),
+            waiters,
+            alive,
+            _connection: connection,
+        })
+    }
+}
+
+impl Server {
+    fn state(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.link
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl Link {
+    /// Sends one lookup and waits for its answer, up to `limit`. Without
+    /// one the link is given up.
+    async fn ask(&self, id: u64, request: &[u8], limit: Duration) -> Result<Answer, LookupError> {
+        let (sender, answer) = oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id, sender);
+        let asking = async {
+            {
+                let mut send = self.send.lock().await;
+                // A write cut short before ours leaves the stream broken.
+                if !self.alive.load(Ordering::Relaxed) {
+                    return Err(LookupError::Unavailable);
                 }
-            };
-            unreached::reached(&server, address);
-            let waiters: Waiters = Arc::default();
-            let alive = Arc::new(AtomicBool::new(true));
-            tokio::spawn(read_answers(receive, waiters.clone(), alive.clone()));
-            return Ok(Link {
-                send: tokio::sync::Mutex::new(send),
-                waiters,
-                alive,
-                _connection: connection,
-            });
+                // So also when this lookup is dropped inside the write.
+                let cut = CutShort(&self.alive);
+                if send.write_all(request).await.is_err() {
+                    return Err(LookupError::Unavailable);
+                }
+                std::mem::forget(cut);
+            }
+            answer.await.map_err(|_| LookupError::Unavailable)
+        };
+        match tokio::time::timeout(limit, asking).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) | Err(_) => {
+                self.alive.store(false, Ordering::Relaxed);
+                self.waiters
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .remove(&id);
+                Err(LookupError::Unavailable)
+            }
         }
-        Err(LookupError::Unavailable)
     }
 }
 

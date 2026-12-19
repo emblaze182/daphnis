@@ -45,11 +45,14 @@ polls. Something sent to a device that moves follows it to its new relay.
 `a_device_that_moves_to_another_core_is_found_there`,
 `a_waiting_lookup_is_answered_when_the_device_connects`,
 `a_track_sent_after_a_device_that_was_gone_reaches_it_when_it_comes_back`,
-`a_publish_into_a_device_follows_it_to_another_core_relay_and_loses_nothing`.
+`a_publish_into_a_device_follows_it_to_another_core_relay_and_loses_nothing`,
+`a_new_server_is_filled_by_its_neighbour_before_any_relay_connects`,
+`a_server_being_filled_is_busy_and_the_asker_goes_on`.
 Measured (`./run moqt-location-test`): a location server holds a million
-devices in 130 to 165 bytes each; one that starts empty has them all in 0.15
-to 0.19 s; 100,000 devices changing relay every second cost it a fifth of a
-core. A lookup over the network is answered in 51 µs at the median. When it
+devices in about 120 bytes each; one that starts empty has them all in 0.10 to
+0.14 s, from a relay or from another location server; 100,000 devices changing
+relay every second cost it 8 to 9 % of a core. A lookup over the network is
+answered in 52 µs at the median. When it
 was built, a relay followed a device that moved, with nothing else running,
 in 70 to 88 µs.
 

@@ -33,6 +33,9 @@ location-server --network relay-net \
 - Lookups are asked on `[::]:4461`.
 - With `--issuer`, it takes pushes only from core relays, each under its
   own name, and lookups only from call servers and core relays.
+- A second one gets `--fill-from` with the address of the first, and the
+  first that of the second: one that starts is then filled from the other
+  ([A server that starts](location-server-options.md#a-server-that-starts)).
 
 Start the core relay:
 

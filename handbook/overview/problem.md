@@ -43,8 +43,8 @@ A network that serves devices in the field has to do all of this at once:
   what the device publishes, even before it is online.
 - **Relays find each other's devices.** Core relays tell location servers
   which devices they have; whoever asks for a device is led to its relay.
-  Location servers keep everything in memory and are filled again from the
-  relays when they start: there is no database.
+  Location servers keep everything in memory, and one that starts is filled
+  from another and from the relays: there is no database.
 - **Directors send devices to the right relay,** by round trips measured from
   each network, and away from busy or draining relays.
 - **Make before break.** A device's call moving to another relay, a relay
@@ -118,8 +118,8 @@ Measured with the project's own load tools ([Capacity](capacity.md)):
 - **One core, 4,000 voices:** one relay core forwards voice for about 4,000
   devices talking at once, on loopback on an Apple M4 Max. A core of the AWS
   servers measured needs two to three times the CPU for the same.
-- **A million devices in a location server:** 130 to 165 bytes each; one is
-  found in 63 to 72 ns, and one server answers about 460,000 lookups a second,
+- **A million devices in a location server:** about 120 bytes each; one is
+  found in 92 to 101 ns, and one server answers about 390,000 lookups a second,
   64 of them waiting at once, on loopback.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut
   no device and lost no voice up to 600 calls.

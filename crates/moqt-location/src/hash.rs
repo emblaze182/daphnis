@@ -10,7 +10,7 @@
 //! untrusted peers.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 /// Odd, with bits spread evenly; the multiplier `rustc-hash` 2 uses.
 const K: u64 = 0xf135_7aea_2e62_a9c5;
@@ -90,9 +90,43 @@ fn read4(bytes: &[u8]) -> u32 {
 /// A table keyed by device names, with the fast hash.
 pub type NameMap<K, V> = HashMap<K, V, BuildHasherDefault<NameHasher>>;
 
+/// A table of devices is kept in this many parts, a power of two, and a
+/// device is always in the part its name's hash says. A table that changes
+/// cannot be read on from where a reader stopped, but one part after another
+/// can: a part is read in one go, and a device never moves to one already
+/// read. At 250,000 devices a part holds about 250.
+pub(crate) const PARTS: usize = 1024;
+
+/// The part of a table a device is in, by bits 40 to 49 of its name's hash:
+/// a part itself picks its buckets by the low bits and tells names apart by
+/// the top 7.
+#[inline]
+pub(crate) fn part_of(device: &[u8]) -> usize {
+    let hash = BuildHasherDefault::<NameHasher>::default().hash_one(device);
+    (hash >> 40) as usize % PARTS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table picks a bucket by the low bits of the hash and tells names
+    /// apart by the top 7. If all names of a part agreed in one of them, a
+    /// large part would crowd into some of its buckets: ten times slower.
+    #[test]
+    fn the_names_of_a_part_differ_in_every_bit_a_table_uses() {
+        const USED: u64 = 0xffff_ffff | 0x7f << 57;
+        let (mut ones, mut zeros) = (vec![0; PARTS], vec![0; PARTS]);
+        for number in 0..64 * PARTS {
+            let device = format!("device-{number}").into_bytes();
+            let hash = BuildHasherDefault::<NameHasher>::default().hash_one(device.as_slice());
+            let part = part_of(&device);
+            ones[part] |= hash & USED;
+            zeros[part] |= !hash & USED;
+        }
+        let spread = ones.iter().chain(&zeros).filter(|bits| **bits == USED);
+        assert_eq!(spread.count(), 2 * PARTS);
+    }
     use std::hash::BuildHasher;
 
     fn hash(name: &[u8]) -> u64 {

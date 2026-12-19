@@ -1,8 +1,9 @@
 //! Chaos in one process, over real QUIC on loopback: a whole relay network
 //! takes random faults, then must settle into a correct state.
 //!
-//! The network: a location server; core relays c1, c2 and c3, which find
-//! devices through it and know each other; local relays l1 below c1, l2
+//! The network: two location servers, each filled from the other when it
+//! starts; core relays c1, c2 and c3, which find
+//! devices through them and know each other; local relays l1 below c1, l2
 //! below c2, and l3 dual-homed below c1 and c3, each link through a path
 //! that can be cut or slowed down. Idle devices wait on their incoming
 //! track (`.../in`) at any relay; a call runs from a caller at l3 to a
@@ -14,7 +15,7 @@
 //! asking for a local relay, which l1 answers, and moving to it,
 //! a relay shutting down (c1, c2, c3 or l2; l1 and l3 hold the call's
 //! devices) and starting again at the same address a little later, its
-//! devices reconnecting elsewhere at once, and a relay or the location
+//! devices reconnecting elsewhere at once, and a relay or a location
 //! server dying without a word: its host falls silent, and the others
 //! notice only when their keep-alives go unanswered, and a relay renewing
 //! its certificate: its sessions on the old one are asked to
@@ -26,13 +27,13 @@
 //! Once the faults stop and every path is whole again, the network must
 //! settle:
 //!
-//! - every device is where the location service says, under the core relay
+//! - every device is where both location servers say, under the core relay
 //!   at the top of its relay's chain, with its latest connect count;
 //! - a server reaches every device, looking it up as telesto would;
 //! - the call carries voice again, never carried a datagram twice, and the
 //!   callee's subscription never ended;
 //! - once everyone has gone, no relay holds a track or a waiting
-//!   subscription, and the location service holds only the local relays;
+//!   subscription, and the location servers hold only the local relays;
 //! - no relay looked for tracks anew in a storm, and no session was
 //!   refused for its certificate;
 //! - every device fetches the whole firmware image, and no fetch,
@@ -82,7 +83,7 @@ use moqt_relay::{Drain, Limits, Locator, Relay};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -229,7 +230,7 @@ fn host(role: ServerRole, name: &str) -> String {
     device_auth::server_name(role, name)
 }
 
-/// The location server's name.
+/// The location servers' name: relays reach both by the one.
 fn ls1() -> String {
     host(ServerRole::LocationServer, "ls1")
 }
@@ -632,7 +633,10 @@ fn properties() -> Vec<KeyValue> {
     vec![KeyValue::Int(0x3800, 7)]
 }
 
-/// The location server, as a host that can die and start again.
+/// How long a location server waits for the other to fill it.
+const FILL: Duration = Duration::from_secs(5);
+
+/// A location server, as a host that can die and start again.
 struct Locations {
     server: LocationServer,
     silent: Arc<AtomicBool>,
@@ -640,9 +644,22 @@ struct Locations {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Where core relays push and look up, at each location server.
+#[derive(Clone, Copy)]
+struct At {
+    pushed: SocketAddr,
+    lookups: SocketAddr,
+}
+
 /// A location server at these addresses, once they are free; new and
-/// empty, it learns everything again from the core relays' pushes.
-async fn location_server(pki: &Pki, pushed: SocketAddr, lookups: SocketAddr) -> Locations {
+/// empty, it learns everything again from `other`, if given, and from the
+/// core relays' pushes. `filled` counts those the other one filled.
+async fn location_server(
+    pki: &Pki,
+    at: At,
+    other: Option<SocketAddr>,
+    filled: &Rc<Cell<u64>>,
+) -> Locations {
     let silent = Arc::new(AtomicBool::new(false));
     let started = tokio::time::Instant::now();
     let bind = |address: SocketAddr, config: quinn::ServerConfig| {
@@ -663,10 +680,10 @@ async fn location_server(pki: &Pki, pushed: SocketAddr, lookups: SocketAddr) -> 
         }
     };
     let shown = pki.credentials(ServerRole::LocationServer, "ls1");
-    let pushing = bind(pushed, pki.server(&shown)).await;
+    let pushing = bind(at.pushed, pki.server(&shown)).await;
     let own = pki.server_leaf(ServerRole::LocationServer, "ls1");
     let asking = bind(
-        lookups,
+        at.lookups,
         lookup::checking_server_config(
             vec![own.certificate.clone()],
             own.private_key(),
@@ -677,6 +694,26 @@ async fn location_server(pki: &Pki, pushed: SocketAddr, lookups: SocketAddr) -> 
     .await;
     let server = LocationServer::checking();
     let mut tasks = Vec::new();
+    if let Some(other) = other {
+        tasks.push(spawn_local(server.fill_from(
+            client_of(&silent),
+            pki.server_client(ServerRole::LocationServer, "ls1"),
+            // Its own address too, as in a list that all of them share.
+            vec![at.pushed, other],
+            ls1(),
+            FILL,
+        )));
+        let (server, filled) = (server.clone(), filled.clone());
+        tasks.push(spawn_local(async move {
+            let started = tokio::time::Instant::now();
+            while server.filling() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if started.elapsed() < FILL {
+                filled.set(filled.get() + 1);
+            }
+        }));
+    }
     let (serving, endpoint) = (server.clone(), pushing.clone());
     tasks.push(spawn_local(async move { serving.serve(endpoint).await }));
     let (serving, endpoint) = (server.clone(), asking.clone());
@@ -693,9 +730,11 @@ async fn location_server(pki: &Pki, pushed: SocketAddr, lookups: SocketAddr) -> 
 
 struct Network {
     pki: Pki,
-    locations: RefCell<Locations>,
+    locations: [RefCell<Locations>; 2],
     /// Down until this time, when the location server starts again.
-    locations_down: Cell<Option<tokio::time::Instant>>,
+    locations_down: [Cell<Option<tokio::time::Instant>>; 2],
+    /// Location servers that were filled from the other one so far.
+    filled: Rc<Cell<u64>>,
     /// c1, c2, c3, l1, l2, l3: devices connect to any of them.
     relays: Vec<Named>,
     /// The paths of l1's link, l2's link, and l3's two links.
@@ -704,9 +743,8 @@ struct Network {
     discovery: Discovery,
     /// The seed the faults were drawn from, for every failure.
     seed: Cell<u64>,
-    /// Where core relays push and look up.
-    pushed: SocketAddr,
-    lookups: SocketAddr,
+    /// Where the location servers are.
+    at: [At; 2],
     /// Relay shutdowns and restarts so far.
     restarts: Cell<u64>,
     /// Relays' certificate renewals so far, and the sessions asked to
@@ -722,8 +760,20 @@ const L3: usize = 5;
 
 async fn network(cores_each: usize) -> Network {
     let pki = Pki::new();
-    let (pushed_at, lookups_at) = (service_address(), service_address());
-    let locations = location_server(&pki, pushed_at, lookups_at).await;
+    let at = loop {
+        let at = [(); 2].map(|()| At {
+            pushed: service_address(),
+            lookups: service_address(),
+        });
+        // None is taken yet, so one may have been drawn twice.
+        let drawn = at.map(|at| [at.pushed, at.lookups]).concat();
+        if drawn.iter().collect::<HashSet<_>>().len() == drawn.len() {
+            break at;
+        }
+    };
+    let filled = Rc::default();
+    let first = location_server(&pki, at[0], None, &filled).await;
+    let second = location_server(&pki, at[1], Some(at[0].pushed), &filled).await;
 
     let mut relays = Vec::new();
     for name in ["c1", "c2", "c3"] {
@@ -749,14 +799,14 @@ async fn network(cores_each: usize) -> Network {
     };
     let net = Network {
         pki,
-        locations: RefCell::new(locations),
-        locations_down: Cell::new(None),
+        locations: [RefCell::new(first), RefCell::new(second)],
+        locations_down: Default::default(),
+        filled,
         relays,
         paths,
         discovery,
         seed: Cell::new(0),
-        pushed: pushed_at,
-        lookups: lookups_at,
+        at,
         restarts: Cell::new(0),
         renewals: Cell::new(0),
         cores_each,
@@ -770,11 +820,15 @@ async fn network(cores_each: usize) -> Network {
         .map(|named| format!("{}={}", named.name, named.address))
         .collect();
     eprintln!(
-        "CHAOS addresses: {} pushed={pushed_at} lookups={lookups_at}",
-        addresses.join(" ")
+        "CHAOS addresses: {} pushed={},{} lookups={},{}",
+        addresses.join(" "),
+        at[0].pushed,
+        at[1].pushed,
+        at[0].lookups,
+        at[1].lookups
     );
     net.settle("the local relays are known", || {
-        net.ls().stats().devices == 3
+        net.ls().iter().all(|server| server.stats().devices == 3)
     })
     .await;
     net
@@ -802,7 +856,7 @@ impl Network {
                 relay.push_locations(
                     client_of(&silent),
                     self.pki.server_client(ServerRole::CoreRelay, named.name),
-                    &[self.pushed],
+                    &self.at.map(|at| at.pushed),
                     &ls1(),
                 );
                 relay.set_locator(Locator {
@@ -814,7 +868,7 @@ impl Network {
                             own.private_key(),
                         )
                         .unwrap(),
-                        vec![self.lookups],
+                        self.at.map(|at| at.lookups).to_vec(),
                         &ls1(),
                     ),
                     peers: peers.clone(),
@@ -872,10 +926,10 @@ impl Network {
         }
     }
 
-    /// The location server dies without a word, to start again empty after
+    /// A location server dies without a word, to start again empty after
     /// `lasts`.
-    fn crash_locations(&self, lasts: Duration) {
-        let mut locations = self.locations.borrow_mut();
+    fn crash_locations(&self, which: usize, lasts: Duration) {
+        let mut locations = self.locations[which].borrow_mut();
         locations.silent.store(true, Ordering::Relaxed);
         for task in locations.tasks.drain(..) {
             task.abort();
@@ -884,13 +938,14 @@ impl Network {
         for endpoint in locations.endpoints.drain(..) {
             endpoint.close(0u32.into(), b"");
         }
-        self.locations_down
-            .set(Some(tokio::time::Instant::now() + lasts));
+        self.locations_down[which].set(Some(tokio::time::Instant::now() + lasts));
     }
 
-    /// The location server as it is now.
-    fn ls(&self) -> LocationServer {
-        self.locations.borrow().server.clone()
+    /// The location servers as they are now.
+    fn ls(&self) -> [LocationServer; 2] {
+        self.locations
+            .each_ref()
+            .map(|locations| locations.borrow().server.clone())
     }
 
     /// Devices whose session has closed, as when their relay fell silent
@@ -964,11 +1019,15 @@ impl Network {
             self.set_up(index);
             self.restarts.set(self.restarts.get() + 1);
         }
-        if let Some(due) = self.locations_down.get() {
-            if all || tokio::time::Instant::now() >= due {
-                let started = location_server(&self.pki, self.pushed, self.lookups).await;
-                *self.locations.borrow_mut() = started;
-                self.locations_down.set(None);
+        for (which, down) in self.locations_down.iter().enumerate() {
+            if down
+                .get()
+                .is_some_and(|due| all || tokio::time::Instant::now() >= due)
+            {
+                let other = Some(self.at[1 - which].pushed);
+                let started = location_server(&self.pki, self.at[which], other, &self.filled).await;
+                *self.locations[which].borrow_mut() = started;
+                down.set(None);
                 self.restarts.set(self.restarts.get() + 1);
             }
         }
@@ -1003,9 +1062,9 @@ impl Network {
             eprintln!(
                 "CHAOS {}'s entry: {:?}",
                 named.name,
-                self.ls()
+                self.ls().map(|server| server
                     .locate(&entry)
-                    .map(|located| (located.relay, located.connect_count))
+                    .map(|located| (located.relay, located.connect_count)))
             );
         }
         for named in &self.relays {
@@ -1243,12 +1302,12 @@ async fn reach(net: &Network, servers: &[Session], aliases: &Cell<u64>, device: 
             started.elapsed() < SETTLE,
             "{} not reachable, placed at {:?} (CHAOS_SEED={})",
             device.name,
-            net.ls()
+            net.ls()[0]
                 .locate(device.name.as_bytes())
                 .map(|located| (located.relay, located.local)),
             net.seed.get()
         );
-        let Some(located) = net.ls().locate(device.name.as_bytes()) else {
+        let Some(located) = net.ls()[0].locate(device.name.as_bytes()) else {
             tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
@@ -1425,15 +1484,17 @@ async fn fault(net: &Network, devices: &[Device], draw: &mut Draw) -> String {
             )
         }
         9 => {
-            // A relay, or the location server, dies without a word.
+            // A relay, or a location server, dies without a word.
             let lasts = draw.millis(200, 1500);
             let pick = draw.below(5) as usize;
             if pick == 4 {
-                if net.locations_down.get().is_some() {
-                    return "the location server is down".to_string();
+                // Without a draw, so a seed's faults stay what they were.
+                let which = lasts.as_millis() as usize % 2;
+                if net.locations_down[which].get().is_some() {
+                    return format!("location server {which} is down");
                 }
-                net.crash_locations(lasts);
-                return format!("the location server dies for {lasts:?}");
+                net.crash_locations(which, lasts);
+                return format!("location server {which} dies for {lasts:?}");
             }
             let index = [0, 1, 2, L1 + 1][pick];
             if !net.relays[index].up() {
@@ -1801,14 +1862,16 @@ async fn chaos(steps: u64) {
         }
     }
 
-    // Every device is where the location service says.
+    // Every device is where both location servers say.
     for device in &devices {
         let at = device.at.get().expect("connected");
         let local = (at >= CORES).then(|| net.relays[at].name);
         let placed = || {
-            net.ls()
-                .locate(device.name.as_bytes())
-                .map(|located| (located.relay, located.local, located.connect_count))
+            net.ls().map(|server| {
+                server
+                    .locate(device.name.as_bytes())
+                    .map(|located| (located.relay, located.local, located.connect_count))
+            })
         };
         let what = format!(
             "{} placed at {} under {:?} with count {}, is {:?}",
@@ -1822,13 +1885,15 @@ async fn chaos(steps: u64) {
             let Some(top) = net.top(at) else {
                 return false;
             };
-            net.ls()
-                .locate(device.name.as_bytes())
-                .is_some_and(|located| {
-                    &*located.relay == top
-                        && located.local.as_deref() == local
-                        && located.connect_count == device.count.get()
-                })
+            net.ls().iter().all(|server| {
+                server
+                    .locate(device.name.as_bytes())
+                    .is_some_and(|located| {
+                        &*located.relay == top
+                            && located.local.as_deref() == local
+                            && located.connect_count == device.count.get()
+                    })
+            })
         })
         .await;
     }
@@ -1946,7 +2011,7 @@ async fn chaos(steps: u64) {
         .await;
     }
     net.settle("only the local relays are located", || {
-        net.ls().stats().devices == 3
+        net.ls().iter().all(|server| server.stats().devices == 3)
     })
     .await;
     let rerouted: u64 = net
@@ -2000,7 +2065,8 @@ async fn chaos(steps: u64) {
         "feed lines outside a relay's list (CHAOS_SEED={seed})"
     );
     eprintln!(
-        "CHAOS settled: seed={seed} steps={steps} rerouted={rerouted} l3_hops={hops} voice_heard={heard_total} discovery_answers={answers} restarts={restarts} renewals={renewals} asked_to_reconnect={asked} moved={moved} verified={verified} fetched={fetched_whole} fetches_failed={fetches_failed} fills={fills}"
+        "CHAOS settled: seed={seed} steps={steps} rerouted={rerouted} l3_hops={hops} voice_heard={heard_total} discovery_answers={answers} restarts={restarts} servers_filled={} renewals={renewals} asked_to_reconnect={asked} moved={moved} verified={verified} fetched={fetched_whole} fetches_failed={fetches_failed} fills={fills}",
+        net.filled.get()
     );
 }
 

@@ -30,8 +30,13 @@ server's clock is ignored and counted (`counts_ahead`): a device clock far in
 the future must not hold its name for ever.
 
 There is no disk and no list of relays. A location server that starts empty
-is filled again by the relays' snapshots (a million devices in 0.12 to 0.16 s in the
-load test).
+is filled from another one of its region, if it is told of one
+([below](#filling-a-location-server-port-4460)), and by the relays' snapshots
+as they connect again (a million devices in 0.11 to 0.14 s in the load test).
+
+A departure takes a device's entry away if it has the entry's count and comes
+from the relay that reported it, or if its count is higher: the device was
+then somewhere else after what the server knows.
 
 ## Pushes: core relay to location server, port 4460
 
@@ -90,10 +95,10 @@ one go. Until that is done, about 0.1 s for 250,000 devices on an idle core, a
 device of a relay that was lost is still held to be there.
 
 **Several location servers.** A core relay pushes to every location server it
-is given, each on its own connection. The servers never talk to each other;
-each one is complete. When the session to one ends, that server drops the
-relay's devices, unless a newer session of the same relay has already taken
-over. A relay reconnects with backoff from 1 s up to 60 s, full jitter.
+is given, each on its own connection; each one is complete. When the session to
+one ends, that server drops the relay's devices, unless a newer session of the
+same relay has already taken over. A relay reconnects with backoff from 1 s up
+to 60 s, full jitter.
 
 **Slow servers.** A location server that falls more than 65,536 changes behind
 loses its group and gets a new snapshot.
@@ -102,6 +107,60 @@ loses its group and gets a new snapshot.
 the relay's own nears its end, the location server sends GOAWAY with an empty
 URI. The relay opens a new session to it, pushes a snapshot there, and closes
 the old one 500 ms later. A relay that has not moved after 10 s is closed.
+
+## Filling a location server, port 4460
+
+A location server that starts with `--fill-from` takes the whole table from
+another one of its region, so that the core relays, which carry voice, need
+not hurry. It connects as a relay does, with ALPN `moqt-18`, and sends
+SUBSCRIBE for namespace `location-server`, track `locations`. With
+certificates on, only a certificate of role `location-server` is given the
+table; any other is refused with UNAUTHORIZED "only location servers". A
+server that is still being filled itself refuses with DOES_NOT_EXIST "not full
+itself yet" and a retry interval of 1 s.
+
+Each group is one subgroup stream: the whole table, then what changes in it.
+An object's payload is records back to back, at most about 32 KiB, each
+beginning with one byte:
+
+```
+0 line       source, then one change as in a relay's track
+1 source     source, name_len, name, core_plus1 (0 for none)
+2 lost       source
+3 complete
+```
+
+- `source` is the giving server's number for a relay, or for one core of it.
+  Every number is named by a record 1 before any other record about it. A
+  relay without a device is named too.
+- `lost`: that relay's session at the giving server ended, and all its lines
+  go.
+- `complete` comes behind the table and every change made while it was read.
+  Records 0 to 2 go on after it.
+
+The table is read in portions of 250 to 500 devices, with everything else on
+that thread between, as a relay's snapshot is. A server more than 65,536
+changes behind loses its group and gets a new one.
+
+**What the new server believes.** The copy counts for a relay until that relay
+pushes to the new server itself. From the start of its first snapshot there,
+only the relay's own word adds devices; of the copy, a line with a higher
+connect count still takes an older entry away. What the copy brought of that
+relay stays until its snapshot is complete.
+
+**Until it is full,** the new server answers lookups of a device it does not
+know with "busy", at once. It is full when the copy is complete, and so is
+each snapshot a relay has begun; or 90 s after its start, when every relay has
+long connected again.
+
+**When the copy ends.** The new server closes the session once every relay
+pushes to it itself. While one does not, the copy goes on, and with it
+that relay's devices are known. If a relay's push to the new server breaks
+meanwhile, the copy starts again, as the other server may still have the
+relay; a server that was full by then answers "not found" for that relay's
+devices until the copy has them again, as any location server does that loses
+a relay. If the giving server is lost, the new one asks all it knows again,
+every second; what it was given stays for 90 s.
 
 ## Lookups
 
@@ -128,7 +187,7 @@ An answer:
 
 ```
 id
-status (u8)        0 found, 1 not found, 2 busy
+status (u8)        0 found, 1 not found, 2 busy: ask another server
 -- if found:
 connect_count
 relay_len, relay   the core relay where others reach the device (short
@@ -151,6 +210,8 @@ the core relays by name, as a core relay knows its peers from `--peer`.
   follow a device that moved, without asking again and again.
 - A connection holds at most `--max-waiting` (10,000) waiting lookups; one
   more is answered "busy".
+- A server that is being filled answers "busy" at once for a device it does
+  not know, whatever the wait: the device may be connected all the same.
 
 **Keeping the connection.** A lookup connection stays open. When a certificate
 on it nears its end, the location server closes it at a moment when no lookup
@@ -158,8 +219,9 @@ waits on it, and at the latest when the certificate ends; the next lookup
 connects again. An asker sends a keep-alive every second and counts a
 connection silent for 5 s as lost; a lookup not answered 5 s after its wait
 gives up the connection, and the next lookup connects again. With several
-location servers an asker tries them in order and stays with the first that
-answers, until it breaks.
+location servers an asker tries them in turn and stays with the first that
+answers. Told "busy", it asks the next for that device, and stays with that one
+if it knows more; told so by all, it asks again a little later.
 
 Bytes that cannot be read, or a name over 4,096 bytes, end that stream, and
 the lookups waiting on it are dropped.

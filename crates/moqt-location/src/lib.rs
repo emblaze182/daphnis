@@ -14,17 +14,17 @@
 //!   region: it connects out and sends PUBLISH ([`push_to`]), so a
 //!   location server needs no list of relays.
 //! - A location server keeps a [`Directory`] of every device, filled from
-//!   the tracks relays push to it ([`LocationServer::serve`]). Copies never
-//!   talk to each other.
+//!   the tracks relays push to it ([`LocationServer::serve`]). Every location
+//!   server of a region has every device. One that starts is filled from
+//!   another one of its region, if it is told of one
+//!   ([`LocationServer::fill_from`]), and from then on by the relays alone.
 //!
 //! Each subscriber gets the track as groups. A group starts with a snapshot
 //! of the relay's devices, then carries the changes. A subscriber that falls
 //! too far behind loses its group and gets a new one with a fresh snapshot,
 //! so it never has to be told what it missed.
 //!
-//! What is left out for now: lookups over the network, and the sync between
-//! regions. Device identities are taken as the device sends them; once the
-//! relay checks the PSK the verified identity takes their place.
+//! What is left out for now: the sync between regions.
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.
@@ -36,13 +36,15 @@ pub mod envelope;
 mod feed;
 mod hash;
 pub mod lookup;
+mod records;
 pub mod renewal;
 mod server;
+mod track;
 
-pub use directory::{Directory, DirectoryStats, Found};
+pub use directory::{Applied, Directory, DirectoryStats, Found};
 pub use feed::{Feed, PORTION};
 pub use hash::{NameHasher, NameMap};
-pub use server::{Followed, Located, LocationServer};
+pub use server::{Followed, Located, LocationServer, FILL_TIME};
 
 use moqt::session::Role;
 use moqt::{varint, KeyValue, Namespace, SetupOption};
@@ -76,18 +78,8 @@ pub async fn push_to(
     server_name: String,
 ) {
     let server = format!("location server {server_name}");
-    let connecting = || async {
-        let connection = endpoint
-            .connect_with(config.clone(), address, &server_name)
-            .map_err(|error| format!("not reached: {error}"))?
-            .await
-            .map_err(|error| unreached::why(&error))?;
-        Session::start(connection, Role::Client, vec![implementation_option()])
-            .await
-            .map_err(|error| format!("not reached: {error}"))
-    };
     let connect = || async {
-        match connecting().await {
+        match self::connect(&endpoint, &config, address, &server_name).await {
             Ok(session) => {
                 unreached::reached(&server, address);
                 Some(session)
@@ -133,6 +125,23 @@ pub async fn push_to(
         tokio::time::sleep(jitter(window)).await;
         window = (window * 2).min(LONGEST_WINDOW);
     }
+}
+
+/// Opens a session to a location server, or says why not.
+async fn connect(
+    endpoint: &quinn::Endpoint,
+    config: &quinn::ClientConfig,
+    address: SocketAddr,
+    server_name: &str,
+) -> Result<Session, String> {
+    let connection = endpoint
+        .connect_with(config.clone(), address, server_name)
+        .map_err(|error| format!("not reached: {error}"))?
+        .await
+        .map_err(|error| unreached::why(&error))?;
+    Session::start(connection, Role::Client, vec![implementation_option()])
+        .await
+        .map_err(|error| format!("not reached: {error}"))
 }
 
 /// How long the old push session stays after the new one started: long
@@ -383,6 +392,29 @@ fn read_bytes(input: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((bytes, &input[used + length..]))
 }
 
+/// Reads one change, and gives what follows it.
+fn read_change(input: &[u8]) -> Result<(Change, &[u8]), &'static str> {
+    let (&flags, rest) = input.split_first().ok_or("no change")?;
+    if flags & !(HERE | AT) != 0 {
+        return Err("unknown change flags");
+    }
+    let (connect_count, used) = varint::get(rest).ok_or("cut connect count")?;
+    let (device, mut rest) = read_bytes(&rest[used..]).ok_or("cut device")?;
+    let mut at = None;
+    if flags & AT != 0 {
+        let (relay, after) = read_bytes(rest).ok_or("cut relay name")?;
+        at = Some(relay.to_vec());
+        rest = after;
+    }
+    let change = Change {
+        device: device.to_vec(),
+        connect_count,
+        here: flags & HERE != 0,
+        at,
+    };
+    Ok((change, rest))
+}
+
 /// Reads an object payload: its kind and its changes, in order.
 pub fn read_payload(payload: &[u8]) -> Result<(Kind, Vec<Change>), &'static str> {
     let (&kind, mut rest) = payload.split_first().ok_or("empty payload")?;
@@ -393,25 +425,9 @@ pub fn read_payload(payload: &[u8]) -> Result<(Kind, Vec<Change>), &'static str>
         _ => return Err("unknown payload kind"),
     };
     let mut changes = Vec::new();
-    while let Some((&flags, after)) = rest.split_first() {
-        if flags & !(HERE | AT) != 0 {
-            return Err("unknown change flags");
-        }
-        let (connect_count, used) = varint::get(after).ok_or("cut connect count")?;
-        let after = &after[used..];
-        let (device, after) = read_bytes(after).ok_or("cut device")?;
-        let (at, after) = if flags & AT != 0 {
-            let (at, after) = read_bytes(after).ok_or("cut relay name")?;
-            (Some(at.to_vec()), after)
-        } else {
-            (None, after)
-        };
-        changes.push(Change {
-            device: device.to_vec(),
-            connect_count,
-            here: flags & HERE != 0,
-            at,
-        });
+    while !rest.is_empty() {
+        let (change, after) = read_change(rest)?;
+        changes.push(change);
         rest = after;
     }
     Ok((kind, changes))

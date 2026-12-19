@@ -77,20 +77,23 @@ kept apart, and the main readers of what comes from the network are fuzzed
 ## No database anywhere
 
 **Chosen.** Where every device is lives in memory, in location servers that
-hold nothing else. Every location server of a region holds every device. A
-copy is made by the relays, each of which pushes its devices to every location
-server, not by replicating another server.
+hold nothing else. Every location server of a region holds every device, from
+the relays, each of which pushes its devices to every location server. Only a
+server that starts takes the table from another one, until the relays have
+connected to it.
 
 **Why.**
 - Device locations change all the time. A database with disks, replication
   and locking breaks under that churn long before it runs out of space.
-- In memory the whole table is small: 130 to 165 bytes a device, about
-  150 MB for a million.
-- A location server that starts empty is filled again from the relays'
-  snapshots: a million devices in 0.12 to 0.16 s once the relays have
-  connected again, which takes seconds (about 11 s in one test). So
-  there is no primary, no consensus and no recovery: a broken copy is thrown
-  away and started again.
+- In memory the whole table is small: about 120 bytes a device, 120 MB for a
+  million.
+- A location server that starts empty is filled from another one of its region
+  (a million devices in 0.10 to 0.13 s on one machine), and says "busy" until
+  it is. If there is none, the relays' snapshots fill it as they connect again,
+  which takes them up to a minute. So there is no primary, no consensus and no
+  recovery: a broken copy is thrown away and started again.
+- The core relays carry voice. A server that fills another carries none, so
+  the relays may take their time.
 
 **Turned down.** A database of any kind; every core relay holding the whole
 table (every relay would pay for every device); a home relay for each device

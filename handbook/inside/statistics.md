@@ -130,14 +130,19 @@ DirectoryStats { devices, changes, older_ignored, departures_ignored,
 | `devices` | Devices in the table now |
 | `changes` | Arrivals and departures received, snapshots included, also those ignored or refused |
 | `older_ignored` | Arrivals ignored because a newer one was known |
-| `departures_ignored` | Departures ignored because the device had moved on |
+| `departures_ignored` | Departures ignored because the device had moved on, or was not known |
 | `snapshots` | Snapshots taken |
 | `counts_ahead` | Arrivals refused for a connect count too far ahead. Should stay 0: anything else is a device with a clock far off, or a relay that lies |
-| `dropped` | Devices dropped because their relay was lost or left them out of a snapshot |
+| `dropped` | Devices dropped because their relay was lost or left them out of a snapshot, or because another server's table no longer had them |
 | `reconnects` | Connections asked to reconnect, as the certificate they were opened with ends |
 | `moved` | Relays' pushes that moved to a new session when asked, in time |
 | `closed_at_expiry` | Sessions closed as their certificate ended |
 | `handshakes_hybrid`, `handshakes_p256` | Handshakes by key exchange |
+
+With `--fill-from`, once after its start: `filled from another location
+server: N devices in T`, or `not filled from another location server within
+90s: N devices known` ([A server that
+starts](../running/relay/location-server-options.md#a-server-that-starts)).
 
 ## The director
 

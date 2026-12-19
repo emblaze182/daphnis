@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **586 saved tests** run on every change (`./run test`); 28 more are run by
+- **600 saved tests** run on every change (`./run test`); 28 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 586 run over real QUIC on
+  which needs a network of its own. Most of the 600 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.
@@ -26,18 +26,19 @@ what each of those covers, and what none of them can.
 ## Chaos over the whole network
 
 One test builds a whole network over real QUIC: three core relays of one to
-three cores, three relays below, one of them with two uplinks, a location
-server, two devices in a call and others that fetch software. Every certificate
+three cores, three relays below, one of them with two uplinks, two location
+servers, two devices in a call and others that fetch software. Every certificate
 is checked. A director and an issuer are not part of it. Then it does random
 harm, from a seed:
 
 - cuts the links between relays and slows them;
-- shuts relays down, and kills them without a word;
+- shuts relays down, and kills them without a word, the location servers too,
+  which then start empty and are filled from each other;
 - swaps a relay's certificate, as a renewal does;
 - moves devices and drops them off.
 
-When it stops, everything must settle: every device where the location service
-says it is, the call's voice flowing again with no packet heard twice, no relay
+When it stops, everything must settle: every device where both location servers
+say it is, the call's voice flowing again with no packet heard twice, no relay
 holding anything left over. A short run of 40 faults is part of every `./run
 test`. A batch of 30 short and 30 long runs (400 faults each) checks larger
 changes; the last one (2026-12-18) settled 60 of 60, each long run with 17 to

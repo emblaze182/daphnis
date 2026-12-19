@@ -8,31 +8,15 @@
 //! the location servers; its track then carries its whole subtree,
 //! so a location server that starts catches up from one snapshot.
 
-use crate::{put_change, track_namespace_of, Change, Kind, MAX_PAYLOAD, TRACK_NAME};
-use crate::{NameHasher, NameMap};
-use moqt::{Message, ObjectContent, Parameters, SubgroupHeader, SubgroupId, SubgroupObject};
-use moqt_quic::{Error, Publication, Request, RequestEnd, Responder, Session, SubgroupWriter};
+use crate::hash::{part_of, PARTS};
+use crate::track::{self, Ending, Objects, BACKLOG, TRACK_ALIAS};
+use crate::{put_change, track_namespace_of, Change, Kind, NameMap, MAX_PAYLOAD, TRACK_NAME};
+use moqt::{Message, Parameters};
+use moqt_quic::{Error, Request, Session};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault};
-use std::ops::Range;
 use std::rc::Rc;
 use tokio::sync::mpsc;
-
-/// The Track Alias of the location-update track when pushed: the only
-/// track on a relay's session to a location server.
-const TRACK_ALIAS: u64 = 1;
-
-/// Changes waiting for one subscriber. One that falls further behind loses
-/// its group and starts again from a snapshot.
-const BACKLOG: usize = 1 << 16;
-
-/// The table is kept in this many parts, a power of two, and a device is
-/// always in the part its name's hash says. A table that changes cannot be
-/// read on from where a reader stopped, but one part after another can: a
-/// part is read in one go, and a device never moves to one already read.
-/// At 250,000 devices a part holds about 250.
-const PARTS: usize = 1024;
 
 /// Work over many devices is done in portions: a snapshot is written, and
 /// the lines of a link that closed are looked for, in whole parts until they
@@ -40,17 +24,6 @@ const PARTS: usize = 1024;
 /// many at a time. The relay's thread also carries voice, which waits for
 /// one portion at most.
 pub const PORTION: usize = 250;
-
-/// The part of the table a device is in, by bits 12 to 21 of its name's
-/// hash. A table picks buckets by the low bits: here a part has bits of its
-/// own for that up to 4,096 buckets (3.6 million devices in all), and at the
-/// receiver, whose one table has the same hash, a part's devices lie close
-/// together: with a million devices that saves it a third of the CPU of
-/// taking the snapshot, measured against bits 40 to 49.
-fn part_of(device: &[u8]) -> usize {
-    let hash = BuildHasherDefault::<NameHasher>::default().hash_one(device);
-    (hash >> 12) as usize % PARTS
-}
 
 struct Here {
     connect_count: u64,
@@ -462,141 +435,28 @@ impl Feed {
         Ok(())
     }
 
-    /// Sends the track as groups, each a snapshot and then the changes,
-    /// until the receiver ends it.
-    async fn send(&self, session: &Session, track_alias: u64, mut responder: Ending<'_>) {
-        let mut group = 0;
-        loop {
-            // The changes are kept from before the snapshot is read and go
-            // out after it, in order. So whatever the table did meanwhile,
-            // in a part already read or not, the receiver ends where the
-            // table is.
-            let (sender, mut changes) = mpsc::channel(BACKLOG);
-            self.state.borrow_mut().listeners.push(sender);
-            let header = SubgroupHeader {
-                track_alias,
-                group,
-                subgroup: SubgroupId::Zero,
-                priority: None,
-                has_properties: false,
-                end_of_group: false,
-                first_object: true,
-            };
-            let mut writer = tokio::select! {
-                opened = session.open_subgroup(header) => match opened {
-                    Ok(writer) => writer,
-                    Err(_) => return,
-                },
-                _ = responder.ended() => return,
-            };
-            let mut out = Writer {
-                writer: &mut writer,
-                object: 0,
-                payload: Vec::with_capacity(MAX_PAYLOAD + 256),
-                ends: Vec::new(),
-            };
-            if out.snapshot(&self.state).await.is_err() {
-                return;
-            }
-            loop {
-                let first = tokio::select! {
-                    change = changes.recv() => change,
-                    _ = responder.ended() => return,
-                };
-                // Dropped for being too far behind: a new group follows.
-                let Some(first) = first else { break };
-                out.start(Kind::Changes);
-                out.put(&first);
-                while out.payload.len() < MAX_PAYLOAD {
-                    match changes.try_recv() {
-                        Ok(change) => out.put(&change),
-                        Err(_) => break,
-                    }
+    /// Sends the track until the receiver ends it.
+    async fn send(&self, session: &Session, track_alias: u64, ending: Ending<'_>) {
+        track::send(
+            session,
+            track_alias,
+            ending,
+            || {
+                let (sender, changes) = mpsc::channel(BACKLOG);
+                self.state.borrow_mut().listeners.push(sender);
+                changes
+            },
+            |part, out| portion(&self.state.borrow().parts, part, out),
+            |change: Change, out| {
+                if out.open() == 0 {
+                    out.bytes.push(Kind::Changes as u8);
                 }
-                if out.write(0..out.payload.len()).await.is_err() {
-                    return;
-                }
-            }
-            writer.finish();
-            group += 1;
-        }
-    }
-}
-
-/// How the receiver of a track ends it.
-enum Ending<'a> {
-    Publish(&'a mut Publication),
-    Subscribe(&'a mut Responder),
-}
-
-impl Ending<'_> {
-    async fn ended(&mut self) -> RequestEnd {
-        match self {
-            Ending::Publish(publication) => publication.ended().await,
-            Ending::Subscribe(responder) => responder.ended().await,
-        }
-    }
-}
-
-/// Writes one group's objects.
-struct Writer<'a> {
-    writer: &'a mut SubgroupWriter,
-    object: u64,
-    payload: Vec<u8>,
-    /// Where each object in `payload` ends, while a snapshot is written.
-    ends: Vec<usize>,
-}
-
-impl Writer<'_> {
-    fn start(&mut self, kind: Kind) {
-        self.payload.clear();
-        self.payload.push(kind as u8);
-    }
-
-    fn put(&mut self, change: &Change) {
-        put_change(
-            &mut self.payload,
-            &change.device,
-            change.connect_count,
-            change.here,
-            change.at.as_deref(),
-        );
-    }
-
-    /// Sends these bytes of `payload` as the next object.
-    async fn write(&mut self, bytes: Range<usize>) -> Result<(), Error> {
-        let object = SubgroupObject {
-            object: self.object,
-            properties: None,
-            content: ObjectContent::Payload(&self.payload[bytes]),
-        };
-        self.writer.write(&object).await?;
-        self.object += 1;
-        Ok(())
-    }
-
-    /// Writes every device of the table, portion by portion. Everything
-    /// else on the thread has its turn after each; with nothing else to do
-    /// the next follows at once.
-    async fn snapshot(&mut self, state: &RefCell<State>) -> Result<(), Error> {
-        let mut part = 0;
-        while part < PARTS {
-            part = portion(
-                &state.borrow().parts,
-                part,
-                &mut self.payload,
-                &mut self.ends,
-            );
-            let mut start = 0;
-            for at in 0..self.ends.len() {
-                let end = self.ends[at];
-                self.write(start..end).await?;
-                start = end;
-            }
-            tokio::task::yield_now().await;
-        }
-        self.start(Kind::SnapshotEnd);
-        self.write(0..self.payload.len()).await
+                let at = change.at.as_deref();
+                let count = change.connect_count;
+                put_change(&mut out.bytes, &change.device, count, change.here, at);
+            },
+        )
+        .await;
     }
 }
 
@@ -651,29 +511,27 @@ fn drop_portion(state: &mut State, mut part: usize, gone: impl Fn(u64, u32) -> b
     part
 }
 
-/// Reads one portion of the table, from `part` on, as snapshot objects one
-/// behind the other in `payload`, each ending where `ends` says. Returns
-/// the part to go on from.
-fn portion(parts: &[Part], mut part: usize, payload: &mut Vec<u8>, ends: &mut Vec<usize>) -> usize {
-    payload.clear();
-    ends.clear();
-    let (mut lines, mut start) = (0, 0);
+/// Reads one portion of the table, from `part` on, as snapshot objects, and
+/// after the last part that the snapshot is complete. Returns the part to go
+/// on from.
+fn portion(parts: &[Part], mut part: usize, out: &mut Objects) -> usize {
+    let mut lines = 0;
     while part < PARTS && lines < PORTION {
         for (device, here) in &parts[part].devices {
-            if payload.len() - start >= MAX_PAYLOAD {
-                ends.push(payload.len());
-                start = payload.len();
+            if out.open() >= MAX_PAYLOAD {
+                out.close();
             }
-            if payload.len() == start {
-                payload.push(Kind::Snapshot as u8);
+            if out.open() == 0 {
+                out.bytes.push(Kind::Snapshot as u8);
             }
-            put_change(payload, device, here.connect_count, true, here.at());
+            put_change(&mut out.bytes, device, here.connect_count, true, here.at());
         }
         lines += parts[part].devices.len();
         part += 1;
     }
-    if payload.len() > start {
-        ends.push(payload.len());
+    if part == PARTS {
+        out.close();
+        out.bytes.push(Kind::SnapshotEnd as u8);
     }
     part
 }
@@ -754,26 +612,29 @@ mod tests {
         directory.snapshot_started(relay);
         let (sender, mut changes) = mpsc::channel(BACKLOG);
         feed.state.borrow_mut().listeners.push(sender);
-        let (mut payload, mut ends, mut part) = (Vec::new(), Vec::new(), 0);
+        let (mut out, mut part) = (Objects::default(), 0);
         while part < PARTS {
-            part = portion(&feed.state.borrow().parts, part, &mut payload, &mut ends);
-            let (mut start, mut read) = (0, 0);
-            for &end in &ends {
-                assert!(end - start < MAX_PAYLOAD + 5_000, "an object too large");
-                let (kind, lines) = read_payload(&payload[start..end]).unwrap();
-                assert_eq!(kind, Kind::Snapshot);
+            out.clear();
+            part = portion(&feed.state.borrow().parts, part, &mut out);
+            out.close();
+            let mut read = 0;
+            for object in out.each() {
+                assert!(object.len() < MAX_PAYLOAD + 5_000, "an object too large");
+                let (kind, lines) = read_payload(object).unwrap();
+                match kind {
+                    Kind::SnapshotEnd => assert!(part == PARTS && lines.is_empty()),
+                    _ => assert_eq!(kind, Kind::Snapshot),
+                }
                 for line in &lines {
                     directory.apply(relay, line);
                 }
                 read += lines.len();
-                start = end;
             }
-            assert_eq!(start, payload.len());
             // Parts are small here: no portion is much over its size.
             assert!(read < PORTION * 3 / 2, "{read} devices in one portion");
             between(feed);
         }
-        directory.snapshot_ended(relay);
+        directory.snapshot_ended(relay, |_, _, _| {});
         while let Ok(change) = changes.try_recv() {
             directory.apply(relay, &change);
         }
@@ -847,7 +708,7 @@ mod tests {
             };
             directory.apply(relay, &below);
         }
-        directory.snapshot_ended(relay);
+        directory.snapshot_ended(relay, |_, _, _| {});
         let (sender, mut changes) = mpsc::channel(BACKLOG);
         feed.state.borrow_mut().listeners.push(sender);
         // Each device's connect count and the session it is reached

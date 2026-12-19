@@ -8,8 +8,10 @@ connects and pushes is known by the name it pushes under, for as long as
 its connection lasts. When a relay's connection ends, its devices are
 dropped, unless it has connected again meanwhile.
 
-It needs no disk and no database. A restarted location server is filled
-again by the relays as they connect.
+It needs no disk and no database. A location server that starts is filled
+from another one of its region, within a second or so
+([below](#a-server-that-starts)), and by the relays as they connect again,
+which takes them up to a minute.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -17,6 +19,9 @@ again by the relays as they connect.
 | `--network NAME` | required | The network's name, as for the relays |
 | `--listen ADDRESS` | `[::]:4460` | Where core relays push their devices |
 | `--lookup-listen ADDRESS` | `[::]:4461` | Where call servers and core relays ask where a device is. Same certificate |
+| `--fill-from ADDRESS[,ADDRESS]` | none | The region's other location servers, where relays push to them (port 4460): a server that starts takes the whole table from one of them |
+| `--fill-name NAME` | `localhost` | The name in their certificates, one for all, as relays use |
+| `--fill-trust FILE` | `--issuer` | Their certificate, or their issuer's, DER. Needed only without `--issuer` |
 | `--self-signed FILE` | | Makes a certificate for `localhost` at start and writes it to `FILE` |
 | `--cert FILE`, `--key FILE` | | Its certificate and PKCS#8 key, DER. Give these or `--self-signed` |
 | `--max-waiting N` | `10000` | Most lookups one lookup connection may have waiting at once; one more is answered busy. A core relay keeps one waiting for each track it sends after a device |
@@ -39,6 +44,7 @@ With `--issuer`:
 - Only a core relay may push, and only under its own name.
 - Only call servers and core relays may look devices up; anyone else is
   closed with application error 1, `not allowed to look up`.
+- Only another location server is given the whole table.
 
 Without `--issuer`, anyone may push and look up: for trying it out only.
 
@@ -46,6 +52,37 @@ Its ports' limits are fixed: on the push port 4 requests and 4 streams a
 connection and an idle time of 30 s; on the lookup port 4 streams a
 connection and an idle time of 5 s, kept alive by the askers. What travels
 on both is in [The location service on the wire](../../building/location-protocol.md).
+
+## A server that starts
+
+Give every location server of a region the others with `--fill-from`. The same
+list may go to all: a server's own address in it does no harm.
+
+```sh
+location-server --network relay-net \
+  --cert ls2.der --key ls2.key.der --issuer issuer.der \
+  --fill-from 10.0.0.5:4460 --fill-name ls.location-server.relay-net
+```
+
+- It asks them in turn, about every second, until one that is full itself
+  gives it the table, and prints `filled from another location server: N
+  devices in T`.
+- Until then it answers "busy" for a device it does not know, and an asker
+  turns to another location server. It never says "not found" of a device
+  that may be connected.
+- If none can fill it, as when a whole region starts, that ends after 90 s:
+  `not filled from another location server within 90s: N devices known`.
+  Every relay has connected again by then.
+- It goes on following the other server until every relay pushes to it
+  itself, so a relay that cannot reach it yet is still known. Then it closes
+  that connection.
+- Why another server does not fill it is said on standard error, once for
+  each reason.
+
+Without `--fill-from` a server that starts says "not found" of every device
+whose relay has not connected to it yet.
+
+## Renewal
 
 When its certificate is renewed:
 

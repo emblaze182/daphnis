@@ -5,6 +5,8 @@
 //!
 //! Usage: location-server [-f FILE] --network NAME
 //!                        [--listen ADDRESS] [--lookup-listen ADDRESS]
+//!                        [--fill-from ADDRESS[,ADDRESS]
+//!                         --fill-name NAME --fill-trust FILE]
 //!                        [--self-signed FILE] [--cert FILE --key FILE]
 //!                        [--max-waiting N] [--stats SECONDS]
 //!                        [--issuer FILE] [--reload SECONDS]
@@ -31,6 +33,17 @@
 //! certificate. `--max-waiting` limits the waiting lookups of one asker
 //! (10,000 by default). The table's figures are printed each stats period.
 //!
+//! `--fill-from` names the region's other location servers, where relays
+//! push to them. A server that starts takes the whole table from the first
+//! of them that has it, over a connection of its own, and then what changes,
+//! until every relay pushes to it. A device it does not know is meanwhile
+//! answered "busy" instead of "not found", so that the asker turns to
+//! another server: until it has the table, or for 90 s if none of the others
+//! can give it. It connects as a relay does, to a server whose certificate
+//! shows `--fill-name` (`localhost` by default) and is from the issuer in
+//! `--issuer`, or trusted through `--fill-trust`. Without `--fill-from` a
+//! server is filled by the relays alone, as they connect again.
+//!
 //! `--key-exchange` is what both endpoints take, as a relay does:
 //! `hybrid-or-p256` (the default), ML-KEM-768 with P-256, which is
 //! post-quantum, and P-256 alone; `hybrid`, P-256 turned off; or `p256`.
@@ -41,8 +54,9 @@
 //!
 //! `--issuer` makes the location server check roles in certificates:
 //! peers show a certificate from this issuer (DER form); only a
-//! core relay may push a location-update track, under its own name, and
-//! only telesto and core relays may look devices up.
+//! core relay may push a location-update track, under its own name, only
+//! telesto and core relays may look devices up, and only another location
+//! server is given the whole table.
 //!
 //! Its certificate is renewed as a relay's is ((6)): a
 //! `--cert` file written anew is taken while it runs, looked at every
@@ -99,6 +113,9 @@ fn main() -> Result<(), Failure> {
     let mut enroll_name = None;
     let mut name = None;
     let mut key_exchange = moqt_quic::KeyExchange::HybridOrP256;
+    let mut fill_from: Vec<SocketAddr> = Vec::new();
+    let mut fill_name = "localhost".to_string();
+    let mut fill_trust = None;
     let arguments = moqt_quic::options::arguments(std::env::args().skip(1))?;
     moqt_quic::options::take_each(arguments, |option, value| -> Result<(), Failure> {
         match option {
@@ -125,6 +142,13 @@ fn main() -> Result<(), Failure> {
             "--enroll-name" => enroll_name = Some(value.clone()),
             "--name" => name = Some(value.clone()),
             "--key-exchange" => key_exchange = value.parse()?,
+            "--fill-from" => {
+                for address in value.split(',') {
+                    fill_from.push(address.parse()?);
+                }
+            }
+            "--fill-name" => fill_name = value.clone(),
+            "--fill-trust" => fill_trust = Some(CertificateDer::from(std::fs::read(value)?)),
             other => return Err(format!("unknown option {other}").into()),
         }
         Ok(())
@@ -205,6 +229,19 @@ fn main() -> Result<(), Failure> {
         }
         None => None,
     };
+    let filling = if fill_from.is_empty() {
+        None
+    } else {
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(
+            fill_trust
+                .or(issuer.clone())
+                .ok_or("--fill-from needs --issuer or --fill-trust")?,
+        )?;
+        // A neighbour gone without a word is noticed while nothing changes.
+        let limits = transport(4, 4, Duration::from_secs(10), Some(Duration::from_secs(3)))?;
+        Some(moqt_quic::client_config_from(roots, limits, &credentials)?)
+    };
     // Each relay holds one request and one subgroup stream at a time.
     let limits = transport(4, 4, Duration::from_secs(30), None)?;
     let config = server_config_from(&credentials, limits, issuer.clone(), key_exchange)?;
@@ -222,6 +259,19 @@ fn main() -> Result<(), Failure> {
             None => LocationServer::new(),
         };
         server.set_credentials(credentials.clone(), margin, window);
+        if let Some(config) = filling {
+            let any: SocketAddr = match fill_from[0] {
+                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+                SocketAddr::V6(_) => ([0u16; 8], 0).into(),
+            };
+            tokio::task::spawn_local(server.fill_from(
+                Endpoint::client(any)?,
+                config,
+                fill_from,
+                fill_name,
+                moqt_location::FILL_TIME,
+            ));
+        }
         tokio::task::spawn_local(moqt_quic::panics::at("main".to_string()));
         {
             let server = server.clone();

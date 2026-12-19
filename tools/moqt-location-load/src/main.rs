@@ -34,6 +34,11 @@
 //! 7. A relay below links to that core relay and passes on the waiting
 //!    subscriptions of W devices, each a request of its own, for each W of
 //!    `--waiting`; then its link closes. The same figures for both.
+//! 8. A location server starts and is filled from A, which the relay goes on
+//!    pushing to: first while nothing changes, then another one while
+//!    20,000 devices a second move. The time until it has the whole table,
+//!    the CPU of both, and the longest A's thread was away from a 1 ms
+//!    timer: a lookup at A waits as long.
 //!
 //! Usage: moqt-location-load [--devices N] [--rates R,R,...] [--seconds S]
 //!                           [--lookup-windows W,W,...] [--waiting W,W,...]
@@ -70,6 +75,8 @@ struct Gauge {
     older_ignored: AtomicU64,
     /// Subscriptions waiting at a core relay.
     waiting: AtomicU64,
+    /// How long a location server took until it was filled; 0 until then.
+    filled_us: AtomicU64,
     /// The longest time between two turns of a 1 ms timer on the thread:
     /// now, and while it connected last, and was idle after.
     gap_us: AtomicU64,
@@ -113,9 +120,14 @@ enum RelayCommand {
     },
 }
 
-struct Lookups {
-    count: u64,
-    done: std_mpsc::Sender<Duration>,
+enum ServerCommand {
+    /// So many lookups in the table, and the time they took.
+    Lookups {
+        count: u64,
+        done: std_mpsc::Sender<Duration>,
+    },
+    /// Measure the thread's gaps from now on.
+    Gaps,
 }
 
 fn thread_cpu() -> Duration {
@@ -410,16 +422,17 @@ fn settled(gauge: &Gauge) {
 }
 
 /// A location server the relay pushes to, with a probe task that waits
-/// for each probe device in turn.
+/// for each probe device in turn; or one that another fills.
 #[allow(clippy::too_many_arguments)]
 fn location_thread(
     index: usize,
+    fill_from: Option<SocketAddr>,
     certificate: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     address: std_mpsc::Sender<(SocketAddr, SocketAddr)>,
     gauge: Arc<Gauge>,
     probes: Arc<Probes>,
-    mut lookups: mpsc::UnboundedReceiver<Lookups>,
+    mut commands: mpsc::UnboundedReceiver<ServerCommand>,
     devices: u64,
 ) {
     let (runtime, local) = local_runtime();
@@ -427,6 +440,7 @@ fn location_thread(
         let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
         let config = server_config(vec![certificate.clone()], key.clone_key(), limits)
             .expect("server config");
+        let trusted = certificate.clone();
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).expect("endpoint");
         let lookup_config =
             moqt_location::lookup::server_config(vec![certificate], key).expect("lookup config");
@@ -439,6 +453,26 @@ fn location_thread(
             ))
             .expect("main waits");
         let server = LocationServer::new();
+        if let Some(from) = fill_from {
+            let mut roots = RootCertStore::empty();
+            roots.add(trusted).expect("root");
+            let limits = transport(4, 4, Duration::from_secs(60), None).expect("transport");
+            spawn_local(server.fill_from(
+                Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint"),
+                client_config(roots, limits).expect("client config"),
+                vec![from],
+                "localhost".to_string(),
+                moqt_location::FILL_TIME,
+            ));
+            let (server, gauge, started) = (server.clone(), gauge.clone(), Instant::now());
+            spawn_local(async move {
+                while server.filling() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let took = started.elapsed().as_micros() as u64;
+                gauge.filled_us.store(took, Ordering::Relaxed);
+            });
+        }
         {
             let server = server.clone();
             spawn_local(async move { server.serve(endpoint).await });
@@ -488,7 +522,11 @@ fn location_thread(
                 }
             });
         }
-        while let Some(Lookups { count, done }) = lookups.recv().await {
+        while let Some(command) = commands.recv().await {
+            let ServerCommand::Lookups { count, done } = command else {
+                spawn_local(measure_gaps(gauge.clone()));
+                continue;
+            };
             let mut x = 0x9E37_79B9_7F4A_7C15u64;
             let names: Vec<Vec<u8>> = (0..count)
                 .map(|_| {
@@ -584,6 +622,7 @@ fn main() -> Result<(), Failure> {
     let mut gauges = Vec::new();
     let mut lookup_senders = Vec::new();
     let mut lookup_addresses = Vec::new();
+    let mut push_addresses = Vec::new();
     for index in 0..2 {
         let gauge = Arc::new(Gauge::default());
         let (lookups, lookups_receiver) = mpsc::unbounded_channel();
@@ -603,6 +642,7 @@ fn main() -> Result<(), Failure> {
                 .spawn(move || {
                     location_thread(
                         index,
+                        None,
                         certificate,
                         key,
                         address_tx,
@@ -615,6 +655,7 @@ fn main() -> Result<(), Failure> {
         }
         let (pushed_at, lookups_at) = address_rx.recv()?;
         lookup_addresses.push(lookups_at);
+        push_addresses.push(pushed_at);
         relay_commands.send(RelayCommand::Push(pushed_at))?;
         wait_until("catching up", Duration::from_secs(300), || {
             gauge.devices.load(Ordering::Relaxed) == devices
@@ -693,7 +734,7 @@ fn main() -> Result<(), Failure> {
     // 4. Lookups.
     let count = 1_000_000;
     let (done, elapsed) = std_mpsc::channel();
-    lookup_senders[0].send(Lookups { count, done })?;
+    lookup_senders[0].send(ServerCommand::Lookups { count, done })?;
     let elapsed = elapsed.recv()?;
     println!(
         "RESULT phase=lookups count={count} ns_per_lookup={:.0}",
@@ -738,6 +779,7 @@ fn main() -> Result<(), Failure> {
             .spawn(move || {
                 location_thread(
                     index,
+                    None,
                     certificate,
                     key,
                     address_tx,
@@ -822,6 +864,68 @@ fn main() -> Result<(), Failure> {
                 (core.cpu() - cpu).as_secs_f64(),
             );
         }
+    }
+
+    // 8. A new location server is filled from A.
+    lookup_senders[0].send(ServerCommand::Gaps)?;
+    for (step, per_second) in [("still", 0), ("moving", 20_000)] {
+        settled(&gauges[0]);
+        let new = Arc::new(Gauge::default());
+        let (_commands, commands) = mpsc::unbounded_channel();
+        let (address_tx, _address_rx) = std_mpsc::channel();
+        let (moved, done) = std_mpsc::channel();
+        if per_second > 0 {
+            relay_commands.send(RelayCommand::Moves {
+                per_second,
+                seconds: 2,
+                done: moved,
+            })?;
+            std::thread::sleep(QUIET);
+        }
+        let (before, cpu) = (rss(), gauges[0].cpu());
+        gauges[0].gap_us.store(0, Ordering::Relaxed);
+        {
+            let (certificate, key, gauge) = (certificate.clone(), key.clone_key(), new.clone());
+            let (probes, from) = (Arc::new(Probes::default()), push_addresses[0]);
+            std::thread::Builder::new()
+                .name(format!("filled-{step}"))
+                .spawn(move || {
+                    location_thread(
+                        0,
+                        Some(from),
+                        certificate,
+                        key,
+                        address_tx,
+                        gauge,
+                        probes,
+                        commands,
+                        devices,
+                    )
+                })?;
+        }
+        wait_until("filling", Duration::from_secs(60), || {
+            new.filled_us.load(Ordering::Relaxed) > 0
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let gap = gauges[0].gap_us.load(Ordering::Relaxed);
+        let a_cpu = gauges[0].cpu() - cpu;
+        let grown = rss().saturating_sub(before);
+        let new_cpu = new.cpu();
+        if per_second > 0 {
+            done.recv()?;
+        }
+        wait_until("the same devices", Duration::from_secs(10), || {
+            new.devices.load(Ordering::Relaxed) == gauges[0].devices.load(Ordering::Relaxed)
+        });
+        println!(
+            "RESULT phase=fill step={step} devices={} seconds={:.3} a_cpu_s={:.3} a_gap_ms={:.1} new_cpu_s={:.3} rss_growth_bytes_per_device={:.0}",
+            new.devices.load(Ordering::Relaxed),
+            new.filled_us.load(Ordering::Relaxed) as f64 / 1e6,
+            a_cpu.as_secs_f64(),
+            gap as f64 / 1e3,
+            new_cpu.as_secs_f64(),
+            grown as f64 / devices as f64,
+        );
     }
     Ok(())
 }

@@ -159,12 +159,12 @@ Measured with the project's own tools; the commands, the machines and every figu
 - **A million devices on one server:** a 16-vCPU server on AWS held a million devices, each with its own checked certificate, and a thousand calls, on about four of its fifteen relay cores and half its memory (on older code, at 65 KB a device).
 - **Storms:** 150,000 devices came back to one relay core in 97 to 122 s after a restart, and in 155 to 190 s after it was killed, which the devices first have to notice.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut no device and lost no voice up to 600 calls.
-- **Finding devices:** a location server holds a million devices in about 150 MB, catches up with all of them in under 0.2 s after a restart, and answers about 460,000 lookups a second on one core.
+- **Finding devices:** a location server holds a million devices in about 120 MB, is filled by its neighbour in under 0.2 s after a restart, and answers about 390,000 lookups a second on one core.
 - **Post-quantum:** the hybrid key exchange costs 1.2 KB more each way and 7.5 % more relay CPU a connect, and next to nothing once connected.
 
 ## How it is checked
 
-586 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+600 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
 
 ## Not built yet
 

@@ -70,7 +70,9 @@ feed, a location server catching up, devices moving at rising rates
 (`--rates`) with the servers' lag, lookups in memory, lookups over the
 network with 1 and 64 in flight (`--lookup-windows`), a core relay that takes
 the feed as a relay below's, over two links that then close, and a relay below
-with 10,000 and 50,000 waiting subscriptions (`--waiting`) whose link closes.
+with 10,000 and 50,000 waiting subscriptions (`--waiting`) whose link closes,
+and a new location server filled from another, while nothing changes and while
+20,000 devices a second move.
 Where a relay's thread also carries voice, the longest it was away from a 1 ms
 timer.
 One `RESULT phase=…` line per phase or step.

@@ -95,7 +95,10 @@ the certificate it was opened with.
 A server can ask the location servers itself, for instance to know whether a
 device is online before calling it
 ([Lookups](location-protocol.md#lookups)). It needs the role `call-server`.
-Subscribing at a core relay does the same without it.
+Subscribing at a core relay does the same without it. An answer "busy" is not
+"not found": the location server has just started and does not know every device
+yet. Ask another one, and if all are busy, again after a moment. Reference:
+`moqt_location::lookup::LookupClient`.
 
 ## Renewal and GOAWAY
 
