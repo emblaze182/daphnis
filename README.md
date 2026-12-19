@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/daphnis-logo.svg" alt="Daphnis" width="720">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/daphnis-logo-dark.svg">
+    <img src="assets/daphnis-logo-light.svg" alt="Daphnis" width="720">
+  </picture>
 </p>
 
 # daphnis

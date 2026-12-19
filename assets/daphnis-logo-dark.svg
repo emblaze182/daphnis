@@ -36,7 +36,6 @@
   <clipPath id="night-clip"><use xlink:href="#lower-disc"/></clipPath>
   <mask id="moon-clearance" maskUnits="userSpaceOnUse" x="150" y="160" width="900" height="270"><rect x="150" y="160" width="900" height="270" fill="white"/><circle cx="695" cy="329.8" r="27.1" fill="black"/></mask>
 </defs>
-<rect id="background" width="1152" height="768" fill="#010116"/>
 <g id="emblem">
  <g id="ambient-light">
   <ellipse cx="569" cy="268" rx="270" ry="193" fill="url(#bg-blue)"/>
