@@ -73,7 +73,7 @@ use moqt::{
     ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::{device_options, LocationServer};
+use moqt_location::{device_options, Addresses, LocationServer};
 use moqt_quic::{
     device_client_config, implementation_option, server_client_config, server_config_from,
     transport, Credentials, Session,
@@ -849,7 +849,7 @@ async fn network(cores_each: usize) -> Network {
 
 impl Network {
     /// Gives relay `index` its part: a core relay pushes to the location
-    /// server and finds devices through it, with the others as peers; a
+    /// server and finds devices through it, with no list of the others; a
     /// local relay holds its links through its paths; l1 answers devices
     /// that ask for a local relay.
     fn set_up(&self, index: usize) {
@@ -858,19 +858,16 @@ impl Network {
         let silent = named.silent();
         if index < CORES {
             let own = self.pki.server_leaf(ServerRole::CoreRelay, named.name);
-            // With several cores, a device on another core of this relay is
-            // reached as at a peer.
-            let peers: HashMap<String, SocketAddr> = self.relays[..CORES]
-                .iter()
-                .filter(|other| other.name != named.name || self.cores_each > 1)
-                .map(|other| (other.name.to_string(), other.address))
-                .collect();
             for relay in named.relays() {
                 relay.push_locations(
                     client_of(&silent),
                     self.pki.server_client(ServerRole::CoreRelay, named.name),
                     &self.at.map(|at| at.pushed),
                     &ls1(),
+                    Addresses {
+                        internal: vec![named.address],
+                        public: Vec::new(),
+                    },
                 );
                 relay.set_locator(Locator {
                     lookups: LookupClient::new(
@@ -884,7 +881,7 @@ impl Network {
                         self.at.map(|at| at.lookups).to_vec(),
                         &ls1(),
                     ),
-                    peers: peers.clone(),
+                    peers: HashMap::new(),
                     endpoint: client_of(&silent),
                     config: self.pki.server_client(ServerRole::CoreRelay, named.name),
                     // Unused: peers are reached by their own names.

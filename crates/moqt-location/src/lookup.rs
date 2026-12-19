@@ -19,7 +19,10 @@
 //! An answer is the number, a status, and for a device found its connect
 //! count, the relay where others reach it (the top of its chain),
 //! its own relay when that is a different one (empty otherwise), and the
-//! core of the top relay one plus its number, 0 when it names none. Waiting lookups per connection are
+//! core of the top relay one plus its number, 0 when it names none, and
+//! where that relay takes connections: how many internal and how many
+//! public addresses, then each as 16 bytes of IPv6 (an IPv4 one mapped)
+//! and its port. Waiting lookups per connection are
 //! limited: beyond the limit a waiting lookup is answered `BUSY`. So is at
 //! once any lookup of a device that a location server does not know while it
 //! is being filled, as the device may be connected all the same: the asker
@@ -28,6 +31,7 @@
 //! Not MoQT: a subscription per lookup would cost a stream each, many
 //! times the lookup itself, which takes about 50 ns in the table.
 
+use crate::addresses::{put_addresses, read_addresses, Addresses};
 use crate::LocationServer;
 use moqt::varint;
 use moqt_quic::unreached;
@@ -49,11 +53,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub type ConfigError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The protocol name of lookups (ALPN): `<network>-lookup-3`. The second
+/// The protocol name of lookups (ALPN): `<network>-lookup-4`. The second
 /// version added the device's core to an answer, the third the place to
-/// be away from to a lookup.
+/// be away from to a lookup, the fourth the relay's addresses to an answer.
 pub fn alpn() -> Vec<u8> {
-    device_auth::alpn("lookup-3")
+    device_auth::alpn("lookup-4")
 }
 /// The longest device name looked up.
 pub const MAX_DEVICE: usize = 4096;
@@ -313,6 +317,9 @@ pub enum Answer {
         /// The top relay's core, on a relay server with a relay per core:
         /// an asker connects to it there.
         core: Option<u8>,
+        /// Where the top relay takes connections, as far as the location
+        /// server knows.
+        addresses: Arc<Addresses>,
     },
     NotFound,
     /// The location server holds too many waiting lookups of this asker, or
@@ -329,6 +336,7 @@ fn put_answer(out: &mut Vec<u8>, id: u64, answer: &Answer) {
             local,
             connect_count,
             core,
+            addresses,
         } => {
             out.push(status::FOUND);
             varint::put(out, *connect_count);
@@ -337,6 +345,7 @@ fn put_answer(out: &mut Vec<u8>, id: u64, answer: &Answer) {
                 out.extend_from_slice(name.as_bytes());
             }
             varint::put(out, core.map_or(0, |core| u64::from(core) + 1));
+            put_addresses(out, addresses);
         }
         Answer::NotFound => out.push(status::NOT_FOUND),
         Answer::Busy => out.push(status::BUSY),
@@ -380,11 +389,17 @@ fn read_answer(input: &[u8]) -> Result<Option<(u64, Answer, usize)>, ()> {
                 0 => None,
                 plus_one => Some(u8::try_from(plus_one - 1).map_err(|_| ())?),
             };
+            let read = read_addresses(&input[at..]).map_err(|_| ())?;
+            let Some((addresses, used)) = read else {
+                return Ok(None);
+            };
+            at += used;
             Answer::Found {
                 relay,
                 local: (!local.is_empty()).then_some(local),
                 connect_count,
                 core,
+                addresses: Arc::new(addresses),
             }
         }
         status::NOT_FOUND => Answer::NotFound,
@@ -434,6 +449,7 @@ impl LocationServer {
                 local: located.local.map(|local| local.to_string()),
                 connect_count: located.connect_count,
                 core: located.core,
+                addresses: located.addresses,
             },
             None if self.filling() => Answer::Busy,
             None => Answer::NotFound,
@@ -903,6 +919,10 @@ mod tests {
             local: Some("site-7".into()),
             connect_count: 1_731_400_000_000,
             core: Some(3),
+            addresses: Arc::new(Addresses {
+                internal: vec!["10.0.1.10:17443".parse().unwrap()],
+                public: vec!["[2001:db8::a]:17443".parse().unwrap()],
+            }),
         };
         put_answer(&mut bytes, 7, &found);
         put_answer(&mut bytes, 8, &Answer::NotFound);

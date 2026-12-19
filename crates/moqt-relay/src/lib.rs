@@ -105,7 +105,8 @@
 //!   locator ([`Relay::set_locator`]) that holds a waiting subscription no
 //!   session here serves asks the location service where the track's
 //!   device is. Found at another core relay, it links to that relay (by
-//!   the name in its list of peers) and subscribes there, waiting; found
+//!   an address from its own list of peers, else by those the location
+//!   service gives) and subscribes there, waiting; found
 //!   here, it keeps waiting, as the track will come from below. A core
 //!   relay whose sessions watch tracks under a prefix asks every peer,
 //!   and every other core of its server, for the same, so a server that
@@ -201,6 +202,7 @@ use moqt::{
     publish_done, request_error, reset, session_error, Filter, KeyValue, Location, Message,
     Namespace, ObjectDatagram, Parameters, RequestError, SubgroupHeader,
 };
+use moqt_location::Addresses;
 use moqt_quic::{
     implementation_option, refusal, Error, Incoming, KeyExchange, Request, RequestEnd, Session,
     SubgroupStream, SubgroupWriter,
@@ -210,6 +212,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::spawn_local;
@@ -1779,10 +1782,12 @@ impl State {
 /// service, and the other core relays by name.
 pub struct Locator {
     pub lookups: moqt_location::lookup::LookupClient,
-    /// The other core relays' addresses, by the names the location service
-    /// gives.
+    /// Other core relays' addresses, by the names the location service
+    /// gives: tried before those it gives with the name. What sessions here
+    /// watch under a prefix is asked of these relays only.
     pub peers: HashMap<String, SocketAddr>,
-    /// The endpoint and configuration links to peers are made with.
+    /// The endpoint and configuration links to peers are made with: one of
+    /// IPv6 reaches IPv4 addresses too, not the other way round.
     pub endpoint: quinn::Endpoint,
     pub config: quinn::ClientConfig,
     /// The name every peer is reached by where certificates are not
@@ -1960,14 +1965,18 @@ struct Hub {
     renewal_paths: RefCell<HashMap<u64, Namespace>>,
     /// How a core relay finds devices elsewhere, if it does.
     locator: RefCell<Option<Rc<Locator>>>,
+    /// Where core relays take connections, by name, as the location service
+    /// said last.
+    servers: RefCell<HashMap<String, Arc<Addresses>>>,
     /// Sessions to peer core relays, by name.
     peers: RefCell<HashMap<String, (u64, Session)>>,
     /// Sessions that are peer core relays, either way: their requests are
     /// never passed on.
     peer_sessions: RefCell<HashSet<u64>>,
     /// One link to each peer is made at a time; peers are linked to
-    /// side by side, so one that does not answer holds up no other.
-    peer_connecting: RefCell<HashMap<String, Rc<tokio::sync::Mutex<()>>>>,
+    /// side by side, so one that does not answer holds up no other. With
+    /// when a peer was last tried in vain.
+    peer_connecting: RefCell<HashMap<String, Rc<tokio::sync::Mutex<Option<Instant>>>>>,
     /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as asked
     /// of the relay above and the peers; and whether that asking runs,
     /// upward and to the peers.
@@ -2209,7 +2218,8 @@ impl Relay {
     }
 
     /// Pushes the location-update track to each location server, through
-    /// `endpoint` with `config`, connecting again whenever a push ends.
+    /// `endpoint` with `config`, connecting again whenever a push ends, and
+    /// tells them the `addresses` others reach this relay at.
     /// Does nothing for a relay without a name. Must run inside
     /// a `tokio::task::LocalSet`.
     pub fn push_locations(
@@ -2218,6 +2228,7 @@ impl Relay {
         config: quinn::ClientConfig,
         servers: &[SocketAddr],
         server_name: &str,
+        addresses: Addresses,
     ) {
         let Some(locations) = &self.hub.locations else {
             return;
@@ -2229,11 +2240,15 @@ impl Relay {
             .borrow()
             .as_ref()
             .map(cores::CoreRegister::core);
+        let relay = moqt_location::CoreRelay {
+            name: locations.name.clone(),
+            core,
+            addresses,
+        };
         for &address in servers {
             self.hub.keep(spawn_local(moqt_location::push_to(
                 locations.feed.clone(),
-                locations.name.clone(),
-                core,
+                relay.clone(),
                 endpoint.clone(),
                 config.clone(),
                 address,
@@ -3599,9 +3614,11 @@ const LEFT_GRACE: Duration = Duration::from_millis(500);
 /// is asked again: an older one of ours is still at the other relay.
 const DUPLICATE_RETRY: Duration = Duration::from_millis(50);
 
-/// How long linking to a peer may take, handshake and SETUP: a few round
-/// trips between core relays on a healthy path.
+/// How long linking to a peer at one of its addresses may take, handshake
+/// and SETUP: a few round trips between core relays on a healthy path.
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long after one address of a peer the next is tried beside it.
+const NEXT_ADDRESS: Duration = Duration::from_millis(200);
 
 /// How long one try to link upward may take, handshake and SETUP: with
 /// quinn's first resend after about 1 s, room for one lost Initial and a
@@ -4771,7 +4788,7 @@ const RELAY_ENTRY: &[u8] = b"relay:";
 /// An answer it cannot use is asked again after a wait that doubles up to
 /// a second, for as long as the track waits: none, as no location server
 /// could be reached or it holds too many waiting lookups; one naming this relay while
-/// the device is not here, or a relay that is no peer, as the location
+/// the device is not here, or a relay it has no address of, as the location
 /// service has not yet heard of a move or sees a chain broken for a
 /// moment; or a peer it cannot reach now. One naming `avoid`, the peer
 /// that just sent the track away, is asked again a few times, then taken:
@@ -4803,7 +4820,15 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
         }
         let answer = locator.lookups.lookup(&device, left).await;
         let (relay, core) = match answer {
-            Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) => (relay, core),
+            Ok(moqt_location::lookup::Answer::Found {
+                relay,
+                core,
+                addresses,
+                ..
+            }) => {
+                hub.reached_at(&relay, addresses);
+                (relay, core)
+            }
             // Not found within the wait: the subscribers wait here on.
             Ok(moqt_location::lookup::Answer::NotFound) => return,
             // No location server reachable, or too many lookups waiting
@@ -4829,10 +4854,8 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
             }
         } else if avoid.as_ref() == Some(&key) && avoided < AVOID_TRIES {
             avoided += 1;
-        } else if locator.peers.contains_key(&relay) {
-            if let Some(found) = hub.peer(&locator, &relay, core, own.clone()).await {
-                break found;
-            }
+        } else if let Some(found) = hub.peer(&locator, &relay, core, own.clone()).await {
+            break found;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
@@ -4868,9 +4891,21 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
 }
 
 impl Hub {
+    /// The location service said where a core relay takes connections.
+    fn reached_at(&self, relay: &str, addresses: Arc<Addresses>) {
+        let mut servers = self.servers.borrow_mut();
+        match servers.get_mut(relay) {
+            Some(known) => *known = addresses,
+            None => {
+                servers.insert(relay.to_string(), addresses);
+            }
+        }
+    }
+
     /// The session to a peer core relay by name, linking to it first if
-    /// there is none. Served like every session, so what it sends back
-    /// arrives.
+    /// there is none: at the first of its addresses to answer, each tried a
+    /// moment after the one before. Served like every session, so what it
+    /// sends back arrives.
     async fn peer(
         self: &Rc<Self>,
         locator: &Locator,
@@ -4885,7 +4920,8 @@ impl Hub {
             .entry(key.clone())
             .or_default()
             .clone();
-        let _one_at_a_time = lock.lock().await;
+        let asked = Instant::now();
+        let mut in_vain = lock.lock().await;
         if self.stopped() {
             return None;
         }
@@ -4896,7 +4932,19 @@ impl Hub {
                 return Some(found.clone());
             }
         }
-        let address = *locator.peers.get(name)?;
+        // Tried while this one waited for its turn: many that want the same
+        // silent peer do not wait for it one after the other.
+        if in_vain.is_some_and(|at| at >= asked) {
+            return None;
+        }
+        let mut addresses: Vec<SocketAddr> = locator.peers.get(name).copied().into_iter().collect();
+        if let Some(told) = self.servers.borrow().get(name) {
+            for address in told.each() {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
         // A peer's core is named in the link's first connection ID, so the
         // kernel there delivers it to that core.
         let mut config = locator.config.clone();
@@ -4908,31 +4956,51 @@ impl Hub {
         } else {
             locator.server_name.clone()
         };
+        let mut options = vec![implementation_option()];
+        if let Some(own) = own {
+            options.push(KeyValue::Bytes(
+                moqt_location::PEER_OPTION,
+                own.into_bytes(),
+            ));
+        }
+        let mut tries = tokio::task::JoinSet::new();
+        // When the one tried last has had its time, too.
+        let mut limit = PEER_CONNECT_TIMEOUT;
+        for (n, address) in (0..).zip(addresses) {
+            let after = NEXT_ADDRESS * n;
+            limit = PEER_CONNECT_TIMEOUT + after;
+            let (endpoint, checking) = (locator.endpoint.clone(), self.checking);
+            let (config, server_name) = (config.clone(), server_name.clone());
+            let options = options.clone();
+            tries.spawn_local(async move {
+                tokio::time::sleep(after).await;
+                let connection = endpoint
+                    .connect_with(config, address, &server_name)
+                    .ok()?
+                    .await
+                    .ok()?;
+                if checking && !is_server(&connection, &server_name, PEER) {
+                    connection.close(0u32.into(), b"not the peer named");
+                    return None;
+                }
+                Session::start(connection, Role::Client, options).await.ok()
+            });
+        }
         let linking = async {
-            let connection = locator
-                .endpoint
-                .connect_with(config, address, &server_name)
-                .ok()?
-                .await
-                .ok()?;
-            if self.checking && !is_server(&connection, &server_name, PEER) {
-                connection.close(0u32.into(), b"not the peer named");
-                return None;
+            while let Some(tried) = tries.join_next().await {
+                if let Ok(Some(session)) = tried {
+                    return Some(session);
+                }
             }
-            let mut options = vec![implementation_option()];
-            if let Some(own) = own {
-                options.push(KeyValue::Bytes(
-                    moqt_location::PEER_OPTION,
-                    own.into_bytes(),
-                ));
-            }
-            Session::start(connection, Role::Client, options).await.ok()
+            None
         };
         // A peer that does not answer is given up soon, and asked again
         // later by the search that wanted it.
-        let session = tokio::time::timeout(PEER_CONNECT_TIMEOUT, linking)
-            .await
-            .ok()??;
+        let linked = tokio::time::timeout(limit, linking).await;
+        let Ok(Some(session)) = linked else {
+            *in_vain = Some(Instant::now());
+            return None;
+        };
         let session_id = self.state.borrow_mut().next_id();
         self.peers
             .borrow_mut()
@@ -6375,7 +6443,7 @@ impl Hub {
     /// device itself, for a device reached through the publisher's own
     /// link (the relay below delivers there, and its devices' own tracks
     /// come that way), for a device found nowhere, and for one at a relay
-    /// that is no peer.
+    /// that is not reached.
     async fn where_to_send(
         self: &Rc<Self>,
         session_id: u64,
@@ -6407,9 +6475,16 @@ impl Hub {
             });
         }
         let answer = locator.lookups.lookup(&device, Duration::ZERO).await;
-        let Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) = answer else {
+        let Ok(moqt_location::lookup::Answer::Found {
+            relay,
+            core,
+            addresses,
+            ..
+        }) = answer
+        else {
             return None;
         };
+        self.reached_at(&relay, addresses);
         let place = (relay, core);
         if place == own {
             return Some(Following {
@@ -6417,9 +6492,6 @@ impl Hub {
                 place,
                 peer: None,
             });
-        }
-        if !locator.peers.contains_key(&place.0) {
-            return None;
         }
         let peer = self
             .peer(&locator, &place.0, place.1, Some(own.0.clone()))
@@ -6439,9 +6511,6 @@ impl Hub {
         track_id: u64,
         place: &Place,
     ) -> bool {
-        if !locator.peers.contains_key(&place.0) {
-            return false;
-        }
         let own = self
             .locations
             .as_ref()
@@ -6605,7 +6674,13 @@ async fn follow_device(
             }
         };
         match answer {
-            Ok(moqt_location::lookup::Answer::Found { relay, core, .. }) => {
+            Ok(moqt_location::lookup::Answer::Found {
+                relay,
+                core,
+                addresses,
+                ..
+            }) => {
+                hub.reached_at(&relay, addresses);
                 let found = (relay, core);
                 if found != place {
                     place = found;

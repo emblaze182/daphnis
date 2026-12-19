@@ -130,6 +130,7 @@ fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
             pki.client(),
             &[locations.pushed],
             "localhost",
+            Default::default(),
         );
     }
     Named { relay, address }

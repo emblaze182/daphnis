@@ -144,6 +144,7 @@ fn push(pki: &Pki, locations: &Locations, named: &Named) {
         pki.client(),
         &[locations.pushed],
         "localhost",
+        Default::default(),
     );
 }
 

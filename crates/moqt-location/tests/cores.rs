@@ -142,12 +142,13 @@ fn found(local: Option<&str>, connect_count: u64, core: u8) -> Answer {
         local: local.map(Into::into),
         connect_count,
         core: Some(core),
+        addresses: Default::default(),
     }
 }
 
 #[test]
-fn the_lookup_protocol_is_the_third_version() {
-    assert!(lookup::alpn().ends_with(b"-lookup-3"));
+fn the_lookup_protocol_is_the_fourth_version() {
+    assert!(lookup::alpn().ends_with(b"-lookup-4"));
 }
 
 #[tokio::test]

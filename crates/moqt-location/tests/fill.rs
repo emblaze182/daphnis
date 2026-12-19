@@ -86,6 +86,7 @@ async fn a_server_being_filled_is_busy_and_the_asker_goes_on() {
                 local: None,
                 connect_count: 10,
                 core: None,
+                addresses: Default::default(),
             })
         };
         let endpoint = Endpoint::client(loopback()).unwrap();

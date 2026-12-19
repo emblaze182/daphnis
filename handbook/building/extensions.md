@@ -26,6 +26,7 @@ carries bytes. A peer that does not know an option ignores it.
 | `0x3F0A` move | number, 1 | a device | This session moves the device make before break: what it publishes again moves over from the older session, which is ended once it carries no call. Without it a new session ends the older one at once, as after a crash. Both hold at one relay server; a session at another relay is the device's to close |
 | `0x3F0C` cores | number | a relay | How many cores the relay runs, all behind one port. Absent: one. A server that needs every core connects to each by naming it (see [Cores](#reaching-a-given-core)) |
 | `0x3F0E` time | number | a relay | Its clock, Unix milliseconds, sent only while its clock is synchronised (Linux only). A device without a clock of its own sets it from this, so its next connect count is right. The relay sends it before it checks the device's count, so a device it refuses has the time already |
+| `0x3F0F` addresses | bytes | a core relay, pushing to a location server | Where it is reached, internally and publicly (see [Pushes](location-protocol.md#pushes-core-relay-to-location-server-port-4460)) |
 
 Every end also sends the draft's `MOQT_IMPLEMENTATION` (`0x07`) as
 `moqt-quic/<version>`.
@@ -82,7 +83,7 @@ The same UDP port serves more than MoQT. TLS chooses by ALPN.
 | `<network>-direct-1` | 17443 | directors | [Asking where to connect](director-protocol.md#asking-the-director) |
 | `<network>-enroll-1` | 17443 | the issuer's door | [First certificates and codes](certificate-protocols.md#the-door) |
 | `moqt-18` | 4460 | location servers | Location pushes from core relays; filling another location server; telling those of other regions |
-| `<network>-lookup-3` | 4461 | location servers | [Lookups](location-protocol.md#lookups) |
+| `<network>-lookup-4` | 4461 | location servers | [Lookups](location-protocol.md#lookups) |
 | (plain UDP) | 17373 | relays with `--discovery` | [Local discovery](probes-and-discovery.md#local-discovery) |
 
 `<network>` is the network's name, such as `relay-net`: two networks on one

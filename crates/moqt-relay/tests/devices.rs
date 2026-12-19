@@ -284,6 +284,7 @@ async fn a_device_with_a_certificate_is_admitted_and_located_by_its_name() {
             config,
             &[address],
             "localhost",
+            Default::default(),
         );
         let device = relay.device("xx/acme/4711", 3).await;
         let found = within(server.wait_for(b"xx/acme/4711", WAIT))

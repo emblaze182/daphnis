@@ -14,7 +14,7 @@ use moqt::{
     KeyValue, Namespace, ObjectContent, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::LocationServer;
+use moqt_location::{Addresses, LocationServer};
 use moqt_quic::{
     device_client_config, device_server_config, implementation_option, server_client_config,
     transport, Session,
@@ -164,14 +164,15 @@ fn named(pki: &Pki, role: ServerRole, name: &str, leaf: Leaf) -> Named {
     }
 }
 
-/// Makes a core relay of `core`: it pushes to the location server, looks
-/// devices up there, and knows its peers.
-fn locate(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named)]) {
+/// Makes a core relay of `core`: it pushes to the location server, says
+/// there where it is reached, and looks devices up there.
+fn locate(pki: &Pki, locations: &Locations, core: &Named, reached_at: Addresses) {
     core.relay.push_locations(
         Endpoint::client(loopback()).unwrap(),
         pki.client(&core.leaf),
         &[locations.pushed],
         &ls1(),
+        reached_at,
     );
     let lookups = LookupClient::new(
         Endpoint::client(loopback()).unwrap(),
@@ -184,13 +185,9 @@ fn locate(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named
         vec![locations.lookups],
         &ls1(),
     );
-    let peers: HashMap<String, SocketAddr> = peers
-        .iter()
-        .map(|(name, relay)| (name.to_string(), relay.address))
-        .collect();
     core.relay.set_locator(Locator {
         lookups,
-        peers,
+        peers: HashMap::new(),
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(&core.leaf),
         server_name: "localhost".to_string(),
@@ -252,8 +249,15 @@ async fn a_call_crosses_the_network_with_every_certificate_checked() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
         let c2 = relay(&pki, ServerRole::CoreRelay, "c2");
-        locate(&pki, &locations, &c1, &[("c2", &c2)]);
-        locate(&pki, &locations, &c2, &[("c1", &c1)]);
+        // Where c1 is, another relay has the internal address c2 says it
+        // has: its certificate tells them apart.
+        let another = relay(&pki, ServerRole::CoreRelay, "c3");
+        locate(&pki, &locations, &c1, Addresses::default());
+        let reached_at = Addresses {
+            internal: vec![another.address],
+            public: vec![c2.address],
+        };
+        locate(&pki, &locations, &c2, reached_at);
         let l2 = relay_serving(&pki, "l2", &["xx/acme/**"]);
         let l3 = relay_serving(&pki, "l3", &["xx/acme/**"]);
         link(&pki, &l2, &c1).await;
@@ -384,7 +388,7 @@ async fn a_relay_below_serves_only_what_its_certificate_names() {
         };
         let locations = location_server(&pki);
         let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
-        locate(&pki, &locations, &c1, &[]);
+        locate(&pki, &locations, &c1, Addresses::default());
         let l2 = relay_serving(&pki, "l2", &["xx/acme/**"]);
         link(&pki, &l2, &c1).await;
 
@@ -419,7 +423,7 @@ async fn a_relay_below_only_listens_to_what_it_hears() {
         };
         let locations = location_server(&pki);
         let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
-        locate(&pki, &locations, &c1, &[]);
+        locate(&pki, &locations, &c1, Addresses::default());
         let scope = device_auth::Scope {
             serves: vec!["xx/acme/**".to_string()],
             hears: vec!["fw/**".to_string()],
@@ -560,7 +564,7 @@ async fn a_relay_without_a_list_serves_nothing() {
         };
         let locations = location_server(&pki);
         let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
-        locate(&pki, &locations, &c1, &[]);
+        locate(&pki, &locations, &c1, Addresses::default());
         let l4 = relay(&pki, ServerRole::Relay, "l4");
         link(&pki, &l4, &c1).await;
         let name = "xx/acme/site7/a";
@@ -582,7 +586,7 @@ async fn the_file_narrows_what_a_relay_below_serves() {
         };
         let locations = location_server(&pki);
         let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
-        locate(&pki, &locations, &c1, &[]);
+        locate(&pki, &locations, &c1, Addresses::default());
         let l2 = relay_serving(&pki, "l2", &["xx/acme/**"]);
         link(&pki, &l2, &c1).await;
 

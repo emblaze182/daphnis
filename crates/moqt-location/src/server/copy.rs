@@ -18,7 +18,7 @@ use crate::records::{put_record, read_record, Record};
 use crate::track::{self, Ending, Objects, Track, BACKLOG, TRACK_ALIAS};
 use crate::TRACK_NAME;
 use moqt::{request_error, Message, Namespace, Parameters, RequestError};
-use moqt_quic::{refusal, unreached, Request, Session, Subscription};
+use moqt_quic::{implementation_option, refusal, unreached, Request, Session, Subscription};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -91,7 +91,8 @@ pub(super) async fn ask(
     scope: Scope,
 ) -> Result<(Session, Subscription), String> {
     let opening = async {
-        let session = crate::connect(endpoint, config, address, name).await?;
+        let options = vec![implementation_option()];
+        let session = crate::connect(endpoint, config, address, name, options).await?;
         let subscription = session
             .subscribe(table(scope), TRACK_NAME.to_vec(), Parameters::default())
             .await
@@ -198,7 +199,7 @@ impl LocationServer {
                 }
                 part
             },
-            |record, out| self.put_change_behind(&record, &mut named.borrow_mut(), out),
+            |record, out| self.put_change_behind(scope, &record, &mut named.borrow_mut(), out),
         );
         tokio::select! {
             _ = sending => {}
@@ -210,14 +211,22 @@ impl LocationServer {
     /// lost before the table was read, and so not be named yet.
     pub(super) fn put_change_behind(
         &self,
+        scope: Scope,
         record: &Record,
         named: &mut Vec<bool>,
         out: &mut Objects,
     ) {
-        if let Record::Line { source, .. } | Record::Lost { source } | Record::Whole { source } =
-            record
-        {
-            self.inner.directory.borrow().name(*source, named, out);
+        let directory = self.inner.directory.borrow();
+        match record {
+            Record::Line { source, .. } | Record::Lost { source } | Record::Whole { source } => {
+                directory.name(scope, *source, named, out);
+            }
+            // As much of it as that server is to know.
+            Record::Server { source, .. } => {
+                directory.name(scope, *source, named, out);
+                return directory.put_server(scope, *source, out);
+            }
+            Record::Source { .. } | Record::Complete => {}
         }
         put_record(&mut out.bytes, record);
     }
@@ -402,6 +411,9 @@ impl LocationServer {
                     let number = directory.relay_core(&name, core);
                     directory.copy_names(number, has, Instant::now());
                     sources.name(source, number);
+                }
+                Record::Server { source, addresses } => {
+                    directory.copy_server(sources.own(source)?, addresses);
                 }
                 Record::Lost { source } => directory.copy_lost(sources.own(source)?),
                 // It has been followed all the while.

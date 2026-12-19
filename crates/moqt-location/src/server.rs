@@ -16,6 +16,7 @@ mod simulation;
 
 pub use copy::FILL_TIME;
 
+use crate::addresses::{addresses_of, Addresses};
 use crate::records::Record;
 use crate::TRACK_NAME;
 use crate::{read_payload, Applied, Change, Directory, DirectoryStats, Found, Kind};
@@ -25,6 +26,7 @@ use moqt_quic::{implementation_option, refusal, Request, Session};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -295,6 +297,7 @@ impl LocationServer {
         let first = self.lookup(device)?;
         let mut relay = first.relay.clone();
         let mut core = first.core;
+        let mut addresses = first.addresses;
         let mut local = None;
         for _ in 0..=MAX_CHAIN {
             let Some(above) = self.lookup(&crate::relay_entry(relay.as_bytes())) else {
@@ -306,11 +309,13 @@ impl LocationServer {
                     local,
                     connect_count: first.connect_count,
                     core,
+                    addresses,
                 });
             };
             local.get_or_insert_with(|| relay.clone());
             relay = above.relay;
             core = above.core;
+            addresses = above.addresses;
         }
         None
     }
@@ -432,6 +437,8 @@ pub struct Located {
     /// The core of the top relay where the device is reached, on a relay
     /// server with a relay per core.
     pub core: Option<u8>,
+    /// Where the top relay takes connections, as far as it is known.
+    pub addresses: Arc<Addresses>,
 }
 
 /// Why receiving from a relay ended.
@@ -503,6 +510,8 @@ impl LocationServer {
         let core = relay_core(&request);
         let id = self.inner.next_session.get() + 1;
         self.inner.next_session.set(id);
+        let seen = session.connection().remote_address().ip();
+        let addresses = Arc::new(addresses_of(session.peer_setup(), seen));
         let relay = self.inner.directory.borrow_mut().relay_core(&name, core);
         self.inner.current.borrow_mut().insert(relay, id);
         let subscription = match request.accept_publish(Parameters::default()).await {
@@ -515,7 +524,7 @@ impl LocationServer {
         let taking = objects(
             session,
             subscription,
-            || self.started(relay),
+            || self.started(relay, id, &addresses),
             |payload| self.take(relay, payload),
         );
         tokio::select! {
@@ -526,11 +535,19 @@ impl LocationServer {
         Followed::Lost
     }
 
-    /// A relay's track starts a new group, with a snapshot.
-    fn started(&self, relay: u32) {
+    /// A relay's track starts a new group, with a snapshot. Not before do
+    /// the `addresses` its session `id` gave count, as until then another
+    /// location server may still tell of it; nor do those of a session it
+    /// has left.
+    fn started(&self, relay: u32, id: u64, addresses: &Arc<Addresses>) {
         let mut directory = self.inner.directory.borrow_mut();
-        if directory.snapshot_started(relay) {
+        let new = directory.snapshot_started(relay);
+        if new {
             self.pass_on(|| directory.source(relay));
+        }
+        let current = self.inner.current.borrow().get(&relay) == Some(&id);
+        if current && directory.server(relay, addresses) || new {
+            self.pass_on(|| directory.server_of(relay));
         }
     }
 
@@ -724,6 +741,25 @@ mod tests {
         }
         report(&server, "c", b"xx/acme/e", &format!("r{depth}"));
         server
+    }
+
+    /// A relay that started again elsewhere: what is still on its way from
+    /// its session before says nothing of where it is reached.
+    #[test]
+    fn a_session_the_relay_has_left_does_not_say_where_it_is_reached() {
+        let server = LocationServer::new();
+        report(&server, "c", b"xx/acme/e", "c");
+        let relay = server.inner.directory.borrow_mut().relay("c");
+        let at = |port: u16| {
+            Arc::new(Addresses {
+                internal: vec![([10, 0, 1, 10], port).into()],
+                public: Vec::new(),
+            })
+        };
+        server.inner.current.borrow_mut().insert(relay, 2);
+        server.started(relay, 2, &at(2));
+        server.started(relay, 1, &at(1));
+        assert_eq!(server.locate(b"xx/acme/e").unwrap().addresses, at(2));
     }
 
     #[test]

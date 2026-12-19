@@ -365,8 +365,11 @@ async fn a_location_server_gets_the_devices_from_another_one() {
             let relay = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
             spawn_local(moqt_location::push_to(
                 feed,
-                "c1".to_string(),
-                None,
+                moqt_location::CoreRelay {
+                    name: "c1".to_string(),
+                    core: None,
+                    addresses: Default::default(),
+                },
                 relay,
                 config,
                 pushed,

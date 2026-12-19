@@ -110,8 +110,10 @@ other-region = ["10.1.0.5:4460,10.1.0.6:4460", "10.2.0.5:4460,10.2.0.6:4460"]
   has heard of every region, 90 s at most: `N other regions not heard of
   within 90s`.
 
-To reach a device in another region, a core relay needs the relay that has it
-as a `--peer` ([Core relay](relay-options.md#location-servers-core-relay)).
+With a device comes the address of the core relay that has it, so it is reached
+from any region; for that, core relays give their public addresses with
+`--announce` ([Where a core relay is
+reached](relay-options.md#where-a-core-relay-is-reached)).
 
 ## Renewal
 

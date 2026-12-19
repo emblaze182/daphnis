@@ -4,7 +4,7 @@
 //! table; a lookup connection is closed only while no lookup waits on it.
 
 use moqt_location::lookup::{self, Answer, LookupClient};
-use moqt_location::{push_to, Feed, LocationServer};
+use moqt_location::{push_to, CoreRelay, Feed, LocationServer};
 use moqt_quic::{client_config, server_config_from, transport, Credentials};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
@@ -89,8 +89,11 @@ async fn a_renewed_location_server_moves_its_relays_and_askers_without_losing_a_
             let feed = Feed::new();
             spawn_local(push_to(
                 feed.clone(),
-                "r1".to_string(),
-                None,
+                CoreRelay {
+                    name: "r1".to_string(),
+                    core: None,
+                    addresses: Default::default(),
+                },
                 Endpoint::client(loopback()).unwrap(),
                 client_config(roots.clone(), limits()).unwrap(),
                 pushed_at,

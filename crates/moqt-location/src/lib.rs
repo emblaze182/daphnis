@@ -30,6 +30,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod addresses;
 mod directory;
 pub mod enroll;
 pub mod envelope;
@@ -41,6 +42,7 @@ pub mod renewal;
 mod server;
 mod track;
 
+pub use addresses::{Addresses, ADDRESSES_OPTION, MAX_ADDRESSES};
 pub use directory::{Applied, Directory, DirectoryStats, Found};
 pub use feed::{Feed, PORTION};
 pub use hash::{NameHasher, NameMap};
@@ -57,9 +59,20 @@ const FIRST_WINDOW: Duration = Duration::from_secs(1);
 /// The longest wait.
 const LONGEST_WINDOW: Duration = Duration::from_secs(60);
 
+/// The core relay that pushes its devices.
+#[derive(Debug, Clone)]
+pub struct CoreRelay {
+    pub name: String,
+    /// The core that pushes, if it runs a relay per core.
+    pub core: Option<u8>,
+    /// Where others reach it, as the location servers say with each of its
+    /// devices. An internal one may leave its IP address out (`0.0.0.0` or
+    /// `::`): the location server then takes the one it sees.
+    pub addresses: Addresses,
+}
+
 /// Pushes a relay's location-update track to one location server for as
-/// long as the relay runs, as core `core` of it if it runs a relay per
-/// core: connects, pushes, and after any end connects
+/// long as the relay runs: connects, pushes, and after any end connects
 /// again after a random delay that doubles with each failure, up to a
 /// minute (exponential backoff with full jitter). The location
 /// server takes the relay's devices from the snapshot each time. Told
@@ -70,8 +83,7 @@ const LONGEST_WINDOW: Duration = Duration::from_secs(60);
 /// again. Must run inside a `tokio::task::LocalSet`.
 pub async fn push_to(
     feed: Feed,
-    relay: String,
-    core: Option<u8>,
+    relay: CoreRelay,
     endpoint: quinn::Endpoint,
     config: quinn::ClientConfig,
     address: SocketAddr,
@@ -79,7 +91,11 @@ pub async fn push_to(
 ) {
     let server = format!("location server {server_name}");
     let connect = || async {
-        match self::connect(&endpoint, &config, address, &server_name).await {
+        let options = vec![
+            implementation_option(),
+            addresses::addresses_option(&relay.addresses),
+        ];
+        match self::connect(&endpoint, &config, address, &server_name, options).await {
             Ok(session) => {
                 unreached::reached(&server, address);
                 Some(session)
@@ -102,7 +118,7 @@ pub async fn push_to(
             // Its own task, so the old push goes on while the next starts.
             let mut pushing = tokio::task::spawn_local({
                 let (feed, relay, session) = (feed.clone(), relay.clone(), session.clone());
-                async move { feed.push_as(&session, &relay, core).await }
+                async move { feed.push_as(&session, &relay.name, relay.core).await }
             });
             tokio::select! {
                 ended = &mut pushing => {
@@ -133,13 +149,14 @@ async fn connect(
     config: &quinn::ClientConfig,
     address: SocketAddr,
     server_name: &str,
+    options: Vec<SetupOption>,
 ) -> Result<Session, String> {
     let connection = endpoint
         .connect_with(config.clone(), address, server_name)
         .map_err(|error| format!("not reached: {error}"))?
         .await
         .map_err(|error| unreached::why(&error))?;
-    Session::start(connection, Role::Client, vec![implementation_option()])
+    Session::start(connection, Role::Client, options)
         .await
         .map_err(|error| format!("not reached: {error}"))
 }

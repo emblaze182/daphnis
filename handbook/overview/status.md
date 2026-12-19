@@ -11,10 +11,9 @@ before the latest changes to the memory a connection takes.
 
 ## Not built
 
-- **Core relays that find each other across regions.** Location servers of all
-  regions know every device, but a core relay reaches only the relays given to
-  it as `--peer`, and asks each of them for what is watched by prefix. That
-  is a list to keep by hand, and grows with every relay.
+- **Watching by prefix across regions.** A device is found and reached in any
+  region. But what is watched by prefix a core relay asks only of the relays
+  given to it as `--peer`, a list to keep by hand.
 - **Less traffic when a relay connects again to a location server:** it
   sends its whole list, though the server may have most of it.
 - **A relay of several cores** cannot yet link up to a relay above or answer

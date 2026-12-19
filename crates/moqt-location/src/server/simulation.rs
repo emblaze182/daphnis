@@ -5,13 +5,16 @@
 use super::copy::Sources;
 use super::region::Link;
 use super::LocationServer;
+use crate::addresses::Addresses;
 use crate::directory::Scope;
 use crate::hash::PARTS;
 use crate::records::Record;
 use crate::track::{Objects, BACKLOG};
 use crate::{put_change, relay_entry, Kind};
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::ops::Range;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const RELAYS: usize = 3;
@@ -48,6 +51,8 @@ enum Sent {
 #[derive(Default)]
 struct Push {
     up: bool,
+    /// The relay's port as this session said it.
+    port: u16,
     way: VecDeque<Sent>,
 }
 
@@ -90,7 +95,7 @@ impl Telling {
             let Ok(record) = self.changes.try_recv() else {
                 break;
             };
-            server.put_change_behind(&record, &mut self.named, &mut out);
+            server.put_change_behind(self.scope, &record, &mut self.named, &mut out);
         }
         if self.part < PARTS {
             out.close();
@@ -123,6 +128,8 @@ struct World {
     random: Random,
     count: u64,
     relays: [Lines; RELAYS + 1],
+    /// The ports the relays take connections on.
+    ports: [u16; RELAYS + 1],
     /// By server, old, new and far, and relay.
     pushes: [[Push; RELAYS + 1]; 3],
     servers: [LocationServer; 3],
@@ -159,6 +166,7 @@ impl World {
             random: Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             count: 1,
             relays: Default::default(),
+            ports: [1; RELAYS + 1],
             pushes: Default::default(),
             servers,
             copy: None,
@@ -200,6 +208,7 @@ impl World {
     fn connect(&mut self, server: usize, relay: usize) {
         let push = &mut self.pushes[server][relay];
         push.up = true;
+        push.port = self.ports[relay];
         push.way.push_back(Sent::Started);
         for (line, (count, at)) in &self.relays[relay] {
             let mut payload = vec![Kind::Snapshot as u8];
@@ -220,6 +229,18 @@ impl World {
         self.connect(server, relay);
     }
 
+    /// A relay takes connections elsewhere from now on, and connects anew to
+    /// tell so, before its old sessions are gone.
+    fn relay_is_reached_elsewhere(&mut self) {
+        let relay = self.random.below(RELAYS + 1);
+        self.ports[relay] += 1;
+        for server in 0..self.servers.len() {
+            if self.pushes[server][relay].up {
+                self.fall_behind(server, relay);
+            }
+        }
+    }
+
     fn disconnect(&mut self, server: usize, relay: usize) {
         self.pushes[server][relay] = Push::default();
         let full = !self.servers[1].filling();
@@ -229,8 +250,15 @@ impl World {
 
     fn arrive(&mut self, server: usize, relay: usize) {
         let to = &self.servers[server];
-        match self.pushes[server][relay].way.pop_front() {
-            Some(Sent::Started) => to.started(relay as u32),
+        let push = &mut self.pushes[server][relay];
+        match push.way.pop_front() {
+            Some(Sent::Started) => {
+                let addresses = Addresses {
+                    internal: Vec::new(),
+                    public: vec![SocketAddr::from(([203, 0, 113, 1], push.port))],
+                };
+                to.started(relay as u32, server as u64 + 1, &Arc::new(addresses));
+            }
             Some(Sent::Object(payload)) => to.take(relay as u32, &payload).unwrap(),
             None => {}
         }
@@ -378,6 +406,7 @@ impl World {
                 }
             }
             7 if self.random.below(4) == 0 => self.copy_starts(),
+            7 => self.relay_is_reached_elsewhere(),
             8 => match self.random.below(8) {
                 0 => self.far_lost(),
                 1 | 2 => self.far_falls_behind(),
@@ -420,8 +449,8 @@ impl World {
     }
 
     /// Where a device is, as these relays know it: the one with the highest
-    /// count.
-    fn truth(&self, relays: Range<usize>, line: &[u8]) -> Option<(String, u64)> {
+    /// count, and its port.
+    fn truth(&self, relays: Range<usize>, line: &[u8]) -> Option<(String, u64, Vec<u16>)> {
         let at = |line: &[u8]| {
             relays
                 .clone()
@@ -433,13 +462,18 @@ impl World {
             Some(_) => at(&relay_entry(b"l1"))?.1,
             None => relay,
         };
-        Some((name(top), *count))
+        Some((name(top), *count, vec![self.ports[top]]))
     }
 }
 
-fn located(server: &LocationServer, line: &[u8]) -> Option<(String, u64)> {
+fn located(server: &LocationServer, line: &[u8]) -> Option<(String, u64, Vec<u16>)> {
     let located = server.locate(line)?;
-    Some((located.relay.to_string(), located.connect_count))
+    let ports = located.addresses.each().map(|address| address.port());
+    Some((
+        located.relay.to_string(),
+        located.connect_count,
+        ports.collect(),
+    ))
 }
 
 /// Whatever order things happen and arrive in, the new server never says

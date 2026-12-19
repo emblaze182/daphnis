@@ -1633,6 +1633,7 @@ async fn a_relay_that_hops_to_an_older_link_is_found_there() {
                 pki.client(WAIT / 5),
                 &[at],
                 "localhost",
+                Default::default(),
             );
             core
         });

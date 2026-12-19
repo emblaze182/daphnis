@@ -82,6 +82,8 @@ the relays, each of which pushes its devices to every location server of its
 region. Only a server that starts takes the table from another one, until the
 relays have connected to it. The regions tell each other: a location server
 follows one of each other region, so each holds every device of the network.
+With a device they say at which addresses its core relay is reached, which that
+relay told them, so no relay keeps a list of the others.
 
 **Why.**
 - Device locations change all the time. A database with disks, replication

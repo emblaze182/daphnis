@@ -5,19 +5,22 @@
 //! An object's payload is records back to back. Each begins with a byte
 //! saying what it is: a line of the table, as in a relay's track
 //! ([`crate::put_change`]), with the number of the relay that reports it; a
-//! relay's name for such a number, before its first line; a relay that is
-//! lost, with all its lines; that all lines of a relay are there; or that the
+//! relay's name for such a number, before its first line; where that relay
+//! takes connections; a relay that is lost, with all its lines; that all lines of a relay are there; or that the
 //! table is complete.
 
+use crate::addresses::{put_addresses, read_addresses, Addresses};
 use crate::{put_change, read_bytes, read_change, Change};
 use moqt::varint;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const LINE: u8 = 0;
 const SOURCE: u8 = 1;
 const LOST: u8 = 2;
 const COMPLETE: u8 = 3;
 const WHOLE: u8 = 4;
+const SERVER: u8 = 5;
 
 /// The most relays, and cores of relays, a table may have: a number beyond
 /// is an error, as whoever reads keeps a list by number.
@@ -46,6 +49,12 @@ pub(crate) enum Record {
         name: Rc<str>,
         core: Option<u8>,
         has: Has,
+    },
+    /// Where the source, a core relay, takes connections: behind its name,
+    /// and whenever that changes.
+    Server {
+        source: u32,
+        addresses: Arc<Addresses>,
     },
     /// The source's session at the giving server ended.
     Lost {
@@ -103,6 +112,11 @@ pub(crate) fn put_record(out: &mut Vec<u8>, record: &Record) {
             core,
             has,
         } => put_source(out, *source, name, *core, *has),
+        Record::Server { source, addresses } => {
+            out.push(SERVER);
+            varint::put(out, u64::from(*source));
+            put_addresses(out, addresses);
+        }
         Record::Lost { source } => {
             out.push(LOST);
             varint::put(out, u64::from(*source));
@@ -155,6 +169,11 @@ pub(crate) fn read_record(input: &[u8]) -> Result<(Record, &[u8]), &'static str>
             };
             Ok((record, &rest[used..]))
         }
+        SERVER => {
+            let (addresses, used) = read_addresses(rest)?.ok_or("cut addresses")?;
+            let addresses = Arc::new(addresses);
+            Ok((Record::Server { source, addresses }, &rest[used..]))
+        }
         LOST => Ok((Record::Lost { source }, rest)),
         WHOLE => Ok((Record::Whole { source }, rest)),
         _ => Err("unknown record"),
@@ -186,6 +205,13 @@ mod tests {
             source(None, Has::All),
             source(Some(255), Has::Part),
             source(None, Has::Heard(86_400)),
+            Record::Server {
+                source: 300,
+                addresses: Arc::new(Addresses {
+                    internal: vec!["10.0.1.10:17443".parse().unwrap()],
+                    public: vec!["[2001:db8::a]:17443".parse().unwrap()],
+                }),
+            },
             line(true, None),
             line(false, Some(b"l1")),
             Record::Lost { source: 7 },

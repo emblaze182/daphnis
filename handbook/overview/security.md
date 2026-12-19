@@ -112,7 +112,9 @@ A new device shows its birth certificate, to a director and to the door only.
   under its own name, answer lookups only from call servers and core
   relays, and give their table only to another location server. Those of
   different regions believe each other: one that was broken into could
-  misplace any device, in every region.
+  misplace any device, in every region. It could also give a wrong address for
+  a core relay; whoever goes there leaves again, as the certificate is not that
+  relay's.
 - **Names the network keeps.** Namespaces that start with a dot are the
   network's own. A device may only read the list of directors there, and
   each server may use only its own renewal path.

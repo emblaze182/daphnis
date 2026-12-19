@@ -55,7 +55,7 @@
 
 use moqt::session::Role;
 use moqt::{Message, Parameters};
-use moqt_location::{Feed, LocationServer};
+use moqt_location::{Addresses, Feed, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -411,15 +411,19 @@ fn core_thread(
         let config =
             server_config(vec![certificate.clone()], key, limits()).expect("server config");
         let endpoint = Endpoint::server(config, ([127, 0, 0, 1], 0).into()).expect("endpoint");
-        address
-            .send(endpoint.local_addr().expect("address"))
-            .expect("main waits");
+        let own = endpoint.local_addr().expect("address");
+        address.send(own).expect("main waits");
+        // As a core relay of several regions, with one of each kind.
+        let reached_at = Addresses {
+            internal: vec![own],
+            public: vec![own],
+        };
         let mut roots = RootCertStore::empty();
         roots.add(certificate).expect("root");
         let config = client_config(roots, limits()).expect("client config");
         let pushing = Endpoint::client(([127, 0, 0, 1], 0).into()).expect("endpoint");
         let relay = Relay::with_locations(Limits::default(), "core");
-        relay.push_locations(pushing, config, &servers, "localhost");
+        relay.push_locations(pushing, config, &servers, "localhost", reached_at);
         spawn_local(measure_gaps(gauge.clone()));
         {
             let relay = relay.clone();

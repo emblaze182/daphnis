@@ -11,7 +11,7 @@ use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -1013,6 +1013,20 @@ fn what_several_cores_do_not_take_yet_is_refused() {
 }
 
 #[test]
+fn more_addresses_than_fit_are_refused() {
+    let given = [["--internal", "192.0.2.1:1"]; moqt_location::MAX_ADDRESSES + 1];
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "192.0.2.1:0"])
+        .args(given.as_flattened())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("take 8 addresses each"), "{said}");
+}
+
+#[test]
 fn rules_are_refused_where_no_device_is_checked() {
     // Without --device-issuer a session may do everything, whatever a
     // rules file says. The address is no one's, so the program ends here
@@ -1187,7 +1201,7 @@ impl Drop for Locations {
 }
 
 /// Must be called inside a `LocalSet`.
-fn locations() -> Locations {
+fn locations(ip: IpAddr) -> Locations {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let certificate = CertificateDer::from(generated.cert.der().to_vec());
     let key_der = generated.key_pair.serialize_der();
@@ -1204,12 +1218,12 @@ fn locations() -> Locations {
             transport(4, 4, WAIT, None).unwrap(),
         )
         .unwrap(),
-        ([127, 0, 0, 1], 0).into(),
+        (ip, 0).into(),
     )
     .unwrap();
     let lookups = Endpoint::server(
         moqt_location::lookup::server_config(vec![certificate.clone()], key()).unwrap(),
-        ([127, 0, 0, 1], 0).into(),
+        (ip, 0).into(),
     )
     .unwrap();
     let (pushes, lookups_at) = (
@@ -1323,7 +1337,7 @@ async fn a_device_reaches_a_device_on_another_core_of_its_relay() {
     // The core of the callee looks the caller up, finds it on
     // another core of its own relay, and links there by naming that core.
     run(async {
-        let locations = locations();
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
         let program = start(&[
             "--cores",
@@ -1349,11 +1363,11 @@ async fn a_device_reaches_a_device_on_another_core_of_its_relay() {
 }
 
 #[tokio::test]
-async fn a_core_relay_reaches_devices_on_every_core_of_a_peer() {
+async fn a_core_relay_reaches_devices_on_every_core_of_another() {
     // A peer with two cores: each device is reached on its own core, over
     // a link of its own.
     run(async {
-        let locations = locations();
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
         let pushing = [
             "--location-server",
@@ -1371,9 +1385,9 @@ async fn a_core_relay_reaches_devices_on_every_core_of_a_peer() {
         ));
         std::fs::write(&peer_trust, &peer.certificate).unwrap();
         let peer_trust_path = peer_trust.to_string_lossy().into_owned();
-        let peer_at = format!("c2={}", peer.address);
         let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
-        own_args.extend(["--lookup-trust", &trust, "--peer", &peer_at]);
+        // The location server says where c2 is: there is no list here.
+        own_args.extend(["--lookup-trust", &trust]);
         own_args.extend(["--peer-trust", &peer_trust_path]);
         own_args.extend(pushing);
         let own = start(&own_args).await;
@@ -1401,6 +1415,54 @@ async fn a_core_relay_reaches_devices_on_every_core_of_a_peer() {
             within(held).await.unwrap().unwrap();
         }
         let _ = std::fs::remove_file(&peer_trust);
+    })
+    .await;
+}
+
+/// Location servers may be given at IPv4 and IPv6 addresses beside each
+/// other: the second one here, the only one there is, gets the devices and
+/// is asked for them.
+#[tokio::test]
+async fn location_servers_of_both_kinds_of_address_are_reached() {
+    run(async {
+        let locations = locations(Ipv6Addr::LOCALHOST.into());
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let nobody = silent.local_addr().unwrap();
+        let pushes = format!("{nobody},{}", locations.pushes);
+        let lookups = format!("{nobody},{}", locations.lookups);
+        let mut held = Vec::new();
+        for cores in ["1", "2"] {
+            let name = format!("c{cores}");
+            let program = start(&[
+                "--name",
+                &name,
+                "--cores",
+                cores,
+                "--location-server",
+                &pushes,
+                "--location-trust",
+                &trust,
+                "--lookup",
+                &lookups,
+                "--lookup-trust",
+                &trust,
+            ])
+            .await;
+            let device = format!("xx/acme/{name}");
+            let core = (cores == "2").then_some(1);
+            let session = device_on(&program, &device, core.map(usize::from)).await;
+            located(&locations, &device, &name, core).await;
+            // It asks for a device that is nowhere: the question waits there.
+            let asking = wait_for_caller(&session, "xx/acme/nobody");
+            held.push((program, session, asking));
+            within(async {
+                while locations.server.waiting() < held.len() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        }
     })
     .await;
 }
@@ -1488,7 +1550,7 @@ async fn heard(device: &Session, name: &str, alias: u64, watcher: &Session) {
 async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
     // The other cores are asked as peers are.
     run(async {
-        let locations = locations();
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
         let program = start(&[
             "--cores",
@@ -1519,7 +1581,7 @@ async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
 #[tokio::test]
 async fn a_watch_hears_devices_on_every_core_of_a_peer() {
     run(async {
-        let locations = locations();
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
         let pushing = [
             "--location-server",

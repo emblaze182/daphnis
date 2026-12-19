@@ -192,6 +192,9 @@ impl LocationServer {
                         moqt_quic::say!("relay {name} pushes in two regions: one is ignored");
                     }
                 }
+                Record::Server { source, addresses } => {
+                    directory.region_server(region, sources.own(source)?, addresses);
+                }
                 Record::Lost { source } => {
                     directory.region_lost(region, sources.own(source)?, Instant::now());
                 }

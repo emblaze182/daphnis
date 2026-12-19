@@ -83,7 +83,7 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
 | `--director NAME=ADDRESS` | | A director to report to, by its name and address. NAME is the director's short name (`d1`) or the full name its certificate gives (`d1.director.relay-net`). Repeat for each director. For tests and hosts without DNS. A director whose certificate the relay refuses is named on stderr, with the reason, once until it connects or the reason changes |
 | `--director-trust FILE` | | The issuer certificate, DER, the directors' certificates come from |
 | `--region NAME` | | The relay's region, as the directors' plans name it |
-| `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address |
+| `--announce ADDRESS` | | An address askers are to connect to, IPv4 or IPv6, with the port. Repeat for both. A relay in the cloud often does not know its public address. The location servers are told them too ([Where a core relay is reached](#where-a-core-relay-is-reached)) |
 | `--state-every SECONDS` | `5` | How often each core reports |
 | `--forget-director-after SECONDS` | `86400` | How long a director the relay heard of is tried without a connection before it is forgotten |
 | `--times-every SECONDS` | `30` | How often each core sends the round-trip times of the networks that changed |
@@ -227,7 +227,7 @@ measured: [The post-quantum key exchange](post-quantum.md).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to. It connects out to each, and again after any break. Needs `--name` |
+| `--location-server ADDRESS[,ADDRESS]` | none | Location servers to push this relay's devices to, at IPv4 or IPv6 addresses. It connects out to each, and again after any break. Needs `--name` |
 | `--location-trust FILE` | | Their certificate, or their issuer's, DER |
 | `--location-server-name NAME` | `localhost` | The name in their certificates, one for all of them (see below) |
 
@@ -246,14 +246,35 @@ named on standard error with the address and the reason: at once for a wrong
 certificate, after 30 s of silence for a push and 3 s for a lookup. Each reason
 is said once, and `reached` when it works again.
 
+### Where a core relay is reached
+
+A core relay tells its location servers where others reach it, and they say so
+with each of its devices, in every region. So any core relay that can ask a
+location server reaches any device, and a new core relay is known everywhere as
+soon as it has connected to its location servers.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--internal ADDRESS` | where it listens | An address the relays of its region reach it at, IPv4 or IPv6, with the port. Repeat, up to 8. Not given, and listening on all addresses, it is the one the location server sees the relay at |
+| `--announce ADDRESS` | none | An address relays of other regions reach it at, IPv4 or IPv6, with the port. Repeat, up to 8 |
+
+- The relays of its own region are told both and try the internal ones first.
+  Other regions are told the public ones only, or the internal ones if there
+  are no others, as where the regions share a private network.
+- With several regions, give `--announce`: the address a location server sees is
+  often a private one.
+- The port must be open to the other core relays, and the relay shows its own
+  certificate there. Where certificates are checked, an address that leads to
+  another relay is left for the next one.
+
 ## Finding devices elsewhere (core relay)
 
 | Option | Default | What it does |
 |---|---|---|
-| `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, tried in order. A subscription nobody here serves is looked up there, and so is the device a track is published to (into its namespace), which the track then follows. Needs `--name` |
+| `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, IPv4 or IPv6, tried in order. A subscription nobody here serves is looked up there, and so is the device a track is published to (into its namespace), which the track then follows. Needs `--name` |
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
 | `--lookup-name NAME` | `localhost` | The name in their certificates, one for all of them |
-| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. Devices there are found, and what this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there too |
+| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. What this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there. To reach a device there it is not needed: the location server says where the relay is. An address given here is tried first |
 | `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
 
 ## Links up

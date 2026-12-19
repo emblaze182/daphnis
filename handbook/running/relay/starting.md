@@ -49,7 +49,7 @@ moqt-relay --network relay-net --name c1 \
   --location-server-name ls1.location-server.relay-net \
   --lookup 10.0.0.5:4461 --lookup-trust issuer.der \
   --lookup-name ls1.location-server.relay-net \
-  --peer c2=10.0.1.10:17443
+  --announce 203.0.113.10:17443 --announce [2001:db8::a]:17443
 ```
 
 - `--name c1` with `--device-issuer`: its certificate must name it
@@ -57,9 +57,14 @@ moqt-relay --network relay-net --name c1 \
 - `--location-server` is where it pushes its devices. Give several,
   separated by commas, to push to each; they must all show the one name
   given ([Location servers](relay-options.md#location-servers-core-relay)).
+- `--announce` is where relays of other regions reach it. Those of its own
+  region do so where it listens, at the address its location server sees; give
+  `--internal` if that is not the right one ([Where a core relay is
+  reached](relay-options.md#where-a-core-relay-is-reached)).
 - `--lookup` lets it find a device elsewhere: a subscription nobody here
   serves is looked up, and a device found at core relay `c2` is reached
-  over a link to `c2`, at the address `--peer` gives. A track a server
+  over a link to `c2`, at the address the location server gives. No core
+  relay needs a list of the others. A track a server
   publishes into a device's namespace goes there too, follows the
   device when it moves to another core relay, and goes there again
   when the link to that relay was lost and is back.

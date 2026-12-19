@@ -166,6 +166,7 @@ async fn network(bind: SocketAddr) -> Network3 {
         pki.client(&c1.leaf),
         &[pushed_at],
         &ls1(),
+        Default::default(),
     );
     let l3 = relay(&pki, ServerRole::Relay, "l3", bind);
     {

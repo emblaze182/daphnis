@@ -3,11 +3,13 @@
 //! from the location servers of the others, and while it is being filled from
 //! another one of its own.
 
+use crate::addresses::Addresses;
 use crate::hash::{part_of, PARTS};
-use crate::records::{put_line, put_source, Has, Record};
+use crate::records::{put_line, put_record, put_source, Has, Record};
 use crate::track::Objects;
 use crate::{Change, NameMap, MAX_PAYLOAD, PORTION};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -24,6 +26,8 @@ pub struct Found {
     /// The relay's core that reported the device, on a relay server with
     /// a relay per core.
     pub core: Option<u8>,
+    /// Where the relay takes connections, if it is a core relay.
+    pub addresses: Arc<Addresses>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,6 +174,7 @@ struct RelayState {
     core: Option<u8>,
     told: Told,
     generation: u32,
+    addresses: Arc<Addresses>,
 }
 
 /// Counts of what the directory has done.
@@ -267,6 +272,7 @@ impl Directory {
             core,
             told: Told::ByNobody,
             generation: 0,
+            addresses: Arc::default(),
         });
         number
     }
@@ -278,7 +284,19 @@ impl Directory {
             relay: relay.name.clone(),
             connect_count: entry.connect_count,
             core: relay.core,
+            addresses: relay.addresses.clone(),
         })
+    }
+
+    /// A relay that pushes here says where it takes connections. Returns
+    /// whether that changed.
+    pub(crate) fn server(&mut self, relay: u32, addresses: &Arc<Addresses>) -> bool {
+        let known = &mut self.relays[relay as usize].addresses;
+        let changed = known != addresses;
+        if changed {
+            *known = addresses.clone();
+        }
+        changed
     }
 
     pub fn stats(&self) -> DirectoryStats {
@@ -491,6 +509,15 @@ impl Directory {
         }
     }
 
+    /// The other server says where a source takes connections: not believed
+    /// over the source itself.
+    pub(crate) fn copy_server(&mut self, source: u32, addresses: Arc<Addresses>) {
+        let relay = &mut self.relays[source as usize];
+        if matches!(relay.told, Told::ByCopy | Told::LastKnown { .. }) {
+            relay.addresses = addresses;
+        }
+    }
+
     /// Applies one line of the other server's table, or a change of it.
     pub(crate) fn copy_line(&mut self, source: u32, change: &Change) -> Applied {
         if matches!(
@@ -629,12 +656,30 @@ impl Directory {
 
     /// Applies one line of the other server's, or a change of it.
     pub(crate) fn region_line(&mut self, region: &Region, source: u32, change: &Change) -> Applied {
-        let last_known = region.of(source) == InRegion::LastKnown
-            && matches!(self.relays[source as usize].told, Told::LastKnown { .. });
-        if !last_known && !self.tells_of(region, source) {
+        if !self.heard_of(region, source) {
             return Applied::Nothing;
         }
         self.apply(source, change)
+    }
+
+    /// The other server says where a source takes connections.
+    pub(crate) fn region_server(
+        &mut self,
+        region: &Region,
+        source: u32,
+        addresses: Arc<Addresses>,
+    ) {
+        if self.heard_of(region, source) {
+            self.relays[source as usize].addresses = addresses;
+        }
+    }
+
+    /// Whether what that server says of a source is taken: it is the one to
+    /// tell of it, or last knew of it what nobody here did.
+    fn heard_of(&self, region: &Region, source: u32) -> bool {
+        self.tells_of(region, source)
+            || region.of(source) == InRegion::LastKnown
+                && matches!(self.relays[source as usize].told, Told::LastKnown { .. })
     }
 
     /// Whether that server is the one to tell of a source: it named it, and
@@ -773,9 +818,26 @@ impl Directory {
         }
     }
 
-    /// Names a source unless `named` says that was done: before the first
-    /// record about it.
-    pub(crate) fn name(&self, source: u32, named: &mut Vec<bool>, out: &mut Objects) {
+    /// The record that says where a source takes connections.
+    pub(crate) fn server_of(&self, source: u32) -> Record {
+        let addresses = self.relays[source as usize].addresses.clone();
+        Record::Server { source, addresses }
+    }
+
+    /// Says where a source takes connections: to another region what is
+    /// meant for it.
+    pub(crate) fn put_server(&self, scope: Scope, source: u32, out: &mut Objects) {
+        let addresses = &self.relays[source as usize].addresses;
+        let addresses = match scope {
+            Scope::Whole => addresses.clone(),
+            Scope::Own => Arc::new(addresses.elsewhere()),
+        };
+        put_record(&mut out.bytes, &Record::Server { source, addresses });
+    }
+
+    /// Names a source, with where it takes connections, unless `named` says
+    /// that was done: before the first record about it.
+    pub(crate) fn name(&self, scope: Scope, source: u32, named: &mut Vec<bool>, out: &mut Objects) {
         let at = source as usize;
         if named.len() <= at {
             named.resize(self.relays.len(), false);
@@ -783,6 +845,7 @@ impl Directory {
         if !std::mem::replace(&mut named[at], true) {
             let relay = &self.relays[at];
             put_source(&mut out.bytes, source, &relay.name, relay.core, relay.has());
+            self.put_server(scope, source, out);
         }
     }
 
@@ -819,7 +882,7 @@ impl Directory {
             named.clear();
             for (source, relay) in self.relays.iter().enumerate() {
                 if relay.within(scope) {
-                    self.name(source as u32, named, out);
+                    self.name(scope, source as u32, named, out);
                 }
             }
         }
@@ -834,7 +897,7 @@ impl Directory {
                     if out.open() >= MAX_PAYLOAD {
                         out.close();
                     }
-                    self.name(source, named, out);
+                    self.name(scope, source, named, out);
                     let at = (entry.relay != source)
                         .then(|| self.relays[entry.relay as usize].name.as_bytes());
                     let count = entry.connect_count;

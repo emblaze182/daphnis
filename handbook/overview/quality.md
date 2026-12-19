@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **623 saved tests** run on every change (`./run test`); 28 more are run by
+- **635 saved tests** run on every change (`./run test`); 28 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 623 run over real QUIC on
+  which needs a network of its own. Most of the 635 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.
@@ -28,8 +28,8 @@ what each of those covers, and what none of them can.
 One test builds a whole network over real QUIC: three core relays of one to
 three cores, three relays below, one of them with two uplinks, two location
 servers, a third of another region that follows either of them, two devices in
-a call and others that fetch software. Every certificate is checked. A
-director and an issuer are not part of it. Then it does random harm, from a
+a call and others that fetch software. Every certificate is checked. No core
+relay is given a list of the others. A director and an issuer are not part of it. Then it does random harm, from a
 seed:
 
 - cuts the links between relays and slows them;

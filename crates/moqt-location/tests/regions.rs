@@ -6,11 +6,12 @@ mod servers;
 
 use device_auth::ServerRole;
 use moqt_location::lookup::Answer;
+use moqt_location::{push_to, Addresses, CoreRelay};
 use quinn::Endpoint;
 use servers::{asker, close, device, loopback, run, until, within, Network, Relay, Server, LONG};
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::task::spawn_local;
+use tokio::task::{spawn_local, JoinHandle};
 
 fn at(relay: &str, connect_count: u64) -> Option<(String, u64)> {
     Some((relay.to_string(), connect_count))
@@ -106,6 +107,70 @@ async fn every_region_knows_every_device() {
             assert_eq!(server.knows(5_000), at("e1", 30));
             assert_eq!(server.server.stats().devices, 2_001);
         }
+    })
+    .await;
+}
+
+/// The relay pushes, and says where it is reached.
+fn push_from(relay: &Relay, to: &Server, internal: &str, public: &str) -> JoinHandle<()> {
+    let relay_there = CoreRelay {
+        name: relay.name.to_string(),
+        core: None,
+        addresses: addresses(&[internal], &[public]),
+    };
+    spawn_local(push_to(
+        relay.feed.clone(),
+        relay_there,
+        Endpoint::client(loopback()).unwrap(),
+        relay.config.clone(),
+        to.pushed,
+        "localhost".to_string(),
+    ))
+}
+
+fn addresses(internal: &[&str], public: &[&str]) -> Addresses {
+    let parse = |texts: &[&str]| texts.iter().map(|text| text.parse().unwrap()).collect();
+    Addresses {
+        internal: parse(internal),
+        public: parse(public),
+    }
+}
+
+/// With a device comes where its core relay is reached: in its own region
+/// internally too, in another one only publicly. Every server hears when
+/// that changes, also while the relay's older push still runs.
+#[tokio::test]
+async fn every_region_knows_where_a_core_relay_is_reached() {
+    run(async {
+        let two = Two::new().await;
+        let w2 = Relay::new(&two.network, "w2");
+        w2.feed.arrived(&device(9_000), 10, 1);
+        let reached = |server: &Server| {
+            let located = server.server.locate(&device(9_000))?;
+            Some((*located.addresses).clone())
+        };
+        let first = push_from(&w2, &two.west, "0.0.0.0:17443", "203.0.113.10:17443");
+        until(|| reached(&two.east).is_some()).await;
+        let here = addresses(&["127.0.0.1:17443"], &["203.0.113.10:17443"]);
+        assert_eq!(reached(&two.west), Some(here.clone()));
+        let public = addresses(&[], &["203.0.113.10:17443"]);
+        assert_eq!(reached(&two.east), Some(public));
+        let filled = Server::start(&two.network, "west2", &[two.west.pushed], LONG);
+        until(|| reached(&filled) == Some(here.clone())).await;
+
+        let again = push_from(&w2, &two.west, "10.0.1.10:17443", "[2001:db8::a]:17443");
+        let public = addresses(&[], &["[2001:db8::a]:17443"]);
+        until(|| reached(&two.east) == Some(public.clone())).await;
+        let here = addresses(&["10.0.1.10:17443"], &["[2001:db8::a]:17443"]);
+        assert_eq!(reached(&two.west), Some(here.clone()));
+        until(|| reached(&filled) == Some(here.clone())).await;
+        first.abort();
+        again.abort();
+
+        // What was last known of the relay is so with its addresses.
+        two.west.end();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(reached(&two.east), Some(public));
     })
     .await;
 }

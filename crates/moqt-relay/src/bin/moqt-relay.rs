@@ -14,7 +14,8 @@
 //!                   [--device-issuer FILE] [--key-exchange NAME]
 //!                   [--count-ahead SECONDS]
 //!                   [--location-server ADDRESS[,ADDRESS]
-//!                    --location-trust FILE [--location-server-name NAME]]
+//!                    --location-trust FILE [--location-server-name NAME]
+//!                    [--internal ADDRESS ...] [--announce ADDRESS ...]]
 //!                   [--rules FILE [--rules-reload SECONDS]]
 //!                   [--relay-scopes FILE]
 //!                   [--upstream ADDRESS[@LOCAL] ... --upstream-trust FILE
@@ -289,11 +290,19 @@
 //! a waiting subscription nobody here serves is looked up at the
 //! location servers' lookup addresses (tried in order), and a device found
 //! at another core relay is subscribed to there, over a link to that relay
-//! by its name in `--peer NAME=ADDRESS` (repeated for each). It needs
-//! `--name`. `--lookup-trust` and `--peer-trust` are the certificates (or
+//! at the addresses the location servers give with its name. One given by
+//! hand, `--peer NAME=ADDRESS` (repeated for each), is tried before those,
+//! and what sessions here watch under a prefix is asked of the relays given
+//! so only. It needs `--name`. `--lookup-trust` and `--peer-trust` are the certificates (or
 //! issuers) of the location servers and of the peers, in DER form;
 //! `--peer-trust` defaults to `--lookup-trust`. `--lookup-name` is the
 //! name in the location servers' certificates (`localhost` by default).
+//!
+//! A core relay tells its location servers where others reach it, and they
+//! say so with each of its devices: from within its region at
+//! `--internal ADDRESS` (repeated, IPv4 and IPv6), by default where it
+//! listens, at the IP address the location server sees if it listens on all;
+//! from other regions at its `--announce` addresses.
 //!
 //! `--discovery` makes the relay answer devices on a local network that
 //! ask for local relays, and announce itself once there: on IPv4,
@@ -337,6 +346,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+use moqt_location::{Addresses, MAX_ADDRESSES};
 use moqt_quic::{relay_server_config_from, say, transport};
 use moqt_relay::rules::{RelayScopes, Rules};
 use moqt_relay::{Drain, Limits, Locator, Relay};
@@ -452,6 +462,7 @@ fn main() -> Result<(), Failure> {
     let mut director_trust: Option<String> = None;
     let mut region: Option<String> = None;
     let mut announce: Vec<SocketAddr> = Vec::new();
+    let mut internal: Vec<SocketAddr> = Vec::new();
     let mut state_every = 5u64;
     let mut directors_name: Option<String> = None;
     let mut directors_every = 300u64;
@@ -577,6 +588,7 @@ fn main() -> Result<(), Failure> {
             "--director-trust" => director_trust = Some(value.clone()),
             "--region" => region = Some(value.clone()),
             "--announce" => announce.push(value.parse()?),
+            "--internal" => internal.push(value.parse()?),
             "--state-every" => state_every = value.parse()?,
             "--directors" => directors_name = Some(value.clone()),
             "--directors-every" => directors_every = value.parse()?,
@@ -658,6 +670,17 @@ fn main() -> Result<(), Failure> {
     if cores == 0 || cores > 255 {
         return Err("--cores takes 1 to 255".into());
     }
+    if internal.len().max(announce.len()) > MAX_ADDRESSES {
+        return Err(
+            format!("--internal and --announce take {MAX_ADDRESSES} addresses each").into(),
+        );
+    }
+    // Where the location servers say others reach this relay: from within
+    // the region, unless given, where it listens, once it does.
+    let mut reached_at = Addresses {
+        internal,
+        public: announce.clone(),
+    };
     if cores > 1 {
         // What needs more than one core's own state comes with later
         // steps.
@@ -1052,7 +1075,7 @@ fn main() -> Result<(), Failure> {
             name,
             checking: device_issuer.is_some(),
             locations: location_config
-                .map(|config| (config, location_servers, location_server_name)),
+                .map(|config| (config, location_servers, location_server_name, reached_at)),
             reporting: match (&director_config, &reporting, &drain_asking) {
                 (Some(config), Some(reporting), Some(drain_asking)) => Some(Reporting {
                     config: config.clone(),
@@ -1104,6 +1127,9 @@ fn main() -> Result<(), Failure> {
             Arc::new(quinn::TokioRuntime),
         )?;
         say!("moqt-relay listening on {}", endpoint.local_addr()?);
+        if reached_at.internal.is_empty() {
+            reached_at.internal.push(endpoint.local_addr()?);
+        }
         say_receive_buffer(kept, receive_buffer);
         limits.requests_max = limits.requests_max.max(limits.requests_start);
         limits.streams_max = limits.streams_max.max(limits.streams_start);
@@ -1220,12 +1246,8 @@ fn main() -> Result<(), Failure> {
             ));
         }
         if let Some((lookup_config, peer_config)) = locating {
-            let any: SocketAddr = match lookup_servers[0] {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
             let lookups = moqt_location::lookup::LookupClient::new(
-                quinn::Endpoint::client(any)?,
+                any_endpoint()?,
                 lookup_config,
                 lookup_servers,
                 &lookup_name,
@@ -1233,7 +1255,7 @@ fn main() -> Result<(), Failure> {
             relay.set_locator(Locator {
                 lookups,
                 peers,
-                endpoint: quinn::Endpoint::client(any)?,
+                endpoint: any_endpoint()?,
                 config: peer_config,
                 server_name: "localhost".to_string(),
             });
@@ -1282,15 +1304,12 @@ fn main() -> Result<(), Failure> {
             }
         }
         if let Some(config) = location_config {
-            let any: SocketAddr = match location_servers[0] {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
             relay.push_locations(
-                quinn::Endpoint::client(any)?,
+                any_endpoint()?,
                 config,
                 &location_servers,
                 &location_server_name,
+                reached_at,
             );
         }
         if let (Some(config), Some(reporting)) = (director_config, &reporting) {
@@ -1414,7 +1433,7 @@ struct CoreStart {
     /// Whether certificates are checked (`--device-issuer`).
     checking: bool,
     /// How to push to the location servers, which, and their name.
-    locations: Option<(quinn::ClientConfig, Vec<SocketAddr>, String)>,
+    locations: Option<(quinn::ClientConfig, Vec<SocketAddr>, String, Addresses)>,
     /// How to find devices elsewhere (`--lookup`).
     locating: Option<Locating>,
     /// How to report to the directors (`--director`).
@@ -1440,9 +1459,17 @@ struct Reporting {
     about: moqt_relay::Reporting,
 }
 
+/// A socket for addresses that may be IPv4 or IPv6: a dual-stack one where
+/// the host has IPv6.
+fn any_endpoint() -> std::io::Result<quinn::Endpoint> {
+    let v4: SocketAddr = ([0, 0, 0, 0], 0).into();
+    let v6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
+    quinn::Endpoint::client(v6).or_else(|_| quinn::Endpoint::client(v4))
+}
+
 /// The socket a relay reports to the directors from: of the named
-/// directors' kind, or, for a DNS name, which may give IPv4 and IPv6, a
-/// dual-stack one where the host has IPv6.
+/// directors' kind, or, for a DNS name, which may give IPv4 and IPv6, one
+/// for both.
 fn directors_endpoint(
     directors: &[(String, SocketAddr)],
     lookup: Option<&moqt_relay::Lookup>,
@@ -1450,7 +1477,7 @@ fn directors_endpoint(
     let v4: SocketAddr = ([0, 0, 0, 0], 0).into();
     let v6: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, 0).into();
     match (lookup, directors.first()) {
-        (Some(_), _) => quinn::Endpoint::client(v6).or_else(|_| quinn::Endpoint::client(v4)),
+        (Some(_), _) => any_endpoint(),
         (None, Some((_, SocketAddr::V6(_)))) => quinn::Endpoint::client(v6),
         _ => quinn::Endpoint::client(v4),
     }
@@ -1522,6 +1549,11 @@ fn run_cores(
         kept = kept.min(sized.kept);
     }
     let shared = sockets[0].local_addr()?;
+    if let Some((.., addresses)) = &mut start.locations {
+        if addresses.internal.is_empty() {
+            addresses.internal.push(shared);
+        }
+    }
     // Every socket stays open until the program ends, whatever becomes of
     // its core: when a socket closes, the kernel moves another core's
     // socket into its place, and that core's packets go astray.
@@ -1871,17 +1903,8 @@ fn run_core(
         relay.set_credentials(start.credentials);
         relay.set_register(register);
         // Each core pushes its own devices.
-        if let Some((config, servers, server_name)) = start.locations {
-            let any: SocketAddr = match servers[0] {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
-            relay.push_locations(
-                quinn::Endpoint::client(any)?,
-                config,
-                &servers,
-                &server_name,
-            );
+        if let Some((config, servers, server_name, addresses)) = start.locations {
+            relay.push_locations(any_endpoint()?, config, &servers, &server_name, addresses);
         }
         // Each core reports its own state.
         if let Some(reporting) = start.reporting {
@@ -1896,12 +1919,8 @@ fn run_core(
             relay.ask_directors_when_draining(reporting.drain_asking);
         }
         if let Some(locating) = start.locating {
-            let any: SocketAddr = match locating.lookup_servers[0] {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
             let lookups = moqt_location::lookup::LookupClient::new(
-                quinn::Endpoint::client(any)?,
+                any_endpoint()?,
                 locating.lookup_config,
                 locating.lookup_servers,
                 &locating.lookup_name,
@@ -1909,7 +1928,7 @@ fn run_core(
             relay.set_locator(Locator {
                 lookups,
                 peers: locating.peers,
-                endpoint: quinn::Endpoint::client(any)?,
+                endpoint: any_endpoint()?,
                 config: locating.peer_config,
                 server_name: "localhost".to_string(),
             });

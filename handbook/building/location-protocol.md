@@ -29,7 +29,11 @@ whichever relay sent it. A count more than 600 s ahead of the location
 server's clock is ignored and counted (`counts_ahead`): a device clock far in
 the future must not hold its name for ever.
 
-There is no disk and no list of relays. A location server that starts empty
+Beside the devices it keeps a list of the core relays, each with the addresses
+it is reached at, internal and public, IPv4 and IPv6, as that relay said when it
+connected. With a device it answers where the device's core relay is reached.
+
+There is no disk, and no list to be kept by hand. A location server that starts empty
 is filled from another one of its region, if it is told of one
 ([below](#filling-a-location-server-port-4460)), and by the relays' snapshots
 as they connect again (a million devices in 0.11 to 0.14 s in the load test).
@@ -54,6 +58,20 @@ only from a core relay whose certificate names that relay
 (`<name>.core-relay.<network>`). Anything else is refused: NOT_SUPPORTED
 "only location updates here" or "one track per session", UNAUTHORIZED "only
 that core relay".
+
+**Where the relay is reached** it says in SETUP option `0x3F0F`:
+
+```
+internal           how many internal addresses, at most 8
+public             how many public ones, at most 8
+address, …         the internal ones, then the public ones: 16 bytes of
+                   IPv6, an IPv4 address mapped (::ffff:a.b.c.d), and the
+                   port (u16, big-endian)
+```
+
+An internal one with the address `0.0.0.0` or `::` is of a relay that listens
+on all it has: the location server puts in the address it sees the relay at.
+The addresses count from the session's first group on.
 
 Each group is one subgroup stream: a snapshot of every device the relay has,
 and the changes since it began. A new group starts a new snapshot; its
@@ -140,6 +158,7 @@ about 32 KiB, each beginning with one byte:
 2 lost       source
 3 complete
 4 whole      source
+5 server     source, then its addresses as in SETUP option 0x3F0F
 ```
 
 - `source` is the giving server's number for a relay, or for one core of it.
@@ -153,6 +172,9 @@ about 32 KiB, each beginning with one byte:
 - `complete` comes behind the table and every change made while it was read.
   All other records go on after it.
 - `whole`: the first snapshot of a relay named with `has` 1 is complete.
+- `server` says where the relay is reached: behind its name, and again when that
+  changes. Another region is told the public addresses only, or the internal
+  ones of a relay that has no others.
 
 The table is read in portions of 250 to 500 devices, with the changes so far
 before each and everything else on that thread between, as a relay's snapshot
@@ -236,7 +258,7 @@ here itself is believed over both.
 
 ## Lookups
 
-On port 4461, ALPN `<network>-lookup-3`, TLS 1.3. With certificates on, the asker shows a
+On port 4461, ALPN `<network>-lookup-4`, TLS 1.3. With certificates on, the asker shows a
 certificate of role `call-server` or `core-relay`; anyone else is closed with
 application error 1, "not allowed to look up".
 
@@ -267,10 +289,15 @@ relay_len, relay   the core relay where others reach the device (short
 local_len, local   the relay the device itself is at, if that is below;
                    empty if the same
 core_plus1         the core, plus one; 0 for none
+addresses          where that core relay is reached, as in SETUP option
+                   0x3F0F; none if the server does not know
 ```
 
-Answers name relays by short name, never by address: the asker must know
-the core relays by name, as a core relay knows its peers from `--peer`.
+The addresses come in the order to try them. An asker checks that the
+certificate it is shown names that core relay (`<name>.core-relay.<network>`):
+an internal address may belong to another relay where the asker is. A core
+relay tries each 0.2 s after the one before, without waiting for that one to
+fail, and takes the first that answers with the right certificate.
 
 **When a lookup is answered:**
 

@@ -57,21 +57,22 @@ answered in 52 µs at the median. When it
 was built, a relay followed a device that moved, with nothing else running,
 in 70 to 88 µs.
 
-**Built:** yes, across regions too. A core relay must be told of every other
-one it is to reach, in its own region and in others.
+**Built:** yes, across regions too. No core relay needs a list of the others:
+the location servers say where each is reached.
 
 ### 3. A server watches many devices across the network
 
 **What happens.** A server subscribes once to a prefix, such as every device
-of one customer, at one core relay. It hears the devices of that prefix
-wherever they are connected: the core relay asks its peers for them and the
-relays below for theirs.
+of one customer, at one core relay. It hears the devices of that prefix at
+that relay, at the relays below, and at every core relay that one is given as a
+peer: it asks them all.
 
 **Shown by.** `a_watch_hears_devices_on_every_core_of_a_peer`,
 `a_device_signal_below_reaches_the_session_above_that_asked_for_tracks`,
 `a_watch_is_still_heard_at_peers_after_a_wider_one_ends`.
 
-**Built:** yes.
+**Built:** yes, among core relays that are given each other by hand
+(`--peer`); not across regions by itself.
 
 ### 4. A call between two devices of one site stays at the site
 

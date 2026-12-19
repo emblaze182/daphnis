@@ -7,7 +7,7 @@ use moqt::{
     KeyValue, Namespace, ObjectContent, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::{device_options, LocationServer};
+use moqt_location::{device_options, Addresses, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
 use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -118,6 +118,19 @@ struct Named {
 }
 
 fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
+    relay_at(pki, locations, name, |address| Addresses {
+        internal: vec![address],
+        public: Vec::new(),
+    })
+}
+
+/// One that says it is reached at what `says` makes of its address.
+fn relay_at(
+    pki: &Pki,
+    locations: Option<&Locations>,
+    name: &str,
+    says: impl Fn(SocketAddr) -> Addresses,
+) -> Named {
     let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
     let address = endpoint.local_addr().unwrap();
     let relay = Relay::with_locations(Limits::default(), name);
@@ -129,6 +142,7 @@ fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
             pki.client(),
             &[locations.pushed],
             "localhost",
+            says(address),
         );
     }
     Named { relay, address }
@@ -316,6 +330,117 @@ async fn a_device_under_another_core_relay_is_found_and_reached() {
         signal(&caller, 6, b"hello from afar").await;
         assert_eq!(received(&callee).await, b"hello from afar");
         let _ = &net.c1;
+    })
+    .await;
+}
+
+/// No core relay has another on a list of its own: the location service
+/// says where the device is and how its core relay is reached. `says` is
+/// what the caller's relay tells it of its address.
+async fn reached_without_a_list(says: impl Fn(SocketAddr) -> Addresses) {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, Some(&locations), "c1");
+        let c2 = relay_at(&pki, Some(&locations), "c2", says);
+        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c2, &[]);
+        let caller_name = "xx/acme/site7/b";
+        let caller = device(&pki, &c2, caller_name).await;
+        let callee = device(&pki, &c1, "xx/acme/site7/a").await;
+        until(|| locations.server.stats().devices == 2).await;
+        let held = wait_for_caller(&callee, caller_name);
+        // c1 finds the caller at c2, links there, and waits there.
+        until(|| c2.relay.stats().waiting == 1).await;
+        let _publication = publish_to_callee(&caller, caller_name).await;
+        let _subscription = within(held).await.unwrap().unwrap();
+        signal(&caller, 6, b"hello from afar").await;
+        assert_eq!(received(&callee).await, b"hello from afar");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_device_at_a_core_relay_on_no_list_is_reached() {
+    reached_without_a_list(|address| Addresses {
+        internal: vec![address],
+        public: Vec::new(),
+    })
+    .await;
+}
+
+/// The relay listens on all it has and names no address: the location server
+/// sees where it is.
+#[tokio::test]
+async fn a_core_relay_that_names_no_address_is_reached_where_it_is_seen() {
+    reached_without_a_list(|address| Addresses {
+        internal: vec![([0, 0, 0, 0], address.port()).into()],
+        public: Vec::new(),
+    })
+    .await;
+}
+
+/// Behind the first address nobody answers, as behind an internal one asked
+/// from outside: the next is tried.
+#[tokio::test]
+async fn a_core_relay_is_reached_at_the_address_that_answers() {
+    let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+    let nobody = silent.local_addr().unwrap();
+    reached_without_a_list(|address| Addresses {
+        internal: vec![nobody],
+        public: vec![address],
+    })
+    .await;
+}
+
+/// The last of as many addresses as a relay may give has its try too.
+#[tokio::test]
+async fn a_core_relay_is_reached_at_the_last_of_many_addresses() {
+    let silent = [(); 2 * moqt_location::MAX_ADDRESSES - 1]
+        .map(|()| std::net::UdpSocket::bind(loopback()).unwrap());
+    let nobody = silent.each_ref().map(|socket| socket.local_addr().unwrap());
+    let (internal, public) = nobody.split_at(moqt_location::MAX_ADDRESSES);
+    reached_without_a_list(|address| Addresses {
+        internal: internal.to_vec(),
+        public: [public, &[address]].concat(),
+    })
+    .await;
+}
+
+/// Many tracks wait for devices at a core relay that does not answer. Once
+/// the devices are at another one each is found there soon: the waits for
+/// the silent one do not add up.
+#[tokio::test]
+async fn devices_that_left_a_silent_core_relay_are_all_found_soon() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+        let nobody = silent.local_addr().unwrap();
+        let c1 = relay(&pki, Some(&locations), "c1");
+        let c2 = relay_at(&pki, Some(&locations), "c2", |_| Addresses {
+            internal: vec![nobody],
+            public: Vec::new(),
+        });
+        let c3 = relay(&pki, Some(&locations), "c3");
+        locator(&pki, &locations, &c1, &[]);
+        let callee = device(&pki, &c1, "xx/acme/site7/a").await;
+        let names: Vec<String> = (0..12).map(|n| format!("xx/acme/site7/b{n}")).collect();
+        let mut callers = Vec::new();
+        for name in &names {
+            callers.push(device(&pki, &c2, name).await);
+        }
+        until(|| locations.server.stats().devices == 1 + names.len() as u64).await;
+        let _held: Vec<_> = names
+            .iter()
+            .map(|name| wait_for_caller(&callee, name))
+            .collect();
+        until(|| c1.relay.stats().waiting == names.len() as u64).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (caller, name) in callers.iter_mut().zip(&names) {
+            *caller = device(&pki, &c3, name).await;
+        }
+        until(|| c3.relay.stats().waiting == names.len() as u64).await;
     })
     .await;
 }

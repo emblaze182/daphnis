@@ -127,6 +127,7 @@ fn found(connect_count: u64) -> Answer {
         local: None,
         connect_count,
         core: None,
+        addresses: Default::default(),
     }
 }
 

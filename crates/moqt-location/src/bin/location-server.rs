@@ -22,7 +22,7 @@
 //! `--network` is the network's name, required, the same for every
 //! program of one network: it ends every server's name, as in
 //! `ls1.location-server.relay-net`, and starts the lookup protocol's,
-//! `<network>-lookup-3`.
+//! `<network>-lookup-4`.
 //!
 //! `--self-signed FILE` makes a certificate for `localhost` at start and
 //! writes it to FILE in DER form, for relays to trust. `--cert` and
