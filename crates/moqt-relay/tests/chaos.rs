@@ -853,9 +853,9 @@ async fn network(cores_each: usize) -> Network {
 
 impl Network {
     /// Gives relay `index` its part: a core relay pushes to the location
-    /// server and finds devices through it, with no list of the others; a
-    /// local relay holds its links through its paths; l1 answers devices
-    /// that ask for a local relay.
+    /// server and finds devices and the others through it; a local relay
+    /// holds its links through its paths; l1 answers devices that ask for a
+    /// local relay.
     fn set_up(&self, index: usize) {
         let named = &self.relays[index];
         let relay = named.relay();
@@ -885,7 +885,7 @@ impl Network {
                         self.at.map(|at| at.lookups).to_vec(),
                         &ls1(),
                     ),
-                    peers: HashMap::new(),
+                    own: (self.cores_each > 1).then_some(named.address),
                     endpoint: client_of(&silent),
                     config: self.pki.server_client(ServerRole::CoreRelay, named.name),
                     // Unused: peers are reached by their own names.

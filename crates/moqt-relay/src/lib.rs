@@ -104,14 +104,14 @@
 //! - **Finding a device elsewhere:** a core relay with a
 //!   locator ([`Relay::set_locator`]) that holds a waiting subscription no
 //!   session here serves asks the location service where the track's
-//!   device is. Found at another core relay, it links to that relay (by
-//!   an address from its own list of peers, else by those the location
-//!   service gives) and subscribes there, waiting; found
-//!   here, it keeps waiting, as the track will come from below. A core
-//!   relay whose sessions watch tracks under a prefix asks every peer,
-//!   and every other core of its server, for the same, so a server that
-//!   listens hears devices wherever they are; a track that came from a
-//!   peer is offered to no other peer, as each asks every other itself.
+//!   device is. Found at another core relay, it links to that relay (at
+//!   the addresses the location service gives) and subscribes there,
+//!   waiting; found here, it keeps waiting, as the track will come from
+//!   below. A core relay whose sessions watch tracks under a prefix asks
+//!   every core relay the location servers name as of its region, and
+//!   every other core of its server, for the same, so a server that
+//!   listens hears the devices of the whole region; a track that came from
+//!   a peer is offered to no other peer, as each asks every other itself.
 //!   While a relay below goes from one core relay to another, both offer
 //!   its tracks, in either order: the one that came first is taken from,
 //!   and the other stands by until that one ends.
@@ -1789,11 +1789,10 @@ impl State {
 /// service, and the other core relays by name.
 pub struct Locator {
     pub lookups: moqt_location::lookup::LookupClient,
-    /// Other core relays' addresses, by the names the location service
-    /// gives: tried before those it gives with the name. What sessions here
-    /// watch under a prefix is asked of these relays too, beside those the
-    /// location servers name as of this region.
-    pub peers: HashMap<String, SocketAddr>,
+    /// Where this relay reaches itself, if it runs a relay per core: each
+    /// core is a peer of the others. Tried before the addresses the
+    /// location servers have of it.
+    pub own: Option<SocketAddr>,
     /// The endpoint and configuration links to peers are made with: one of
     /// IPv6 reaches IPv4 addresses too, not the other way round.
     pub endpoint: quinn::Endpoint,
@@ -5082,7 +5081,8 @@ impl Hub {
         if in_vain.is_some_and(|at| at >= asked) {
             return None;
         }
-        let mut addresses: Vec<SocketAddr> = locator.peers.get(name).copied().into_iter().collect();
+        let itself = locator.own.filter(|_| own.as_deref() == Some(name));
+        let mut addresses: Vec<SocketAddr> = itself.into_iter().collect();
         {
             // With a device found there, then in the lists of the region.
             let (servers, region) = (self.servers.borrow(), self.region.borrow());
@@ -5199,38 +5199,27 @@ impl Hub {
         }
     }
 
-    /// Asks every core relay of this region, those given by hand, and every
-    /// other core of this server for what the watches here want. One asked
-    /// on some of its cores already is asked again as a whole: the search
-    /// for another core ends where no location server names the relay for a
-    /// while.
+    /// Asks every core relay of this region and every other core of this
+    /// server for what the watches here want. One asked on some of its cores
+    /// already is asked again as a whole: the search for another core ends
+    /// where no location server names the relay for a while.
     fn repeat_to_peers(self: &Rc<Self>) {
-        let Some(locator) = self.locator.borrow().clone() else {
-            return;
-        };
-        if !self.repeating.get() {
+        if self.locator.borrow().is_none() || !self.repeating.get() {
             return;
         }
         let own = self.locations.as_ref().map(|locations| &locations.name);
-        let mut names: HashSet<String> = locator.peers.keys().cloned().collect();
-        let region = self.region.borrow();
-        names.extend(region.values().flatten().map(|(name, _)| name.clone()));
-        for name in names {
-            if own != Some(&name) {
+        for (name, _) in self.region.borrow().values().flatten() {
+            if own != Some(name) {
                 // Over the link there is, if any: it tells on which cores.
-                self.repeat_to(&name, None);
-                continue;
+                self.repeat_to(name, None);
             }
-            // This server: its other cores, if it runs a relay per core.
-            let cores = self.register.borrow();
-            let Some(register) = cores.as_ref() else {
-                continue;
-            };
+        }
+        if let (Some(own), Some(register)) = (own, self.register.borrow().as_ref()) {
             let others = (0..register.cores())
                 .filter_map(|core| u8::try_from(core).ok())
                 .filter(|core| *core != register.core());
             for core in others {
-                self.repeat_to(&name, Some(core));
+                self.repeat_to(own, Some(core));
             }
         }
     }
@@ -5255,15 +5244,13 @@ impl Hub {
         }));
     }
 
-    /// Whether a core relay is one to ask for what is watched here.
-    fn is_to_ask(&self, locator: &Locator, name: &str) -> bool {
-        locator.peers.contains_key(name)
-            || self
-                .region
-                .borrow()
-                .values()
-                .flatten()
-                .any(|(relay, _)| relay == name)
+    /// Whether a location server names a core relay as of this region.
+    fn is_in_region(&self, name: &str) -> bool {
+        self.region
+            .borrow()
+            .values()
+            .flatten()
+            .any(|(relay, _)| relay == name)
     }
 
     /// A relay elsewhere could not send us a PUBLISH for a track: the
@@ -5336,7 +5323,7 @@ async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
             .map(|locations| locations.name.clone());
         let here = own.as_deref() == Some(name);
         let Some((_, session)) = hub.peer(&locator, name, core, own).await else {
-            if hub.stopped() || !hub.is_to_ask(&locator, name) {
+            if hub.stopped() || !(here || hub.is_in_region(name)) {
                 return;
             }
             tokio::time::sleep(wait).await;
@@ -9133,7 +9120,7 @@ mod tests {
                 );
                 relay.set_locator(Locator {
                     lookups,
-                    peers: HashMap::new(),
+                    own: None,
                     endpoint,
                     config,
                     server_name: "localhost".to_string(),

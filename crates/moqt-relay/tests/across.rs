@@ -13,7 +13,6 @@ use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -161,21 +160,17 @@ async fn link(pki: &Pki, below: &Named, above: &Named) {
     until(|| below.relay.upstream_connected()).await;
 }
 
-/// Lets a core relay find devices elsewhere, with the others as peers.
-fn locator(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named)]) {
+/// Lets a core relay find devices elsewhere.
+fn locator(pki: &Pki, locations: &Locations, core: &Named) {
     let lookups = LookupClient::new(
         Endpoint::client(loopback()).unwrap(),
         lookup::client_config(pki.roots()).unwrap(),
         vec![locations.lookups],
         "localhost",
     );
-    let peers: HashMap<String, SocketAddr> = peers
-        .iter()
-        .map(|(name, relay)| (name.to_string(), relay.address))
-        .collect();
     core.relay.set_locator(Locator {
         lookups,
-        peers,
+        own: None,
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
         server_name: "localhost".to_string(),
@@ -239,7 +234,7 @@ async fn received(session: &Session) -> Vec<u8> {
 }
 
 /// The network: a location server; core relays c1 and c2, each finding
-/// devices and knowing the other; l2 and l4 below c1, l3 below c2.
+/// devices; l2 and l4 below c1, l3 below c2.
 struct Network {
     pki: Pki,
     locations: Locations,
@@ -256,8 +251,8 @@ async fn network() -> Network {
     // Only the core relays connect to the location server.
     let c1 = relay(&pki, Some(&locations), "c1");
     let c2 = relay(&pki, Some(&locations), "c2");
-    locator(&pki, &locations, &c1, &[("c2", &c2)]);
-    locator(&pki, &locations, &c2, &[("c1", &c1)]);
+    locator(&pki, &locations, &c1);
+    locator(&pki, &locations, &c2);
     let l2 = relay(&pki, None, "l2");
     let l3 = relay(&pki, None, "l3");
     let l4 = relay(&pki, None, "l4");
@@ -334,17 +329,16 @@ async fn a_device_under_another_core_relay_is_found_and_reached() {
     .await;
 }
 
-/// No core relay has another on a list of its own: the location service
-/// says where the device is and how its core relay is reached. `says` is
-/// what the caller's relay tells it of its address.
-async fn reached_without_a_list(says: impl Fn(SocketAddr) -> Addresses) {
+/// The location service says where the device is and how its core relay is
+/// reached. `says` is what the caller's relay tells it of its address.
+async fn reached_where_it_says(says: impl Fn(SocketAddr) -> Addresses) {
     run(async {
         let pki = Pki::new();
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay_at(&pki, Some(&locations), "c2", says);
-        locator(&pki, &locations, &c1, &[]);
-        locator(&pki, &locations, &c2, &[]);
+        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c2);
         let caller_name = "xx/acme/site7/b";
         let caller = device(&pki, &c2, caller_name).await;
         let callee = device(&pki, &c1, "xx/acme/site7/a").await;
@@ -361,8 +355,8 @@ async fn reached_without_a_list(says: impl Fn(SocketAddr) -> Addresses) {
 }
 
 #[tokio::test]
-async fn a_device_at_a_core_relay_on_no_list_is_reached() {
-    reached_without_a_list(|address| Addresses {
+async fn a_core_relay_is_reached_at_its_address() {
+    reached_where_it_says(|address| Addresses {
         internal: vec![address],
         public: Vec::new(),
     })
@@ -373,7 +367,7 @@ async fn a_device_at_a_core_relay_on_no_list_is_reached() {
 /// sees where it is.
 #[tokio::test]
 async fn a_core_relay_that_names_no_address_is_reached_where_it_is_seen() {
-    reached_without_a_list(|address| Addresses {
+    reached_where_it_says(|address| Addresses {
         internal: vec![([0, 0, 0, 0], address.port()).into()],
         public: Vec::new(),
     })
@@ -386,7 +380,7 @@ async fn a_core_relay_that_names_no_address_is_reached_where_it_is_seen() {
 async fn a_core_relay_is_reached_at_the_address_that_answers() {
     let silent = std::net::UdpSocket::bind(loopback()).unwrap();
     let nobody = silent.local_addr().unwrap();
-    reached_without_a_list(|address| Addresses {
+    reached_where_it_says(|address| Addresses {
         internal: vec![nobody],
         public: vec![address],
     })
@@ -400,7 +394,7 @@ async fn a_core_relay_is_reached_at_the_last_of_many_addresses() {
         .map(|()| std::net::UdpSocket::bind(loopback()).unwrap());
     let nobody = silent.each_ref().map(|socket| socket.local_addr().unwrap());
     let (internal, public) = nobody.split_at(moqt_location::MAX_ADDRESSES);
-    reached_without_a_list(|address| Addresses {
+    reached_where_it_says(|address| Addresses {
         internal: internal.to_vec(),
         public: [public, &[address]].concat(),
     })
@@ -423,7 +417,7 @@ async fn devices_that_left_a_silent_core_relay_are_all_found_soon() {
             public: Vec::new(),
         });
         let c3 = relay(&pki, Some(&locations), "c3");
-        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c1);
         let callee = device(&pki, &c1, "xx/acme/site7/a").await;
         let names: Vec<String> = (0..12).map(|n| format!("xx/acme/site7/b{n}")).collect();
         let mut callers = Vec::new();
@@ -801,15 +795,15 @@ async fn a_silent_peer_holds_up_nothing_else() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay(&pki, Some(&locations), "c2");
-        let c9 = relay(&pki, Some(&locations), "c9");
-        // c1 knows c9 at an address where nobody answers, as a core relay
-        // that died without a word.
+        // Nobody answers where c9 is said to be, as at a core relay that
+        // died without a word.
         let silent = std::net::UdpSocket::bind(loopback()).unwrap();
-        let dark = Named {
-            relay: Relay::new(),
-            address: silent.local_addr().unwrap(),
-        };
-        locator(&pki, &locations, &c1, &[("c2", &c2), ("c9", &dark)]);
+        let nobody = silent.local_addr().unwrap();
+        let c9 = relay_at(&pki, Some(&locations), "c9", |_| Addresses {
+            internal: vec![nobody],
+            public: Vec::new(),
+        });
+        locator(&pki, &locations, &c1);
         let (far, near) = ("xx/acme/site9/x", "xx/acme/site2/y");
         let _far = device(&pki, &c9, far).await;
         let _near = device(&pki, &c2, near).await;

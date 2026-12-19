@@ -437,6 +437,21 @@ fn the_relay_starts_only_with_a_network_name() {
     assert!(said.contains("--network NAME is needed"), "{said}");
 }
 
+/// The location servers say which core relays there are, and where: no
+/// start takes a list of them.
+#[test]
+fn the_relay_takes_no_list_of_core_relays() {
+    let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--name", "c1"])
+        .args(["--peer", "c2=127.0.0.1:9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("unknown option --peer"), "{said}");
+}
+
 /// The certificate the relay showed on a connection.
 fn shown(connection: &quinn::Connection) -> CertificateDer<'static> {
     let chain = connection.peer_identity().unwrap();
@@ -1550,13 +1565,18 @@ async fn heard(device: &Session, name: &str, alias: u64, watcher: &Session) {
 
 #[tokio::test]
 async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
-    // The other cores are asked as peers are.
+    // The other cores are asked as peers are, but where the relay reaches
+    // itself: nobody answers here where others are told to reach it.
     run(async {
         let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
+        let silent = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let nobody = silent.local_addr().unwrap().to_string();
         let program = start(&[
             "--cores",
             "3",
+            "--internal",
+            &nobody,
             "--location-server",
             &locations.pushes,
             "--location-trust",

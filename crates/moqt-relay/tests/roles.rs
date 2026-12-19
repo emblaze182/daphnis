@@ -23,7 +23,6 @@ use moqt_relay::rules::{RelayScopes, Rules};
 use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::RootCertStore;
 use quinn::{ClientConfig, Endpoint};
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -187,7 +186,7 @@ fn locate(pki: &Pki, locations: &Locations, core: &Named, reached_at: Addresses)
     );
     core.relay.set_locator(Locator {
         lookups,
-        peers: HashMap::new(),
+        own: None,
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(&core.leaf),
         server_name: "localhost".to_string(),

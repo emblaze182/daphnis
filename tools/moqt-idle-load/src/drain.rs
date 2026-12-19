@@ -38,9 +38,9 @@
 //! gap, by leg and by second.
 //!
 //! A run: the hosts start the location server, then A and B, each a core
-//! relay of `--cores` that finds devices through the location server, knows
-//! the other as its peer and drains into it (`--pace`, `--within`). The
-//! loads connect `--devices` devices between them, `--rate` a second each.
+//! relay of `--cores` that finds devices through the location server and
+//! drains into the other (`--pace`, `--within`). The loads connect
+//! `--devices` devices between them, `--rate` a second each.
 //! Then each step of `--calls`: its calls start at A, run `--steady`
 //! seconds, A drains, and once it has ended they run on at B for
 //! `--after` seconds. Before every step but the first, A is started
@@ -1817,10 +1817,6 @@ pub async fn conductor(plan: DrainPlan, rule: Rule) -> Result<(), Failure> {
             format!(
                 "--lookup {} --lookup-trust {{dir}}/issuer.der --lookup-name {}",
                 plan.lookup, location_name
-            ),
-            format!(
-                "--peer {}={} --peer-trust {{dir}}/issuer.der",
-                relay_names[other], plan.relays[other]
             ),
             format!(
                 "--drain-to moqt://{}?n={} --drain-pace {} --drain-within {}",

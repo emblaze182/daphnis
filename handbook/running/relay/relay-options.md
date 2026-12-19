@@ -277,8 +277,7 @@ there.
 | `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, IPv4 or IPv6, tried in order. A subscription nobody here serves is looked up there, and so is the device a track is published to (into its namespace), which the track then follows. Needs `--name` |
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
 | `--lookup-name NAME` | `localhost` | The name in their certificates, one for all of them |
-| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. Not needed for core relays the location servers know: they say where each is reached. An address given here is tried first, and what this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there too, also of a relay of another region |
-| `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
+| `--peer-trust FILE` | `--lookup-trust` | The certificate of the other core relays, or its issuer, DER. Which they are and where, the location servers say |
 
 ## Links up
 

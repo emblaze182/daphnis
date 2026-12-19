@@ -1,8 +1,8 @@
 //! Following a device that moves, over real QUIC on
 //! loopback: a location server; core relays c1, c2 and c3, each finding
-//! devices through it and knowing the others; l2 and l4 below c1, l3
-//! below c2. A callee at l2 waits for, or hears, a caller that moves:
-//! between core relays, below the callee's own, or with its relay.
+//! devices and the others through it; l2 and l4 below c1, l3 below c2. A
+//! callee at l2 waits for, or hears, a caller that moves: between core
+//! relays, below the callee's own, or with its relay.
 
 use moqt::session::Role;
 use moqt::{
@@ -166,20 +166,16 @@ async fn link(pki: &Pki, below: &Named, above: &Named) {
     until(|| below.relay.upstream_connected()).await;
 }
 
-fn locator(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named)]) {
+fn locator(pki: &Pki, locations: &Locations, core: &Named) {
     let lookups = LookupClient::new(
         Endpoint::client(loopback()).unwrap(),
         lookup::client_config(pki.roots()).unwrap(),
         vec![locations.lookups],
         "localhost",
     );
-    let peers: HashMap<String, SocketAddr> = peers
-        .iter()
-        .map(|(name, relay)| (name.to_string(), relay.address))
-        .collect();
     core.relay.set_locator(Locator {
         lookups,
-        peers,
+        own: None,
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
         server_name: "localhost".to_string(),
@@ -280,9 +276,9 @@ async fn network_where_c3_pushes(pushes: bool) -> Network {
     let c1 = relay(&pki, Some(&locations), "c1");
     let c2 = relay(&pki, Some(&locations), "c2");
     let c3 = relay(&pki, pushes.then_some(&locations), "c3");
-    locator(&pki, &locations, &c1, &[("c2", &c2), ("c3", &c3)]);
-    locator(&pki, &locations, &c2, &[("c1", &c1), ("c3", &c3)]);
-    locator(&pki, &locations, &c3, &[("c1", &c1), ("c2", &c2)]);
+    locator(&pki, &locations, &c1);
+    locator(&pki, &locations, &c2);
+    locator(&pki, &locations, &c3);
     let l2 = relay(&pki, None, "l2");
     let l3 = relay(&pki, None, "l3");
     let l4 = relay(&pki, None, "l4");
@@ -1008,7 +1004,7 @@ async fn a_watch_is_still_heard_above_after_an_equal_one_ends() {
 async fn a_peer_that_is_down_when_a_watch_starts_is_asked_once_it_is_up() {
     run(async {
         let net = network().await;
-        // c1 knows c4's address before c4 serves there.
+        // c1 is told of c4 before c4 serves there.
         let free = std::net::UdpSocket::bind(loopback()).unwrap();
         let address = free.local_addr().unwrap();
         drop(free);
@@ -1016,8 +1012,7 @@ async fn a_peer_that_is_down_when_a_watch_starts_is_asked_once_it_is_up() {
             relay: Relay::with_locations(Limits::default(), "c4"),
             address,
         };
-        let peers = [("c2", &net.c2), ("c3", &net.c3), ("c4", &c4)];
-        locator(&net.pki, &net.locations, &net.c1, &peers);
+        push(&net.pki, &net.locations, &c4);
         let watcher = server(&net.pki, &net.c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1033,8 +1028,8 @@ async fn a_peer_that_is_down_when_a_watch_starts_is_asked_once_it_is_up() {
     .await;
 }
 
-/// No core relay is given a list here: the location server says which there
-/// are in the region, also of one that starts once the watch is there.
+/// The location server says which core relays there are in the region, also
+/// of one that starts once the watch is there.
 #[tokio::test]
 async fn a_watch_hears_every_core_relay_of_the_region() {
     run(async {
@@ -1042,7 +1037,7 @@ async fn a_watch_hears_every_core_relay_of_the_region() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c1);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1317,7 +1312,7 @@ async fn a_watch_goes_on_without_a_location_server() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c1);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1357,7 +1352,7 @@ async fn a_core_relay_that_is_gone_is_asked_no_more() {
         let locations = location_server(&pki);
         let silent = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
         let c1 = relay(&pki, Some(&locations), "c1");
-        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c1);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1644,8 +1639,8 @@ async fn a_track_kept_for_a_device_that_does_not_come_back_goes_after_the_hold()
         };
         let c1 = relay_with(&pki, Some(&locations), "c1", limits);
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1, &[("c2", &c2)]);
-        locator(&pki, &locations, &c2, &[("c1", &c1)]);
+        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c2);
         let target = device(&pki, &c2, TARGET, moqt_location::next_connect_count(0)).await;
         until(|| locations.server.locate(TARGET.as_bytes()).is_some()).await;
         let held = waiting_for(&target, TARGET, b"in");
@@ -2844,15 +2839,18 @@ fn take_every_track(session: &Session) {
 async fn call_across(listener: bool) -> CallAcross {
     let pki = Pki::new();
     let locations = location_server(&pki);
-    let c1 = relay(&pki, Some(&locations), "c1");
-    let c2 = relay(&pki, Some(&locations), "c2");
+    let c1 = relay(&pki, None, "c1");
+    let c2 = relay(&pki, None, "c2");
     let (to_c1, to_c2) = (path(c1.address), path(c2.address));
     let config = client_config(
         pki.roots(),
         transport(64, 64, LINK_IDLE, Some(Duration::from_millis(50))).unwrap(),
     )
     .unwrap();
-    for (core, peer, address) in [(&c1, "c2", to_c2.address), (&c2, "c1", to_c1.address)] {
+    for (core, through) in [(&c1, &to_c1), (&c2, &to_c2)] {
+        // Each is reached through its path.
+        let (relay, address) = (core.relay.clone(), through.address);
+        push(&pki, &locations, &Named { relay, address });
         core.relay.set_locator(Locator {
             lookups: LookupClient::new(
                 Endpoint::client(loopback()).unwrap(),
@@ -2860,7 +2858,7 @@ async fn call_across(listener: bool) -> CallAcross {
                 vec![locations.lookups],
                 "localhost",
             ),
-            peers: HashMap::from([(peer.to_string(), address)]),
+            own: None,
             endpoint: Endpoint::client(loopback()).unwrap(),
             config: config.clone(),
             server_name: "localhost".to_string(),

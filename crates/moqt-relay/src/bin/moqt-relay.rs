@@ -27,7 +27,7 @@
 //!                    [--cut-off-after SECONDS] [--steady-for SECONDS]]
 //!                   [--lookup ADDRESS[,ADDRESS] --lookup-trust FILE
 //!                    [--lookup-name NAME]
-//!                    [--peer NAME=ADDRESS ...] [--peer-trust FILE]]
+//!                    [--peer-trust FILE]]
 //!                   [--discovery IPV4-ADDRESS|%INDEX ...
 //!                    [--discovery-port PORT] [--discovery-group GROUP ...]]
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
@@ -290,14 +290,13 @@
 //! a waiting subscription nobody here serves is looked up at the
 //! location servers' lookup addresses (tried in order), and a device found
 //! at another core relay is subscribed to there, over a link to that relay
-//! at the addresses the location servers give with its name. One given by
-//! hand, `--peer NAME=ADDRESS` (repeated for each), is tried before those.
-//! What sessions here watch under a prefix is asked of every core relay the
-//! location servers name as of this region, and of those given by hand. It
-//! needs `--name`. `--lookup-trust` and `--peer-trust` are the certificates
-//! (or issuers) of the location servers and of the peers, in DER form;
-//! `--peer-trust` defaults to `--lookup-trust`. `--lookup-name` is the
-//! name in the location servers' certificates (`localhost` by default).
+//! at the addresses the location servers give with its name. What sessions
+//! here watch under a prefix is asked of every core relay the location
+//! servers name as of this region. It needs `--name`. `--lookup-trust` and
+//! `--peer-trust` are the certificates (or issuers) of the location servers
+//! and of the peers, in DER form; `--peer-trust` defaults to
+//! `--lookup-trust`. `--lookup-name` is the name in the location servers'
+//! certificates (`localhost` by default).
 //!
 //! A core relay tells its location servers where others reach it, and they
 //! say so with each of its devices: from within its region at
@@ -331,11 +330,10 @@
 //! `--upstream-name` the relay above's, such as `c1.core-relay.relay-net`;
 //! `--location-server-name` and `--lookup-name` the location servers', such
 //! as `ls1.location-server.relay-net`; peers by `NAME.core-relay.<network>`
-//! from `--peer`. A relay that connects to a server whose certificate
-//! names another role or name closes the connection. Reconnects are resumed
-//! with TLS tickets. `--count-ahead` is how far ahead of
-//! the relay's clock a device's connect count may be, 600 s by
-//! default.
+//! with the name the location servers give. A relay that connects to a server
+//! whose certificate names another role or name closes the connection.
+//! Reconnects are resumed with TLS tickets. `--count-ahead` is how far ahead
+//! of the relay's clock a device's connect count may be, 600 s by default.
 //!
 //! `--key-exchange` is what the relay takes in the handshake:
 //! `hybrid-or-p256` (the default) takes the post-quantum hybrid of
@@ -445,7 +443,6 @@ fn main() -> Result<(), Failure> {
     let mut lookup_servers: Vec<SocketAddr> = Vec::new();
     let mut lookup_trust = None;
     let mut lookup_name = "localhost".to_string();
-    let mut peers: std::collections::HashMap<String, SocketAddr> = Default::default();
     let mut peer_trust = None;
     let mut discovery = moqt_relay::discovery::Discovery::on(Vec::new());
     let mut drain_to: Option<Vec<u8>> = None;
@@ -543,10 +540,6 @@ fn main() -> Result<(), Failure> {
             }
             "--lookup-trust" => lookup_trust = Some(value.clone()),
             "--lookup-name" => lookup_name = value.clone(),
-            "--peer" => {
-                let (peer, address) = value.split_once('=').ok_or("--peer takes NAME=ADDRESS")?;
-                peers.insert(peer.to_string(), address.parse()?);
-            }
             "--peer-trust" => peer_trust = Some(value.clone()),
             "--rules-reload" => rules_reload = value.parse()?,
             "--location-server-name" => location_server_name = value.clone(),
@@ -1092,7 +1085,7 @@ fn main() -> Result<(), Failure> {
                 peer_config,
                 lookup_servers,
                 lookup_name,
-                peers,
+                own: None,
             }),
             scopes_file,
             rules_file,
@@ -1259,7 +1252,7 @@ fn main() -> Result<(), Failure> {
             endpoints.push(linking.clone());
             relay.set_locator(Locator {
                 lookups,
-                peers,
+                own: None,
                 endpoint: linking,
                 config: peer_config,
                 server_name: "localhost".to_string(),
@@ -1502,15 +1495,16 @@ fn directors_endpoint(
     }
 }
 
-/// How a core finds devices elsewhere, and the peers it links to,
-/// this relay among them.
+/// How a core finds devices elsewhere, the other cores of this relay
+/// among them.
 #[derive(Clone)]
 struct Locating {
     lookup_config: quinn::ClientConfig,
     peer_config: quinn::ClientConfig,
     lookup_servers: Vec<SocketAddr>,
     lookup_name: String,
-    peers: std::collections::HashMap<String, SocketAddr>,
+    /// Where this relay reaches itself: `run_cores` finds it out.
+    own: Option<SocketAddr>,
 }
 
 /// What the main thread tells the cores, the latest order counting.
@@ -1597,8 +1591,8 @@ fn run_cores(
         });
     }
     // A device on another core of this relay is reached as at a peer.
-    if let (Some(locating), Some(name)) = (&mut start.locating, &start.name) {
-        locating.peers.insert(name.clone(), own);
+    if let Some(locating) = &mut start.locating {
+        locating.own = Some(own);
     }
     // A core relay renews through itself: the request lands on any
     // core, and the issuer service watches them all.
@@ -1952,7 +1946,7 @@ fn run_core(
             endpoints.push(linking.clone());
             relay.set_locator(Locator {
                 lookups,
-                peers: locating.peers,
+                own: locating.own,
                 endpoint: linking,
                 config: locating.peer_config,
                 server_name: "localhost".to_string(),

@@ -8,13 +8,12 @@
 use moqt::session::Role;
 use moqt::{Namespace, Parameters};
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::{device_options, LocationServer};
+use moqt_location::{device_options, Addresses, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
 use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -130,7 +129,10 @@ fn relay(pki: &Pki, locations: Option<&Locations>, name: &str) -> Named {
             pki.client(),
             &[locations.pushed],
             "localhost",
-            Default::default(),
+            Addresses {
+                internal: vec![address],
+                public: Vec::new(),
+            },
         );
     }
     Named { relay, address }
@@ -149,21 +151,17 @@ async fn link(pki: &Pki, below: &Named, above: &Named) {
     until(|| below.relay.upstream_connected()).await;
 }
 
-/// Lets a core relay find devices elsewhere, with the others as peers.
-fn locator(pki: &Pki, locations: &Locations, core: &Named, peers: &[(&str, &Named)]) {
+/// Lets a core relay find devices elsewhere.
+fn locator(pki: &Pki, locations: &Locations, core: &Named) {
     let lookups = LookupClient::new(
         Endpoint::client(loopback()).unwrap(),
         lookup::client_config(pki.roots()).unwrap(),
         vec![locations.lookups],
         "localhost",
     );
-    let peers: HashMap<String, SocketAddr> = peers
-        .iter()
-        .map(|(name, relay)| (name.to_string(), relay.address))
-        .collect();
     core.relay.set_locator(Locator {
         lookups,
-        peers,
+        own: None,
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
         server_name: "localhost".to_string(),
@@ -215,8 +213,8 @@ async fn network() -> Network {
     // Only the core relays connect to the location server.
     let c1 = relay(&pki, Some(&locations), "c1");
     let c2 = relay(&pki, Some(&locations), "c2");
-    locator(&pki, &locations, &c1, &[("c2", &c2)]);
-    locator(&pki, &locations, &c2, &[("c1", &c1)]);
+    locator(&pki, &locations, &c1);
+    locator(&pki, &locations, &c2);
     let l2 = relay(&pki, None, "l2");
     let l3 = relay(&pki, None, "l3");
     let l4 = relay(&pki, None, "l4");
