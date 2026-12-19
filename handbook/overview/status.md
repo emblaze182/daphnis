@@ -63,8 +63,8 @@ before the latest changes to the memory a connection takes.
 - **One stall not explained.** In one of the AWS runs of 10 minutes, with
   150,000 devices and 300 calls on one core, about 2 s passed in which 50,353
   datagrams were dropped.
-- **Two faults of the chaos test** stay open (see
-  [Quality](quality.md#chaos-over-the-whole-network)).
+- **One fault of the chaos test** stays open: a stopped relay's port still taken
+  (see [Quality](quality.md#chaos-over-the-whole-network)).
 
 ## Not measured
 

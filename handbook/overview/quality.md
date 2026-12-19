@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **619 saved tests** run on every change (`./run test`); 28 more are run by
+- **623 saved tests** run on every change (`./run test`); 28 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 619 run over real QUIC on
+  which needs a network of its own. Most of the 623 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.
@@ -47,19 +47,21 @@ changes; the last one (2026-12-18) settled 60 of 60, each long run with 17 to
 full batch before it (2026-12-02) settled 60 of 60 as well; those between were
 of 30 short and 4 to 10 long runs. The last smaller one (2026-12-19), 42 short
 and 18 long with the third location server, settled 60 of 60; of 36 short and
-6 long after that, one short run showed the first fault below. A failing run prints its seed, which replays
-the same faults in the same order (`CHAOS_SEED`); the timing between them still
-differs from run to run.
+6 long after that, one short run showed the fault told next. A failing run
+prints its seed, which replays the same faults in the same order
+(`CHAOS_SEED`); the timing between them still differs from run to run.
 
-Two faults stay open:
+One fault it found took long to understand. **Voice heard twice:** three long
+runs in November and December 2026 ended with 2 to 8 packets of the call heard
+twice, and replaying their seeds settled every time. On 19 December a short run
+showed it, and its seed brought it back in 28 of 102 replays. When a track
+moves to another link and packets overtake each other there, as when a slow
+path becomes fast, a few came over both links and both were passed on. Since
+the repair that seed settles 72 times of 72
+(`a_new_uplink_out_of_order_passes_each_object_once`).
 
-- **Voice heard twice.** Three long runs, the last two in early December 2026,
-  ended with 2 to 8 packets of the call heard twice. A likely cause was found
-  and fixed after the first; as it came back, that was not all of it.
-  Replaying the last two seeds, six times each, settled every time, and the
-  batch of 18 December did not show it. On 19 December a short run did, with 2
-  packets, and its seed brings it back in about one replay of three (21 of
-  72): the cause can now be looked for.
+One fault stays open:
+
 - **A stopped relay's port still taken** after the 10 s the test allows, on a
   heavily loaded machine. The likely cause, not proven, is the QUIC library
   holding the port until the closed connections have drained. Only the test

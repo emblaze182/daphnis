@@ -1042,20 +1042,33 @@ enum Left {
 struct Retired {
     uplink: (u64, u64),
     from: Option<Location>,
-    /// The largest location passed on when the track switched: the new
-    /// uplink skips up to it, as the old one brought it already.
+    /// The largest location passed on when the track switched, or brought
+    /// by this uplink since: the new one skips up to it.
     seen: Option<Location>,
+    /// It has ended, and brings nothing more.
+    ended: bool,
 }
 
 impl Track {
     /// What to do with an object on `uplink` at `at`: false to drop it as
-    /// one the track's new uplink brings. The first object on the incoming
-    /// uplink switches the track over to it first, in `Tracks::take`.
-    fn take(&self, uplink: (u64, u64), at: Location) -> bool {
-        match &self.retired {
-            Some(retired) if retired.uplink == uplink => retired.from.is_none_or(|from| at < from),
+    /// one the track's other uplink brings. The first object on the incoming
+    /// uplink switches the track over to it first, in `Tracks::take`: from
+    /// there on the new uplink brings the track, up to there the old one.
+    /// The new one may bring earlier objects after its first, where packets
+    /// overtake each other: they are taken only if the old one has ended,
+    /// and did not bring them or later ones.
+    fn take(&mut self, uplink: (u64, u64), at: Location) -> bool {
+        match &mut self.retired {
+            Some(retired) if retired.uplink == uplink => {
+                let taken = retired.from.is_none_or(|from| at < from);
+                if taken {
+                    retired.seen = retired.seen.max(Some(at));
+                }
+                taken
+            }
             Some(retired) if self.uplink == Some(uplink) => {
                 retired.seen.is_none_or(|seen| at > seen)
+                    && (retired.ended || retired.from.is_none_or(|from| at >= from))
             }
             _ => true,
         }
@@ -1072,6 +1085,7 @@ impl Track {
                 uplink,
                 from,
                 seen: self.largest,
+                ended: self.left.is_some(),
             });
         }
         self.source = Some(incoming.0);
@@ -1486,7 +1500,6 @@ impl Tracks {
         if let Some(retired) = &mut track.retired {
             if retired.from.is_none() && track.uplink == Some(uplink) {
                 retired.from = Some(at);
-                retired.seen = track.largest;
             }
         }
         Some((track.take(uplink, at), track))
@@ -3379,6 +3392,10 @@ impl Hub {
                 return;
             };
             if track.uplink != Some(uplink) {
+                // The one it left: what it did not bring, the new one may.
+                if let Some(retired) = &mut track.retired {
+                    retired.ended |= retired.uplink == uplink;
+                }
                 return;
             }
             let moves = track.moving.is_some() || track.incoming.is_some();
@@ -8446,6 +8463,119 @@ mod tests {
             .collect();
         assert!(twice.is_empty(), "passed twice: {twice:?}");
         assert_eq!(passed.len(), 35, "lost: {passed:?}");
+    }
+
+    /// What a track passes on, in order, of what its uplinks bring: groups
+    /// 0 to 18 on the old one, then `brought`, the first on the new one
+    /// switching the track over. An uplink that brings none ends.
+    fn passed_on_a_move(brought: &[((u64, u64), Option<u64>)]) -> Vec<u64> {
+        let relay = Relay::new();
+        let hub = &relay.hub;
+        let name = (
+            Namespace::new(["xx", "acme", "call", "b"]),
+            b"talk".to_vec(),
+        );
+        let id = {
+            let mut state = hub.state.borrow_mut();
+            let id = state.add_track(name, Status::Pending);
+            let mut track = state.tracks.get_mut(&id).unwrap();
+            track.uplink = Some(OLD);
+            track.source = Some(OLD.0);
+            track.incoming = Some(NEW);
+            track.moving = Some(Rc::new(Notify::new()));
+            id
+        };
+        let mut passed = Vec::new();
+        let before = (0..=18).map(|group| (OLD, Some(group)));
+        for (uplink, group) in before.chain(brought.iter().copied()) {
+            let Some(group) = group else {
+                hub.source_ended(id, uplink, true);
+                continue;
+            };
+            let at = Location { group, object: 0 };
+            let mut state = hub.state.borrow_mut();
+            let (taken, track) = state.tracks.take(id, uplink, at).unwrap();
+            if taken {
+                track.largest = track.largest.max(Some(at));
+                passed.push(group);
+            }
+        }
+        passed
+    }
+
+    const OLD: (u64, u64) = (1, 7);
+    const NEW: (u64, u64) = (2, 9);
+
+    /// On a path that has just become faster, packets overtake each other:
+    /// the new uplink brings objects from before its first one after it.
+    /// The old one brings them too, and each is passed on once.
+    #[test]
+    fn a_new_uplink_out_of_order_passes_each_object_once() {
+        let brought = [
+            (NEW, 26),
+            (NEW, 27),
+            (OLD, 19),
+            (OLD, 20),
+            (OLD, 21),
+            (OLD, 22),
+            (OLD, 23),
+            (NEW, 24),
+            (OLD, 24),
+            (OLD, 25),
+            (NEW, 25),
+            (OLD, 26),
+            (NEW, 28),
+            (OLD, 27),
+            (NEW, 29),
+        ];
+        let mut passed = passed_on_a_move(&brought.map(|(uplink, group)| (uplink, Some(group))));
+        passed.sort_unstable();
+        assert_eq!(passed, (0..30).collect::<Vec<u64>>());
+    }
+
+    /// The same when the old uplink ends, before the new one brings anything
+    /// or after: from then on nobody else brings those objects, and they are
+    /// passed on.
+    #[test]
+    fn a_new_uplink_out_of_order_loses_nothing_once_the_old_one_ended() {
+        let new = |group| (NEW, Some(group));
+        let before = [(OLD, None), new(26), new(24), new(18), new(25), new(27)];
+        assert_eq!(passed_on_a_move(&before)[19..], [26, 24, 25, 27]);
+        let after = [new(26), (OLD, None), new(24), new(18), new(25), new(27)];
+        assert_eq!(passed_on_a_move(&after)[19..], [26, 24, 25, 27]);
+    }
+
+    /// What the old uplink had brought before it ended is not passed on
+    /// again when the new one brings it late.
+    #[test]
+    fn a_new_uplink_out_of_order_repeats_nothing_once_the_old_one_ended() {
+        let new = |group| (NEW, Some(group));
+        let old = |group| (OLD, Some(group));
+        let brought = [new(26), old(19), old(24), (OLD, None), new(24), new(25)];
+        assert_eq!(passed_on_a_move(&brought)[19..], [26, 19, 24, 25]);
+    }
+
+    /// A track that carried nothing switched before its new uplink brought
+    /// anything. A group the old one began since, of which no object came
+    /// yet, is not begun again by the new one.
+    #[test]
+    fn after_a_quiet_switch_a_group_begun_on_the_old_uplink_is_not_begun_again() {
+        let relay = Relay::new();
+        let mut state = relay.hub.state.borrow_mut();
+        let name = (Namespace::new(["xx", "acme"]), b"talk".to_vec());
+        let id = state.add_track(name, Status::Pending);
+        let mut track = state.tracks.get_mut(&id).unwrap();
+        track.uplink = Some(OLD);
+        track.incoming = Some(NEW);
+        track.switch(None);
+        drop(track);
+        let mut taken = |uplink, group| {
+            let at = Location { group, object: 0 };
+            state.tracks.take(id, uplink, at).unwrap().0
+        };
+        assert!(taken(OLD, 24));
+        assert!(!taken(NEW, 24));
+        assert!(taken(NEW, 25));
     }
 
     /// A track knows one retired uplink, so it must not move again
