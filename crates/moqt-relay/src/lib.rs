@@ -4630,7 +4630,6 @@ async fn take_feed_below(
     child: u64,
     session: Session,
     name: Vec<u8>,
-    connect_count: u64,
     limited: Option<watch::Receiver<Rc<Limited>>>,
 ) {
     let Some(locations) = hub.locations.as_ref() else {
@@ -4669,9 +4668,10 @@ async fn take_feed_below(
             continue;
         }
         current = Some(group);
-        // The feed comes over the relay's active link: it is reached here.
+        // The feed comes over the relay's active link: it is reached here,
+        // since the moment its first group is numbered by.
         if !entered {
-            feed.arrived(&entry, connect_count, child);
+            feed.arrived(&entry, group, child);
             entered = true;
         }
         feed.below_started(child);
@@ -5526,12 +5526,7 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
         }
     }
     let mut relay_grants = None;
-    if let Who::RelayBelow {
-        name,
-        connect_count,
-        scope,
-    } = &who
-    {
+    if let Who::RelayBelow { name, scope, .. } = &who {
         hub.relay_names
             .borrow_mut()
             .insert(session_id, name.clone());
@@ -5560,7 +5555,6 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
                 session_id,
                 session.clone(),
                 name.clone(),
-                *connect_count,
                 limited,
             ));
         }

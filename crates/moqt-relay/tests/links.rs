@@ -1459,8 +1459,11 @@ async fn a_long_list_from_below_comes_and_goes_in_portions() {
         link.close(moqt::session_error::NO_ERROR, "over");
         until(|| located() == 0).await;
         let went = largest.get();
-        // Two portions, if the two tasks change places in a round.
-        let most = 3 * moqt_location::PORTION as u64;
+        // Two portions, if the two tasks change places in a round, and one
+        // more as the link ends and what is left of it goes on in a task of
+        // its own. A portion ends with a part of the table, so it may be
+        // some lines longer.
+        let most = 4 * moqt_location::PORTION as u64;
         assert!(
             came <= most && went <= most,
             "{came} devices came at once, {went} went at once"
@@ -1609,4 +1612,57 @@ async fn a_list_from_below_that_overtakes_the_answer_is_taken() {
         );
     })
     .await
+}
+
+/// A relay below hops to a link that came up before the one it leaves. The
+/// location server must find it where it is now: the link it took last
+/// counts, not the one it opened last.
+#[tokio::test]
+async fn a_relay_that_hops_to_an_older_link_is_found_there() {
+    run(async {
+        let pki = Pki::new();
+        let server = moqt_location::LocationServer::new();
+        let pushed = Endpoint::server(pki.server(), loopback()).unwrap();
+        let at = pushed.local_addr().unwrap();
+        let serving = server.clone();
+        spawn_local(async move { serving.serve(pushed).await });
+        let cores = ["c1", "c2", "c3"].map(|name| {
+            let core = relay(&pki, name);
+            core.relay.push_locations(
+                Endpoint::client(loopback()).unwrap(),
+                pki.client(WAIT / 5),
+                &[at],
+                "localhost",
+            );
+            core
+        });
+        // The links come up one after the other.
+        let paths = cores.each_ref().map(|core| path(core.address));
+        paths[1].cut.set(true);
+        paths[2].cut.set(true);
+        let local = relay(&pki, "l");
+        let links = ["c1", "c2", "c3"].iter().zip(&paths);
+        let links = links.map(|(name, path)| link(&pki, name, path)).collect();
+        local.relay.hold_links(links, rules());
+        let up = |at: usize| local.relay.links()[at].up;
+        for (at, path) in paths.iter().enumerate() {
+            path.cut.set(false);
+            until(|| up(at)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let entry = moqt_location::relay_entry(b"l");
+        let found = || server.locate(&entry).map(|found| found.relay.to_string());
+        until(|| found().as_deref() == Some("c1")).await;
+        for to in ["c3", "c2", "c1"] {
+            until(|| local.relay.links().iter().all(|link| link.up)).await;
+            until(|| local.relay.hop_to(to)).await;
+            until(|| active(&local.relay).as_deref() == Some(to)).await;
+            // Once the old link is closed, and what it reported is gone.
+            let hops = local.relay.stats().hops;
+            until(|| local.relay.stats().hops > hops).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(found().as_deref(), Some(to));
+        }
+    })
+    .await;
 }

@@ -84,10 +84,11 @@ impl Ending<'_> {
 }
 
 /// Sends a table as a track of groups, each a snapshot and then the
-/// changes, until the receiver ends it. `listen` gives the changes from
-/// now on; `portion` writes one portion of the table from a part on and
-/// gives the part to go on from, and after the last one says that the
-/// snapshot is complete; `put` writes one change.
+/// changes, until the receiver ends it. The groups are numbered from
+/// `group` on. `listen` gives the changes from now on; `portion` writes one
+/// portion of the table from a part on and gives the part to go on from, and
+/// after the last one says that the snapshot is complete; `put` writes one
+/// change.
 ///
 /// Everything else on the thread has its turn after each portion; with
 /// nothing else to do the next follows at once.
@@ -95,11 +96,11 @@ pub(crate) async fn send<Line>(
     session: &Session,
     track_alias: u64,
     mut ending: Ending<'_>,
+    mut group: u64,
     listen: impl Fn() -> mpsc::Receiver<Line>,
     mut portion: impl FnMut(usize, &mut Objects) -> usize,
     mut put: impl FnMut(Line, &mut Objects),
 ) {
-    let mut group = 0;
     let mut out = Objects {
         bytes: Vec::with_capacity(MAX_PAYLOAD + 256),
         ends: Vec::new(),

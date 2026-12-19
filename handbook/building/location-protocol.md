@@ -94,6 +94,13 @@ leaves behind in portions as above, so a long list neither comes nor goes in
 one go. Until that is done, about 0.1 s for 250,000 devices on an idle core, a
 device of a relay that was lost is still held to be there.
 
+A relay below with several links sends its track over the one that carries its
+traffic, and its first group there has as its number the relay's clock in
+milliseconds at the moment that link took over, always higher than at the last
+one. That number is the connect count of its own line, `relay:<name>`: so it is
+found where it is, also when it takes a link it had opened before the one it
+leaves.
+
 **Several location servers.** A core relay pushes to every location server it
 is given, each on its own connection; each one is complete. When the session to
 one ends, that server drops the relay's devices, unless a newer session of the

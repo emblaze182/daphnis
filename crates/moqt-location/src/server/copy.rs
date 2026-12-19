@@ -106,6 +106,7 @@ impl LocationServer {
             session,
             TRACK_ALIAS,
             Ending::Subscribe(&mut responder),
+            0,
             || {
                 let (sender, changes) = mpsc::channel(BACKLOG);
                 current.set(Some(sender.clone()));

@@ -10,7 +10,8 @@
 
 use crate::hash::{part_of, PARTS};
 use crate::track::{self, Ending, Objects, BACKLOG, TRACK_ALIAS};
-use crate::{put_change, track_namespace_of, Change, Kind, NameMap, MAX_PAYLOAD, TRACK_NAME};
+use crate::{next_connect_count, put_change, track_namespace_of};
+use crate::{Change, Kind, NameMap, MAX_PAYLOAD, TRACK_NAME};
 use moqt::{Message, Parameters};
 use moqt_quic::{Error, Request, Session};
 use std::cell::RefCell;
@@ -102,6 +103,8 @@ struct State {
     on_departure: Option<Departure>,
     /// Departures not yet told.
     departed: Vec<Vec<u8>>,
+    /// The connect count under which a link last began to carry the track.
+    carried: u64,
 }
 
 impl Default for State {
@@ -112,6 +115,7 @@ impl Default for State {
             children: HashMap::new(),
             on_departure: None,
             departed: Vec::new(),
+            carried: 0,
         }
     }
 }
@@ -381,7 +385,9 @@ impl Feed {
     /// over the link this relay opened, for as long as it lasts.
     /// `track_alias` must be unique among the tracks sent on the session.
     /// The track starts once `ready` resolves: a standby link sends
-    /// nothing until it is active.
+    /// nothing until it is active. Its first group has the relay's connect
+    /// count as its number, taken then: the relay is where the link leads
+    /// that became active last, whichever was opened last.
     pub async fn serve(
         &self,
         request: Request,
@@ -401,8 +407,10 @@ impl Feed {
             _ = ready => {}
             _ = responder.ended() => return,
         }
-        self.send(session, track_alias, Ending::Subscribe(&mut responder))
-            .await;
+        let carried = next_connect_count(self.state.borrow().carried);
+        self.state.borrow_mut().carried = carried;
+        let ending = Ending::Subscribe(&mut responder);
+        self.send(session, track_alias, ending, carried).await;
     }
 
     /// Pushes the location-update track of the relay named `relay` to a
@@ -430,17 +438,18 @@ impl Feed {
                 Vec::new(),
             )
             .await?;
-        self.send(session, TRACK_ALIAS, Ending::Publish(&mut publication))
-            .await;
+        let ending = Ending::Publish(&mut publication);
+        self.send(session, TRACK_ALIAS, ending, 0).await;
         Ok(())
     }
 
-    /// Sends the track until the receiver ends it.
-    async fn send(&self, session: &Session, track_alias: u64, ending: Ending<'_>) {
+    /// Sends the track until the receiver ends it, its groups from `group` on.
+    async fn send(&self, session: &Session, track_alias: u64, ending: Ending<'_>, group: u64) {
         track::send(
             session,
             track_alias,
             ending,
+            group,
             || {
                 let (sender, changes) = mpsc::channel(BACKLOG);
                 self.state.borrow_mut().listeners.push(sender);
