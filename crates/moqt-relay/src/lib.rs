@@ -1016,7 +1016,8 @@ struct Track {
     /// pictures on streams. A call is voice flowing, either way.
     voice: Option<Voice>,
     /// While the track is sent after a device (`follow_device`): told when
-    /// its last subscriber leaves, as it is then kept for the device.
+    /// its last subscriber leaves, as it is then kept for the device, and
+    /// when its publisher went away, as nobody sends it then.
     follows: Option<Rc<Notify>>,
 }
 
@@ -3245,6 +3246,15 @@ impl Hub {
         })
     }
 
+    /// Whether a track is sent after its device by the follower told
+    /// through `alone`.
+    fn is_followed_by(&self, track_id: u64, alone: &Rc<Notify>) -> bool {
+        let state = self.state.borrow();
+        let track = state.tracks.get(&track_id);
+        let follower = track.and_then(|track| track.follows.as_ref());
+        follower.is_some_and(|follower| Rc::ptr_eq(follower, alone))
+    }
+
     /// Whether a track exists and nobody takes it.
     fn is_alone(&self, track_id: u64) -> bool {
         let state = self.state.borrow();
@@ -3489,6 +3499,10 @@ impl Hub {
             let told = self.take_routers(&mut track);
             let left = track.source.take();
             track.left = None;
+            // Nobody sends it after a device any more.
+            if let Some(follower) = track.follows.take() {
+                follower.notify_one();
+            }
             let retired = track.retired.take().map(|retired| retired.uplink);
             for uplink in [track.uplink.take(), retired].into_iter().flatten() {
                 state.uplinks.remove(&uplink);
@@ -6772,7 +6786,9 @@ fn kept_for_device(state: &State, track_id: u64) -> bool {
 /// device is looked up anew and the track offered where it is found,
 /// until taken; past the hold with nobody, it goes. Left by the link to
 /// the device's place while others take it, as when the network to that
-/// peer failed, it is offered there again the same way.
+/// peer failed, it is offered there again the same way. Once its publisher
+/// went away it is sent after the device no more: another publisher's is
+/// followed anew.
 async fn follow_device(
     hub: Rc<Hub>,
     track_id: u64,
@@ -6789,6 +6805,10 @@ async fn follow_device(
         let Some(mut track) = state.tracks.get_mut(&track_id) else {
             return;
         };
+        // Its publisher may have gone before this began.
+        if track.uplink.is_none() {
+            return;
+        }
         track.follows = Some(alone.clone());
         track.status.subscribe()
     };
@@ -6827,6 +6847,9 @@ async fn follow_device(
             answer = asking => answer,
             _ = track_over(&mut status) => return,
             () = alone.notified() => {
+                if !hub.is_followed_by(track_id, &alone) {
+                    return;
+                }
                 let alone_now = hub.is_alone(track_id);
                 if alone_now && alone_since.is_none() {
                     alone_since = Some(tokio::time::Instant::now());

@@ -1668,6 +1668,43 @@ async fn a_track_kept_for_a_device_that_does_not_come_back_goes_after_the_hold()
     .await;
 }
 
+/// A track sent after a device is kept for the device only while somebody
+/// sends it. Its sender gone, the relay asks no more where the device is,
+/// and once the device wants the track no more either, it goes at once.
+#[tokio::test]
+async fn a_track_whose_sender_left_is_not_kept_for_its_device() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, Some(&locations), "c1");
+        locator(&pki, &locations, &c1);
+        let target = device(&pki, &c1, TARGET, moqt_location::next_connect_count(0)).await;
+        until(|| locations.server.locate(TARGET.as_bytes()).is_some()).await;
+        let held = waiting_for(&target, TARGET, b"in");
+        until(|| c1.relay.stats().waiting == 1).await;
+        // The sender comes back once: what follows its first track is gone.
+        for _ in 0..2 {
+            let sender = server(&pki, &c1).await;
+            let _publication = within(sender.publish(
+                ns(TARGET),
+                b"in".to_vec(),
+                9,
+                Parameters::default(),
+                properties(),
+            ))
+            .await
+            .unwrap();
+            until(|| locations.server.waiting() == 1).await;
+            sender.close(0, "gone");
+            until(|| c1.relay.stats().waiting == 1).await;
+            until(|| locations.server.waiting() == 0).await;
+        }
+        drop(within(held).await.unwrap().unwrap());
+        until(|| c1.relay.stats().tracks == 0).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_device_publishing_its_own_track_is_followed_by_nobody() {
     run(async {
