@@ -53,7 +53,9 @@ one track:
   several cores (the core in decimal);
 - track `locations`, alias 1.
 
-A location server takes one such track per session, and with certificates on
+A location server takes one such track per session, beside which the relay may
+ask for [the core relays of the region](#the-core-relays-of-the-region-port-4460),
+and with certificates on
 only from a core relay whose certificate names that relay
 (`<name>.core-relay.<network>`). Anything else is refused: NOT_SUPPORTED
 "only location updates here" or "one track per session", UNAUTHORIZED "only
@@ -136,6 +138,33 @@ loses its group and gets a new snapshot.
 the relay's own nears its end, the location server sends GOAWAY with an empty
 URI. The relay opens a new session to it, pushes a snapshot there, and closes
 the old one 500 ms later. A relay that has not moved after 10 s is closed.
+
+## The core relays of the region, port 4460
+
+What is watched by prefix at one core relay it asks of every other core relay
+of its region. Which those are a location server tells it: on the session it
+pushes on, the relay sends SUBSCRIBE for namespace `location-server`,
+`core-relays`, track `locations`, before or after its own PUBLISH. With
+certificates on, only a core relay is told; any other server is refused with
+UNAUTHORIZED "only core relays".
+
+Each group is one object, the whole list, and a new one follows when the list
+has changed, 0.1 s later, so that changes that come together go together. The
+alias is 2. The payload is, back to back for each core relay:
+
+```
+name_len, name     the core relay's name, once however many cores it has
+addresses          where it is reached, as in SETUP option 0x3F0F, by the
+                   word of the core whose snapshot began last
+```
+
+- The list has the core relays that push to this location server, the asking
+  one among them, and those it was told of while it was filled. It has no
+  relay of another region and none below a core relay.
+- A core relay takes the lists of all its location servers together, and keeps
+  the last list of one that is gone. A relay is asked for what is watched
+  until no list has it any more and it does not answer: a link that is up stays
+  up whatever the lists say.
 
 ## Filling a location server, port 4460
 

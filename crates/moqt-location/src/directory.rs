@@ -8,6 +8,7 @@ use crate::hash::{part_of, PARTS};
 use crate::records::{put_line, put_record, put_source, Has, Record};
 use crate::track::Objects;
 use crate::{Change, NameMap, MAX_PAYLOAD, PORTION};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,6 +175,8 @@ struct RelayState {
     core: Option<u8>,
     told: Told,
     generation: u32,
+    /// The number of its last snapshot here, counted over all relays.
+    began: u64,
     addresses: Arc<Addresses>,
 }
 
@@ -272,6 +275,7 @@ impl Directory {
             core,
             told: Told::ByNobody,
             generation: 0,
+            began: 0,
             addresses: Arc::default(),
         });
         number
@@ -317,6 +321,7 @@ impl Directory {
         let state = &mut self.relays[relay as usize];
         state.generation = state.generation.wrapping_add(1);
         self.stats.snapshots += 1;
+        state.began = self.stats.snapshots;
         let new = !matches!(state.told, Told::Soon | Told::ByItself);
         if new {
             state.told = Told::Soon;
@@ -822,6 +827,29 @@ impl Directory {
     pub(crate) fn server_of(&self, source: u32) -> Record {
         let addresses = self.relays[source as usize].addresses.clone();
         Record::Server { source, addresses }
+    }
+
+    /// The core relays of this region, each once however many of its cores
+    /// tell, with where it is reached: as the core said whose snapshot began
+    /// last. One that died and is back with other cores has both here until
+    /// its silence is noticed.
+    pub(crate) fn core_relays(&self) -> impl Iterator<Item = (&str, &Addresses)> {
+        use Told::{Before, ByCopy, ByItself, Soon};
+        let mut relays: Vec<&RelayState> = Vec::new();
+        let mut places = HashMap::new();
+        for relay in &self.relays {
+            if !matches!(relay.told, ByItself | Soon | ByCopy | Before) {
+                continue;
+            }
+            let place = *places.entry(&*relay.name).or_insert(relays.len());
+            match relays.get_mut(place) {
+                Some(named) if named.began < relay.began => *named = relay,
+                Some(_) => {}
+                None => relays.push(relay),
+            }
+        }
+        let named = relays.into_iter();
+        named.map(|relay| (&*relay.name, &*relay.addresses))
     }
 
     /// Says where a source takes connections: to another region what is

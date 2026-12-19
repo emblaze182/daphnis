@@ -11,7 +11,7 @@ use crate::hash::PARTS;
 use crate::records::Record;
 use crate::track::{Objects, BACKLOG};
 use crate::{put_change, relay_entry, Kind};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
@@ -476,10 +476,21 @@ fn located(server: &LocationServer, line: &[u8]) -> Option<(String, u64, Vec<u16
     ))
 }
 
+/// The core relays a server would name, each with its port.
+fn core_relays(server: &LocationServer) -> BTreeMap<String, Vec<u16>> {
+    let directory = server.inner.directory.borrow();
+    let relays = directory.core_relays().map(|(name, addresses)| {
+        let ports = addresses.each().map(|address| address.port());
+        (name.to_string(), ports.collect())
+    });
+    relays.collect()
+}
+
 /// Whatever order things happen and arrive in, the new server never says
 /// a device is nowhere that was there all the time, once it is full, nor does
 /// the server of the other region, once it has heard of it; and when all has
-/// arrived each has the truth.
+/// arrived each has the truth. Whenever the core relays a server names are
+/// others than before, it has said so to those it names them to.
 #[test]
 fn servers_that_tell_each_other_while_everything_moves_end_with_the_truth() {
     let (mut full, mut by_copy, mut known) = (0, 0, 0);
@@ -490,11 +501,26 @@ fn servers_that_tell_each_other_while_everything_moves_end_with_the_truth() {
             world.arrive(0, 0);
         }
         world.connect(FAR, ELSEWHERE);
+        let mut named = world.servers.each_ref().map(core_relays);
+        let mut changes = world
+            .servers
+            .each_ref()
+            .map(|server| server.inner.relays.subscribe());
         for step in 0..500 {
             if step == 20 {
                 world.copy_starts();
             }
             world.step();
+            for (server, changed) in changes.iter_mut().enumerate() {
+                let now = core_relays(&world.servers[server]);
+                let said = changed.has_changed().unwrap();
+                assert!(
+                    said || now == named[server],
+                    "seed {seed} step {step}: server {server} names {now:?} unsaid"
+                );
+                changed.mark_unchanged();
+                named[server] = now;
+            }
             for number in 0..STABLE {
                 let found = |server: usize| located(&world.servers[server], &device(number));
                 if !world.servers[1].filling() && !world.lost_after {
@@ -541,6 +567,11 @@ fn servers_that_tell_each_other_while_everything_moves_end_with_the_truth() {
                 let line = String::from_utf8_lossy(&line);
                 assert_eq!(found, *truth, "seed {seed}: {line} at the {which} server");
             }
+        }
+        for (server, relays) in [(0, 0..RELAYS), (1, 0..RELAYS), (FAR, ELSEWHERE..RELAYS + 1)] {
+            let there = relays.map(|relay| (name(relay), vec![world.ports[relay]]));
+            let named = core_relays(&world.servers[server]);
+            assert_eq!(named, there.collect(), "seed {seed}: server {server}");
         }
         let devices = world
             .servers

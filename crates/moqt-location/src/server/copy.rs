@@ -11,7 +11,7 @@
 //! lookups of devices it does not know with "busy", so that an asker turns
 //! to another server.
 
-use super::{objects, refuse_others, LocationServer};
+use super::{objects, LocationServer};
 use crate::directory::{Applied, Directory, Scope, Told};
 use crate::hash::PARTS;
 use crate::records::{put_record, read_record, Record};
@@ -203,7 +203,7 @@ impl LocationServer {
         );
         tokio::select! {
             _ = sending => {}
-            _ = refuse_others(session) => {}
+            _ = self.answer_others(session) => {}
         }
     }
 
@@ -291,6 +291,7 @@ impl LocationServer {
                         let mut directory = server.inner.directory.borrow_mut();
                         directory.copy_started();
                         directory.copy_ended();
+                        server.core_relays_changed();
                         return;
                     }
                     tokio::time::sleep(PAUSE).await;
@@ -401,6 +402,8 @@ impl LocationServer {
                     if applied == Applied::Here {
                         self.wake(&change.device);
                     }
+                    // Changes no relay's place in the list of them.
+                    continue;
                 }
                 Record::Source {
                     source,
@@ -423,6 +426,7 @@ impl LocationServer {
                     self.inner.filling.complete.set(true);
                 }
             }
+            self.core_relays_changed();
         }
         self.relays_changed(&directory);
         Ok(())

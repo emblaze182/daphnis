@@ -11,6 +11,7 @@
 
 mod copy;
 mod region;
+pub(crate) mod relays;
 #[cfg(test)]
 mod simulation;
 
@@ -28,7 +29,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Default)]
 struct Inner {
@@ -48,6 +49,11 @@ struct Inner {
     /// The location servers being filled from this table, and those of other
     /// regions: every change that a relay tells here goes to each.
     copies: RefCell<Vec<mpsc::Sender<Record>>>,
+    /// How often the core relays of this region, or where one is reached,
+    /// may have changed.
+    relays: watch::Sender<u64>,
+    /// The list of them, as written last, and after how many changes.
+    relays_written: RefCell<(u64, Rc<Vec<u8>>)>,
     /// This one being filled itself.
     filling: copy::Filling,
     /// Other regions that have not told all their relays have since this
@@ -490,6 +496,10 @@ impl LocationServer {
             let Ok(Some(request)) = incoming.request().await else {
                 continue;
             };
+            if relays::asked(&request) {
+                tokio::task::spawn_local(self.clone().give_relays(request, session.clone()));
+                continue;
+            }
             let refused = match relay_name(&request) {
                 Some(relay) if self.may_push(session, relay) => break request,
                 Some(_) => refusal(request_error::UNAUTHORIZED, "only that core relay"),
@@ -529,7 +539,7 @@ impl LocationServer {
         );
         tokio::select! {
             _ = taking => {}
-            _ = refuse_others(session) => {}
+            _ = self.answer_others(session) => {}
         }
         self.lost(relay, id);
         Followed::Lost
@@ -548,6 +558,7 @@ impl LocationServer {
         let current = self.inner.current.borrow().get(&relay) == Some(&id);
         if current && directory.server(relay, addresses) || new {
             self.pass_on(|| directory.server_of(relay));
+            self.core_relays_changed();
         }
     }
 
@@ -585,18 +596,25 @@ impl LocationServer {
             if self.inner.directory.borrow_mut().relay_lost(relay) {
                 self.pass_on(|| Record::Lost { source: relay });
                 self.relay_lost_here();
+                self.core_relays_changed();
             }
         }
     }
-}
 
-/// Refuses every further request on a session that has its one track, until
-/// the session ends.
-async fn refuse_others(session: &Session) {
-    while let Ok(incoming) = session.accept_request().await {
-        if let Ok(Some(other)) = incoming.request().await {
-            let refused = refusal(request_error::NOT_SUPPORTED, "one track per session");
-            let _ = other.reject(refused).await;
+    /// Answers every further request on a session that has its one track,
+    /// until the session ends: a relay may ask for the list of core relays,
+    /// anything else is refused.
+    async fn answer_others(&self, session: &Session) {
+        while let Ok(incoming) = session.accept_request().await {
+            let Ok(Some(other)) = incoming.request().await else {
+                continue;
+            };
+            if relays::asked(&other) {
+                tokio::task::spawn_local(self.clone().give_relays(other, session.clone()));
+            } else {
+                let refused = refusal(request_error::NOT_SUPPORTED, "one track per session");
+                let _ = other.reject(refused).await;
+            }
         }
     }
 }

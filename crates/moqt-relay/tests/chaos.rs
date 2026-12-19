@@ -3,12 +3,14 @@
 //!
 //! The network: two location servers, each filled from the other when it
 //! starts, and one of another region that follows either of them; core relays
-//! c1, c2 and c3, which find
-//! devices through them and know each other; local relays l1 below c1, l2
+//! c1, c2 and c3, which find devices and each other through them alone;
+//! local relays l1 below c1, l2
 //! below c2, and l3 dual-homed below c1 and c3, each link through a path
 //! that can be cut or slowed down. Idle devices wait on their incoming
-//! track (`.../in`) at any relay; a call runs from a caller at l3 to a
-//! callee at l1, voice as datagrams.
+//! track (`.../in`) at any relay and offer one of their own from each
+//! session; a call runs from a caller at l3 to a callee at l1, voice as
+//! datagrams. A server at each core relay watches every device by prefix,
+//! again after every break.
 //!
 //! The faults, drawn from a seed: paths cut or slowed for a while, a local
 //! relay's link closed, the dual-homed relay hopping, devices moving make
@@ -32,6 +34,8 @@
 //!   region's, under the core relay at the top of its relay's chain, with its
 //!   latest connect count;
 //! - a server reaches every device, looking it up as telesto would;
+//! - the watch at each core relay has heard of every device's latest track,
+//!   at whichever relay the device is;
 //! - the call carries voice again, never carried a datagram twice, and the
 //!   callee's subscription never ended;
 //! - once everyone has gone, no relay holds a track or a waiting
@@ -1168,6 +1172,7 @@ impl Network {
             .await
             .expect("timed out")
             .unwrap();
+        spawn_local(offer(session.clone(), ns(&device.name), track_of(count)));
         let holding = session.clone();
         let namespace = ns(&device.name);
         let held = spawn_local(async move {
@@ -1627,6 +1632,92 @@ async fn serve_image(request: moqt_quic::Request) -> Result<(), moqt_quic::Error
     Ok(())
 }
 
+/// The track a device offers from its session with this connect count.
+fn track_of(count: u64) -> Vec<u8> {
+    format!("out{count}").into_bytes()
+}
+
+/// A device offers a track for as long as its session lasts, again whenever
+/// nobody listens.
+async fn offer(session: Session, namespace: Namespace, name: Vec<u8>) {
+    for alias in 1_000.. {
+        let offered = session.publish(
+            namespace.clone(),
+            name.clone(),
+            alias,
+            Parameters::default(),
+            properties(),
+        );
+        if let Ok(mut publication) = offered.await {
+            publication.ended().await;
+        }
+        if session.connection().close_reason().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The devices' tracks a watcher has been offered, by namespace and name.
+type Offered = Rc<RefCell<HashSet<(Namespace, Vec<u8>)>>>;
+
+/// A server at one core relay that watches every device by prefix,
+/// connecting again after every break.
+async fn watch(config: quinn::ClientConfig, address: SocketAddr, host: String, offered: Offered) {
+    let endpoint = Endpoint::client(loopback()).unwrap();
+    loop {
+        if let Some(session) = connected(&endpoint, &config, address, &host).await {
+            let watching = session.subscribe_tracks(ns("xx/acme"), Parameters::default());
+            if let Ok(_watch) = watching.await {
+                while let Ok(incoming) = session.accept_request().await {
+                    spawn_local(take_track(incoming, offered.clone()));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Takes a track a device offers, and leaves those servers send to devices.
+async fn take_track(incoming: moqt_quic::Incoming, offered: Offered) {
+    let Ok(Some(request)) = incoming.request().await else {
+        return;
+    };
+    let track = match &request.message {
+        Message::Publish {
+            namespace, name, ..
+        } if name.starts_with(b"out") => (namespace.clone(), name.clone()),
+        _ => {
+            let why = moqt_quic::refusal(moqt::request_error::UNINTERESTED, "not a device's");
+            let _ = request.reject(why).await;
+            return;
+        }
+    };
+    if let Ok(mut subscription) = request.accept_publish(Parameters::default()).await {
+        offered.borrow_mut().insert(track);
+        let _ = subscription.done().await;
+    }
+}
+
+/// A server's session to a core relay, if it answers.
+async fn connected(
+    endpoint: &Endpoint,
+    config: &quinn::ClientConfig,
+    address: SocketAddr,
+    host: &str,
+) -> Option<Session> {
+    let connecting = endpoint.connect_with(config.clone(), address, host).ok()?;
+    // A relay that is down answers nothing: try again soon, not after a
+    // whole idle timeout.
+    let connection = tokio::time::timeout(Duration::from_secs(1), connecting)
+        .await
+        .ok()?
+        .ok()?;
+    Session::start(connection, Role::Client, vec![implementation_option()])
+        .await
+        .ok()
+}
+
 /// A firmware server at one core relay, connecting again after every
 /// break, until `stop`.
 fn firmware_server(
@@ -1638,23 +1729,7 @@ fn firmware_server(
     spawn_local(async move {
         let endpoint = Endpoint::client(loopback()).unwrap();
         while !stop.get() {
-            let connected = match endpoint.connect_with(config.clone(), address, &host) {
-                // A relay that is down answers nothing: try again soon,
-                // not after a whole idle timeout.
-                Ok(connecting) => tokio::time::timeout(Duration::from_secs(1), connecting)
-                    .await
-                    .ok(),
-                Err(_) => None,
-            };
-            let session = match connected {
-                Some(Ok(connection)) => {
-                    Session::start(connection, Role::Client, vec![implementation_option()])
-                        .await
-                        .ok()
-                }
-                _ => None,
-            };
-            if let Some(session) = session {
+            if let Some(session) = connected(&endpoint, &config, address, &host).await {
                 let announced = session
                     .publish_namespace(image_namespace(), Parameters::default())
                     .await;
@@ -1818,6 +1893,17 @@ async fn chaos(steps: u64) {
             ));
         }
     }
+    // And a watch at each, on one of its cores.
+    let watches: Vec<(Offered, JoinHandle<()>)> = net.relays[..CORES]
+        .iter()
+        .map(|named| {
+            let offered = Offered::default();
+            let core = seed as usize % net.cores_each;
+            let config = net.server_config("ws1", core);
+            let watching = watch(config, named.address, named.host(), offered.clone());
+            (offered, spawn_local(watching))
+        })
+        .collect();
     let mut fetch_draw = Draw {
         state: seed ^ 0x5EED_F00D,
     };
@@ -1931,6 +2017,31 @@ async fn chaos(steps: u64) {
     let aliases = Cell::new(0);
     for device in &devices {
         reach(&net, &servers, &aliases, device).await;
+    }
+
+    // The watch at each core relay hears every device's latest track. A
+    // device asked to reconnect even now does, and offers another.
+    let started = tokio::time::Instant::now();
+    for device in &devices {
+        for ((offered, _), named) in watches.iter().zip(&net.relays) {
+            let latest = || (ns(&device.name), track_of(device.count.get()));
+            while !offered.borrow().contains(&latest()) {
+                if started.elapsed() >= SETTLE {
+                    net.dump();
+                    panic!(
+                        "did not settle: the watch at {} hears {} at {:?} (CHAOS_SEED={seed})",
+                        named.name,
+                        device.name,
+                        device.at.get().map(|at| net.relays[at].name),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                net.revive(&devices, &mut draw).await;
+            }
+        }
+    }
+    for (_, watching) in watches {
+        watching.abort();
     }
 
     // Every device fetches the whole image, trying again while a firmware

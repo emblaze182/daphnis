@@ -61,10 +61,12 @@ anew. Nothing in the network does that for it.
 ## Watching many devices
 
 - **SUBSCRIBE_TRACKS** on a prefix (`xx/acme`): the relay offers, by PUBLISH,
-  every track published under the prefix, at this core relay, its other
-  cores, its peers and the relays below, as each appears. With our parameter
-  TRACK_NAME (`0x3F30`) only tracks of that name, such as every device's
-  `out`. One request watches a whole customer.
+  every track published under the prefix, at every core relay of its region and
+  the relays below them, as each appears. The relay learns of the others from
+  its location servers; tracks at relays of other regions are not offered. A
+  track goes on while the device's relay changes from one core relay to another.
+  With our parameter TRACK_NAME (`0x3F30`) only tracks of that name, such as
+  every device's `out`. One request watches a whole customer.
 - **SUBSCRIBE_NAMESPACE** on a prefix: the namespaces announced under it with
   PUBLISH_NAMESPACE, at this core or by the relays below it, as they come and
   go. A device that only publishes tracks does not appear: use

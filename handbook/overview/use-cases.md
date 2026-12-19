@@ -64,15 +64,21 @@ the location servers say where each is reached.
 
 **What happens.** A server subscribes once to a prefix, such as every device
 of one customer, at one core relay. It hears the devices of that prefix at
-that relay, at the relays below, and at every core relay that one is given as a
-peer: it asks them all.
+every core relay of the region and at the relays below them: its relay learns of
+the others from the location servers, and asks them all. A core relay that
+starts later is asked as soon as it has connected to its location servers. A
+relay below that changes from one core relay to another takes its devices'
+tracks along, and the server loses nothing they say.
 
-**Shown by.** `a_watch_hears_devices_on_every_core_of_a_peer`,
+**Shown by.** `a_watch_hears_every_core_relay_of_the_region`,
+`a_watch_hears_devices_on_every_core_of_another_core_relay`,
+`a_watch_goes_on_without_a_location_server`,
+`a_watch_loses_nothing_while_a_relay_below_hops`,
 `a_device_signal_below_reaches_the_session_above_that_asked_for_tracks`,
 `a_watch_is_still_heard_at_peers_after_a_wider_one_ends`.
 
-**Built:** yes, among core relays that are given each other by hand
-(`--peer`); not across regions by itself.
+**Built:** yes, inside one region. A server that watches devices of several
+regions subscribes at a core relay of each.
 
 ### 4. A call between two devices of one site stays at the site
 

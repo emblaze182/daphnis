@@ -5,11 +5,15 @@
 mod servers;
 
 use device_auth::ServerRole;
+use moqt::session::Role;
 use moqt_location::lookup::Answer;
-use moqt_location::{push_to, Addresses, CoreRelay};
+use moqt_location::{push_to, Addresses, CoreRelay, CoreRelays};
 use quinn::Endpoint;
 use servers::{asker, close, device, loopback, run, until, within, Network, Relay, Server, LONG};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::task::{spawn_local, JoinHandle};
 
@@ -111,21 +115,57 @@ async fn every_region_knows_every_device() {
     .await;
 }
 
-/// The relay pushes, and says where it is reached.
-fn push_from(relay: &Relay, to: &Server, internal: &str, public: &str) -> JoinHandle<()> {
+/// A relay that pushes, and the core relays it was told of last, by name.
+struct Pushing {
+    endpoint: Endpoint,
+    _task: JoinHandle<()>,
+    told: Rc<RefCell<BTreeMap<String, Addresses>>>,
+}
+
+impl Pushing {
+    /// Ends as a relay does that goes.
+    fn end(&self) {
+        self.endpoint.close(0u32.into(), b"gone");
+    }
+
+    fn knows(&self, relays: &[(&str, &Addresses)]) -> bool {
+        let told = self.told.borrow();
+        let told = told.iter().map(|(name, addresses)| (&**name, addresses));
+        told.eq(relays.iter().copied())
+    }
+}
+
+/// The relay, or one core of it, pushes, and says where it is reached.
+fn push_from(relay: &Relay, core: Option<u8>, to: &Server, reached: Addresses) -> Pushing {
     let relay_there = CoreRelay {
         name: relay.name.to_string(),
-        core: None,
-        addresses: addresses(&[internal], &[public]),
+        core,
+        addresses: reached,
     };
-    spawn_local(push_to(
+    let told = Rc::new(RefCell::new(BTreeMap::new()));
+    let telling = told.clone();
+    let endpoint = Endpoint::client(loopback()).unwrap();
+    let task = spawn_local(push_to(
         relay.feed.clone(),
         relay_there,
-        Endpoint::client(loopback()).unwrap(),
+        endpoint.clone(),
         relay.config.clone(),
         to.pushed,
         "localhost".to_string(),
-    ))
+        move |relays: CoreRelays| {
+            let count = relays.len();
+            let relays = relays
+                .into_iter()
+                .map(|(name, addresses)| (name, (*addresses).clone()));
+            *telling.borrow_mut() = relays.collect();
+            assert_eq!(telling.borrow().len(), count, "each once");
+        },
+    ));
+    Pushing {
+        endpoint,
+        _task: task,
+        told,
+    }
 }
 
 fn addresses(internal: &[&str], public: &[&str]) -> Addresses {
@@ -149,7 +189,12 @@ async fn every_region_knows_where_a_core_relay_is_reached() {
             let located = server.server.locate(&device(9_000))?;
             Some((*located.addresses).clone())
         };
-        let first = push_from(&w2, &two.west, "0.0.0.0:17443", "203.0.113.10:17443");
+        let first = push_from(
+            &w2,
+            None,
+            &two.west,
+            addresses(&["0.0.0.0:17443"], &["203.0.113.10:17443"]),
+        );
         until(|| reached(&two.east).is_some()).await;
         let here = addresses(&["127.0.0.1:17443"], &["203.0.113.10:17443"]);
         assert_eq!(reached(&two.west), Some(here.clone()));
@@ -158,19 +203,166 @@ async fn every_region_knows_where_a_core_relay_is_reached() {
         let filled = Server::start(&two.network, "west2", &[two.west.pushed], LONG);
         until(|| reached(&filled) == Some(here.clone())).await;
 
-        let again = push_from(&w2, &two.west, "10.0.1.10:17443", "[2001:db8::a]:17443");
+        let again = push_from(
+            &w2,
+            None,
+            &two.west,
+            addresses(&["10.0.1.10:17443"], &["[2001:db8::a]:17443"]),
+        );
         let public = addresses(&[], &["[2001:db8::a]:17443"]);
         until(|| reached(&two.east) == Some(public.clone())).await;
         let here = addresses(&["10.0.1.10:17443"], &["[2001:db8::a]:17443"]);
         assert_eq!(reached(&two.west), Some(here.clone()));
         until(|| reached(&filled) == Some(here.clone())).await;
-        first.abort();
-        again.abort();
+        first.end();
+        again.end();
 
         // What was last known of the relay is so with its addresses.
         two.west.end();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(reached(&two.east), Some(public));
+    })
+    .await;
+}
+
+/// A core relay is told which others its own region has, and where each is
+/// reached, each once however many cores it has: those that push to the same
+/// server, and those a neighbour filled it with. It hears of each that comes,
+/// goes, or is reached elsewhere, and of none in another region.
+#[tokio::test]
+async fn a_core_relay_is_told_of_the_others_of_its_region() {
+    run(async {
+        let two = Two::new().await;
+        let nowhere = Addresses::default();
+        let w2_at = addresses(&["10.0.1.2:17443"], &["203.0.113.2:17443"]);
+        let w3_at = addresses(&["10.0.1.3:17443"], &[]);
+        let (w2, w3) = (
+            Relay::new(&two.network, "w2"),
+            Relay::new(&two.network, "w3"),
+        );
+        let cores = [0, 1].map(|core| push_from(&w2, Some(core), &two.west, w2_at.clone()));
+        for core in &cores {
+            until(|| core.knows(&[("w1", &nowhere), ("w2", &w2_at)])).await;
+        }
+        // West's neighbour has w1 and w2 from west only.
+        let filled = Server::start(&two.network, "west2", &[two.west.pushed], LONG);
+        let there = push_from(&w3, None, &filled, w3_at.clone());
+        let all = [("w1", &nowhere), ("w2", &w2_at), ("w3", &w3_at)];
+        until(|| there.knows(&all)).await;
+
+        let here = push_from(&w3, None, &two.west, w3_at.clone());
+        for pushing in [&cores[0], &cores[1], &here] {
+            until(|| pushing.knows(&all)).await;
+        }
+        let moved = addresses(&["10.0.1.33:17443"], &[]);
+        let again = push_from(&w3, None, &two.west, moved.clone());
+        until(|| cores[0].knows(&[("w1", &nowhere), ("w2", &w2_at), ("w3", &moved)])).await;
+
+        // One core gone is not the relay gone.
+        cores[1].end();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let both = [("w1", &nowhere), ("w2", &w2_at), ("w3", &moved)];
+        assert!(again.knows(&both), "{:?}", again.told.borrow());
+        cores[0].end();
+        until(|| again.knows(&[("w1", &nowhere), ("w3", &moved)])).await;
+        until(|| there.knows(&[("w1", &nowhere), ("w3", &w3_at)])).await;
+    })
+    .await;
+}
+
+/// A core relay that died and is back at once, elsewhere and with another
+/// number of cores, is named where it is now, though the server has not
+/// noticed the death yet.
+#[tokio::test]
+async fn a_core_relay_back_with_other_cores_is_named_where_it_is_now() {
+    run(async {
+        let network = Network::new();
+        let west = Server::start(&network, "west", &[], LONG);
+        let (w1, w2) = (Relay::new(&network, "w1"), Relay::new(&network, "w2"));
+        let nowhere = Addresses::default();
+        let ports = [1, 2, 3].map(|port| addresses(&[&format!("10.0.1.2:{port}")], &[]));
+        let told = push_from(&w1, None, &west, nowhere.clone());
+        let mut silent = Vec::new();
+        for (port, cores) in ports
+            .iter()
+            .zip([vec![Some(0), Some(1)], vec![None], vec![Some(1)]])
+        {
+            for core in cores {
+                silent.push(push_from(&w2, core, &west, port.clone()));
+            }
+            until(|| told.knows(&[("w1", &nowhere), ("w2", port)])).await;
+        }
+    })
+    .await;
+}
+
+/// A core relay known from a neighbour only is named no more once the
+/// neighbour has been gone for as long as it may fill.
+#[tokio::test]
+async fn a_core_relay_only_a_lost_neighbour_had_is_named_no_more() {
+    run(async {
+        let network = Network::new();
+        let west = Server::start(&network, "west", &[], LONG);
+        let (w1, w2) = (Relay::new(&network, "w1"), Relay::new(&network, "w2"));
+        let nowhere = Addresses::default();
+        let first = push_from(&w1, None, &west, nowhere.clone());
+        until(|| first.knows(&[("w1", &nowhere)])).await;
+        let mut filled = Server::start(&network, "west2", &[], LONG);
+        // Notices within a second that nobody is there.
+        let second = Duration::from_secs(1);
+        let limits = moqt_quic::transport(4, 4, second, Some(second / 4)).unwrap();
+        let leaf = network.leaf(ServerRole::LocationServer, "west2");
+        let config = moqt_quic::server_client_config(
+            network.roots(),
+            limits,
+            leaf.certificate.clone(),
+            leaf.private_key(),
+        );
+        let filling = filled.server.fill_from(
+            Endpoint::client(loopback()).unwrap(),
+            config.unwrap(),
+            vec![west.pushed],
+            "localhost".to_string(),
+            second,
+        );
+        filled.tasks.push(spawn_local(filling));
+        let there = push_from(&w2, None, &filled, nowhere.clone());
+        until(|| there.knows(&[("w1", &nowhere), ("w2", &nowhere)])).await;
+        west.end();
+        until(|| there.knows(&[("w2", &nowhere)])).await;
+    })
+    .await;
+}
+
+/// The list is for core relays only.
+#[tokio::test]
+async fn no_other_server_is_told_of_the_core_relays() {
+    run(async {
+        let network = Network::new();
+        let west = Server::start(&network, "west", &[], LONG);
+        for role in [ServerRole::CallServer, ServerRole::LocationServer] {
+            let connection = Endpoint::client(loopback())
+                .unwrap()
+                .connect_with(network.shows(role, "x"), west.pushed, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let options = vec![moqt_quic::implementation_option()];
+            let session = moqt_quic::Session::start(connection, Role::Client, options);
+            let session = within(session).await.unwrap();
+            let asked = session.subscribe(
+                moqt::Namespace::new(["location-server", "core-relays"]),
+                b"locations".to_vec(),
+                moqt::Parameters::default(),
+            );
+            let refused = within(asked).await;
+            assert!(
+                matches!(&refused, Err(moqt_quic::Error::Refused(why))
+                    if why.code == moqt::request_error::UNAUTHORIZED),
+                "{role:?}: {:?}",
+                refused.err()
+            );
+        }
     })
     .await;
 }
@@ -482,4 +674,94 @@ async fn a_server_being_filled_leaves_the_other_regions_to_its_neighbour() {
         assert_eq!(east.knows(5), at("w1", 10));
     })
     .await;
+}
+
+/// What it costs a location server to tell every core relay of a large
+/// region of one more: until all know, its thread's CPU, and the longest that
+/// thread was away from a 1 ms timer.
+/// `RELAYS=1000 cargo test --release -p moqt-location --test regions
+/// measure_one_more_core_relay -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn measure_one_more_core_relay() {
+    let count: usize = std::env::var("RELAYS").map_or(1_000, |count| count.parse().unwrap());
+    let network = Network::new();
+    let (address, pushed) = std::sync::mpsc::channel();
+    let longest = std::sync::atomic::AtomicU64::new(0);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    let on_a_thread = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            on_a_thread().block_on(run(async {
+                let server = Server::start(&network, "ls", &[], LONG);
+                let thread = std::fs::read_link("/proc/thread-self").unwrap();
+                let usage = std::path::Path::new("/proc").join(thread).join("schedstat");
+                address.send((server.pushed, usage)).unwrap();
+                while !over.load(order) {
+                    let before = std::time::Instant::now();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    longest.fetch_max(before.elapsed().as_micros() as u64, order);
+                }
+            }));
+        });
+        on_a_thread().block_on(run(async {
+            let (to, usage) = pushed.recv().unwrap();
+            let cpu = || -> f64 {
+                let usage = std::fs::read_to_string(&usage).unwrap();
+                usage.split(' ').next().unwrap().parse::<f64>().unwrap() / 1e6
+            };
+            let endpoint = Endpoint::client(loopback()).unwrap();
+            let told = Rc::new(RefCell::new(vec![0; count + 5]));
+            let come = |number: usize| {
+                let name = format!("relay-{number:04}");
+                let telling = told.clone();
+                spawn_local(push_to(
+                    moqt_location::Feed::new(),
+                    CoreRelay {
+                        name: name.clone(),
+                        core: None,
+                        addresses: addresses(&["10.0.1.10:17443"], &["203.0.113.10:17443"]),
+                    },
+                    endpoint.clone(),
+                    network.shows(ServerRole::CoreRelay, &name),
+                    to,
+                    "localhost".to_string(),
+                    move |relays: CoreRelays| telling.borrow_mut()[number] = relays.len(),
+                ))
+            };
+            let all_know = |relays: usize| {
+                let told = told.clone();
+                async move {
+                    while told.borrow()[..relays].iter().any(|told| *told != relays) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            };
+            let one_more = (count..count + 5).map(|number| ("one more", number..number + 1));
+            for (what, range) in std::iter::once(("all come", 0..count)).chain(one_more) {
+                let end = range.end;
+                longest.store(0, order);
+                let (started, used) = (std::time::Instant::now(), cpu());
+                for number in range {
+                    come(number);
+                }
+                all_know(end).await;
+                println!(
+                    "RESULT {what}: {end} relays, all know after {:.0} ms, server {:.1} ms CPU, \
+                     longest pause {:.1} ms",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    cpu() - used,
+                    longest.load(order) as f64 / 1e3,
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            over.store(true, order);
+        }));
+    });
 }

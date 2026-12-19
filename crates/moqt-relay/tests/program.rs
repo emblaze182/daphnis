@@ -10,9 +10,11 @@ use moqt_quic::{client_config, implementation_option, transport, Session};
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
+use std::cell::Cell;
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -1579,7 +1581,7 @@ async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
 }
 
 #[tokio::test]
-async fn a_watch_hears_devices_on_every_core_of_a_peer() {
+async fn a_watch_hears_devices_on_every_core_of_another_core_relay() {
     run(async {
         let locations = locations(Ipv4Addr::LOCALHOST.into());
         let trust = locations.trust.to_string_lossy().into_owned();
@@ -1599,9 +1601,9 @@ async fn a_watch_hears_devices_on_every_core_of_a_peer() {
         ));
         std::fs::write(&peer_trust, &peer.certificate).unwrap();
         let peer_trust_path = peer_trust.to_string_lossy().into_owned();
-        let peer_at = format!("c2={}", peer.address);
         let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
-        own_args.extend(["--lookup-trust", &trust, "--peer", &peer_at]);
+        // The location server says which core relays the region has.
+        own_args.extend(["--lookup-trust", &trust]);
         own_args.extend(["--peer-trust", &peer_trust_path]);
         own_args.extend(pushing);
         let own = start(&own_args).await;
@@ -1615,6 +1617,122 @@ async fn a_watch_hears_devices_on_every_core_of_a_peer() {
             heard(&device, &name, 6, &watcher).await;
         }
         let _ = std::fs::remove_file(&peer_trust);
+    })
+    .await;
+}
+
+/// A core relay that starts again with more cores or with one, and is reached
+/// elsewhere now, is heard on each of them.
+#[tokio::test]
+async fn a_watch_hears_the_cores_a_core_relay_has_after_a_restart() {
+    run(async {
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let pushing = [
+            "--location-server",
+            &locations.pushes,
+            "--location-trust",
+            &trust,
+        ];
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let file = |kind: &str, bytes: &[u8]| {
+            let path = temporary(&format!("restarted-{kind}"));
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let certificate = file("cert", generated.cert.der());
+        let key = file("key", &generated.key_pair.serialize_der());
+        let peer = |cores: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+            command
+                .args(["--network", device_auth::DEFAULT_NETWORK])
+                .args(["--listen", "127.0.0.1:0", "--name", "c2"])
+                .args(["--cert", &certificate, "--key", &key, "--cores", cores])
+                .args(pushing);
+            let der = generated.cert.der().to_vec();
+            async move {
+                let mut program = launch(command).await;
+                program.certificate = der;
+                program
+            }
+        };
+        let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
+        own_args.extend(["--lookup-trust", &trust, "--peer-trust", &certificate]);
+        own_args.extend(pushing);
+        let own = start(&own_args).await;
+        let watcher = server_on(&own, 0).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        for (round, cores) in [2, 3, 1, 2].into_iter().enumerate() {
+            let mut peer = peer(&cores.to_string()).await;
+            for core in 0..cores {
+                let name = format!("xx/acme/{round}-{core}");
+                let device = device_on(&peer, &name, Some(core)).await;
+                heard(&device, &name, 6, &watcher).await;
+            }
+            signal(&peer, "TERM");
+            ended(&mut peer).await;
+        }
+        let _ = (
+            std::fs::remove_file(&certificate),
+            std::fs::remove_file(&key),
+        );
+    })
+    .await;
+}
+
+/// A relay that is stopped says so to its location servers: it is off their
+/// list of core relays at once, not when its silence is noticed.
+#[tokio::test]
+async fn a_relay_that_is_stopped_leaves_its_location_servers_at_once() {
+    run(async {
+        let locations = locations(Ipv4Addr::LOCALHOST.into());
+        let trust = locations.trust.to_string_lossy().into_owned();
+        let named = Rc::new(Cell::new(0));
+        let telling = named.clone();
+        let mut roots = RootCertStore::empty();
+        let certificate = std::fs::read(&locations.trust).unwrap();
+        roots.add(CertificateDer::from(certificate)).unwrap();
+        spawn_local(moqt_location::push_to(
+            moqt_location::Feed::new(),
+            moqt_location::CoreRelay {
+                name: "c9".to_string(),
+                core: None,
+                addresses: Default::default(),
+            },
+            Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+            client_config(roots, transport(8, 8, WAIT, None).unwrap()).unwrap(),
+            locations.pushes.parse().unwrap(),
+            "localhost".to_string(),
+            move |relays| telling.set(relays.len()),
+        ));
+        for cores in ["1", "3"] {
+            let mut relay = start(&[
+                "--cores",
+                cores,
+                "--location-server",
+                &locations.pushes,
+                "--location-trust",
+                &trust,
+            ])
+            .await;
+            let names = |count: usize| {
+                let named = named.clone();
+                async move {
+                    while named.get() != count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            };
+            within(names(2)).await;
+            signal(&relay, "TERM");
+            ended(&mut relay).await;
+            let stopped = std::time::Instant::now();
+            let _ = tokio::time::timeout(Duration::from_secs(20), names(1)).await;
+            let after = stopped.elapsed();
+            assert!(after < Duration::from_secs(1), "{cores} cores: {after:?}");
+        }
     })
     .await;
 }

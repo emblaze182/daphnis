@@ -251,7 +251,10 @@ is said once, and `reached` when it works again.
 A core relay tells its location servers where others reach it, and they say so
 with each of its devices, in every region. So any core relay that can ask a
 location server reaches any device, and a new core relay is known everywhere as
-soon as it has connected to its location servers.
+soon as it has connected to its location servers. They also tell each core relay
+which others its region has: once a server watches devices by prefix at one of
+them, that one holds a link to each core of every other, and asks for them
+there.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -274,7 +277,7 @@ soon as it has connected to its location servers.
 | `--lookup ADDRESS[,ADDRESS]` | none | Location servers' lookup addresses, IPv4 or IPv6, tried in order. A subscription nobody here serves is looked up there, and so is the device a track is published to (into its namespace), which the track then follows. Needs `--name` |
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
 | `--lookup-name NAME` | `localhost` | The name in their certificates, one for all of them |
-| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. What this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there. To reach a device there it is not needed: the location server says where the relay is. An address given here is tried first |
+| `--peer NAME=ADDRESS` | none | Another core relay and its address. Repeat for each. Not needed for core relays the location servers know: they say where each is reached. An address given here is tried first, and what this relay's sessions ask for by prefix (SUBSCRIBE_TRACKS) is asked there too, also of a relay of another region |
 | `--peer-trust FILE` | `--lookup-trust` | The peers' certificate, or issuer, DER |
 
 ## Links up

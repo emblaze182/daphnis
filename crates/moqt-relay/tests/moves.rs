@@ -10,7 +10,7 @@ use moqt::{
     SubgroupId, SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::{device_options, LocationServer};
+use moqt_location::{device_options, Addresses, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
 use moqt_relay::links::{HopRules, Link};
 use moqt_relay::{Drain, Limits, Locator, Relay};
@@ -18,7 +18,7 @@ use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -89,6 +89,8 @@ impl Pki {
 
 struct Locations {
     server: LocationServer,
+    /// Where relays push: closed, it is gone for them.
+    endpoint: Endpoint,
     pushed: SocketAddr,
     lookups: SocketAddr,
 }
@@ -103,12 +105,13 @@ fn location_server(pki: &Pki) -> Locations {
     )
     .unwrap();
     let lookups_at = lookups.local_addr().unwrap();
-    let serving = server.clone();
+    let (serving, endpoint) = (server.clone(), pushed.clone());
     spawn_local(async move { serving.serve(pushed).await });
     let serving = server.clone();
     spawn_local(async move { serving.serve_lookups(lookups, 10_000).await });
     Locations {
         server,
+        endpoint,
         pushed: pushed_at,
         lookups: lookups_at,
     }
@@ -144,7 +147,10 @@ fn push(pki: &Pki, locations: &Locations, named: &Named) {
         pki.client(),
         &[locations.pushed],
         "localhost",
-        Default::default(),
+        Addresses {
+            internal: vec![named.address],
+            public: Vec::new(),
+        },
     );
 }
 
@@ -1023,6 +1029,369 @@ async fn a_peer_that_is_down_when_a_watch_starts_is_asked_once_it_is_up() {
         spawn_local(async move { serving.serve(endpoint).await });
         let _at_c4 = heard_from(&net.pki, &c4, "xx/acme/d4", &watcher).await;
         let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// No core relay is given a list here: the location server says which there
+/// are in the region, also of one that starts once the watch is there.
+#[tokio::test]
+async fn a_watch_hears_every_core_relay_of_the_region() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, Some(&locations), "c1");
+        let c2 = relay(&pki, Some(&locations), "c2");
+        locator(&pki, &locations, &c1, &[]);
+        let watcher = server(&pki, &c1).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let _at_c2 = heard_from(&pki, &c2, "xx/acme/d2", &watcher).await;
+        let c3 = relay(&pki, Some(&locations), "c3");
+        let _at_c3 = heard_from(&pki, &c3, "xx/acme/d3", &watcher).await;
+    })
+    .await;
+}
+
+/// What a server that asked for tracks by prefix hears, taking each track
+/// it is offered.
+fn hears(server: &Session) -> Rc<RefCell<HashSet<Vec<u8>>>> {
+    let heard: Rc<RefCell<HashSet<Vec<u8>>>> = Rc::default();
+    let (taking, listening, all) = (server.clone(), server.clone(), heard.clone());
+    spawn_local(async move {
+        let mut tracks = Vec::new();
+        while let Ok(incoming) = taking.accept_request().await {
+            if let Ok(Some(request)) = incoming.request().await {
+                tracks.push(request.accept_publish(Parameters::default()).await);
+            }
+        }
+    });
+    spawn_local(async move {
+        while let Ok(mut stream) = listening.accept_subgroup().await {
+            while let Ok(Some(received)) = stream.next().await {
+                if let ObjectContent::Payload(bytes) = received.object.content {
+                    all.borrow_mut().insert(bytes.to_vec());
+                }
+            }
+        }
+    });
+    heard
+}
+
+/// Signals from a device, again and again as each is heard where its track
+/// is by then, until every one of `watches` has heard it.
+async fn heard_by_all(device: &Session, said: &str, watches: &[Rc<RefCell<HashSet<Vec<u8>>>>]) {
+    let started = tokio::time::Instant::now();
+    for group in 0.. {
+        let heard: Vec<bool> = watches
+            .iter()
+            .map(|heard| heard.borrow().contains(said.as_bytes()))
+            .collect();
+        if heard.iter().all(|heard| *heard) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{said}: {heard:?}"
+        );
+        signal(device, 6, group, said.as_bytes()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A device that moves from one core relay to another is still heard where
+/// a third one is watched: the relay it moves to had its track from a peer,
+/// which it passes to no other, and has it itself now.
+#[tokio::test]
+async fn a_watch_hears_a_device_that_moves_between_two_other_core_relays() {
+    run(async {
+        let net = network().await;
+        let (mut servers, mut watches) = (Vec::new(), Vec::new());
+        for at in [&net.c1, &net.c2] {
+            let server = server(&net.pki, at).await;
+            let asked = server.subscribe_tracks(ns("xx/acme"), Parameters::default());
+            let watch = within(asked).await.unwrap();
+            watches.push(hears(&server));
+            servers.push((server, watch));
+        }
+        let mut places: Vec<(Session, _)> = Vec::new();
+        for (round, at) in [&net.c3, &net.c1, &net.c3, &net.c2].into_iter().enumerate() {
+            let count = moqt_location::next_connect_count(0);
+            let device = device(&net.pki, at, "xx/acme/d1", count).await;
+            let publication = offer_out(&device, "xx/acme/d1").await;
+            // The old session goes once the new one is there.
+            if let Some((old, _)) = places.last() {
+                old.close(0, "moved");
+            }
+            heard_by_all(&device, &format!("from place {round}"), &watches).await;
+            places.push((device, publication));
+        }
+        // It leaves for good: no relay keeps the track, as two would that
+        // took it from each other.
+        places[3].0.close(0, "gone");
+        for relay in [&net.c1, &net.c2, &net.c3] {
+            until(|| relay.relay.stats().tracks == 0).await;
+        }
+    })
+    .await;
+}
+
+/// A device below a relay that hops from one core relay to another is heard
+/// at every core relay all along: where the relay was, where it goes and
+/// elsewhere. So is a device at a core relay where the one that hops is
+/// watched.
+#[tokio::test]
+async fn a_watch_loses_nothing_while_a_relay_below_hops() {
+    run(async {
+        let net = network().await;
+        let (l5, hops) = dual_homed(&net).await;
+        let count = moqt_location::next_connect_count(0);
+        let below = device(&net.pki, &l5, "xx/acme/d1", count).await;
+        let there = device(&net.pki, &net.c3, "xx/acme/d2", count).await;
+        until(|| net.at("xx/acme/d1", "c2")).await;
+        let (mut servers, mut watches) = (Vec::new(), Vec::new());
+        for at in [&net.c1, &net.c2, &net.c3, &l5] {
+            let server = server(&net.pki, at).await;
+            let asked = server.subscribe_tracks(ns("xx/acme"), Parameters::default());
+            let watch = within(asked).await.unwrap();
+            watches.push(hears(&server));
+            servers.push((server, watch));
+        }
+        let _below = offer_out(&below, "xx/acme/d1").await;
+        let _there = offer_out(&there, "xx/acme/d2").await;
+        heard_by_all(&below, "below", &watches).await;
+        heard_by_all(&there, "there", &watches).await;
+
+        assert!(l5.relay.hop_to("to-c1"));
+        let hopped = || l5.relay.stats().hops == hops + 1;
+        let (mut said, mut after) = (Vec::new(), 0);
+        while after < 20 {
+            after += u32::from(hopped());
+            let group = 1_000 + said.len() as u64;
+            for (device, name) in [(&below, "below"), (&there, "there")] {
+                let words = format!("{name} {group}");
+                signal(device, 6, group, words.as_bytes()).await;
+                said.push(words);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (heard, at) in watches.iter().zip(["c1", "c2", "c3", "l5"]) {
+            let heard = heard.borrow();
+            let lost: Vec<_> = said
+                .iter()
+                .filter(|words| !heard.contains(words.as_bytes()))
+                .collect();
+            assert!(lost.is_empty(), "at {at} of {}: lost {lost:?}", said.len());
+        }
+    })
+    .await;
+}
+
+/// A watch that took a device's track from the place the device is leaving,
+/// as that one offered it last, has it from the device's new place again
+/// once the old one lets go.
+#[tokio::test]
+async fn a_watch_goes_back_to_where_a_device_is_after_a_late_offer() {
+    run(async {
+        let net = network().await;
+        let server = server(&net.pki, &net.c2).await;
+        let asked = server.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _watch = within(asked).await.unwrap();
+        let watches = [hears(&server)];
+        let count = moqt_location::next_connect_count(0);
+        let new = device(&net.pki, &net.c1, "xx/acme/d1", count + 1).await;
+        let _there = offer_out(&new, "xx/acme/d1").await;
+        heard_by_all(&new, "from the new place", &watches).await;
+        let old = device(&net.pki, &net.c3, "xx/acme/d1", count).await;
+        let _late = offer_out(&old, "xx/acme/d1").await;
+        heard_by_all(&old, "from the old place", &watches).await;
+        old.close(0, "moved");
+        heard_by_all(&new, "from the new place again", &watches).await;
+    })
+    .await;
+}
+
+/// A publisher that lets go of a track without a word has not ended it: not
+/// when it takes an offer back that nobody had answered, nor when it drops
+/// one that was taken. Who waits for the track has it once it is offered
+/// again.
+#[tokio::test]
+async fn a_track_whose_publisher_lets_go_of_it_has_not_ended() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, None, "c1");
+        // It watches and never answers an offer.
+        let silent = server(&pki, &c1).await;
+        let asked = silent.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _watch = within(asked).await.unwrap();
+        let count = moqt_location::next_connect_count(0);
+        let device = device(&pki, &c1, "xx/acme/d1", count).await;
+        let offer = || {
+            let name = b"out".to_vec();
+            device.publish(
+                ns("xx/acme/d1"),
+                name,
+                6,
+                Parameters::default(),
+                properties(),
+            )
+        };
+        let unanswered = tokio::time::timeout(Duration::from_millis(200), offer()).await;
+        assert!(unanswered.is_err(), "answered");
+
+        let listener = server(&pki, &c1).await;
+        let held = waiting_for(&listener, "xx/acme/d1", b"out");
+        let mut subscription = within(held).await.unwrap().unwrap();
+        for said in ["first", "second"] {
+            let publication = within(offer()).await.expect(said);
+            signal(&device, 6, 1, said.as_bytes()).await;
+            assert_eq!(received(&listener).await, said.as_bytes());
+            drop(publication);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ended = tokio::time::timeout(Duration::from_millis(50), subscription.done()).await;
+        assert!(ended.is_err(), "ended: {ended:?}");
+        // The one that waits leaves: the relay looks for the track no more,
+        // though one that did not ask to wait was given it.
+        let watcher = server(&pki, &c1).await;
+        let asked = watcher.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _second_watch = within(asked).await.unwrap();
+        let heard = hears(&watcher);
+        let publication = within(offer()).await.unwrap();
+        heard_by_all(&device, "third", &[heard]).await;
+        drop(publication);
+        until(|| c1.relay.stats().waiting == 1).await;
+        drop(subscription);
+        until(|| c1.relay.stats().waiting == 0 && c1.relay.stats().tracks == 0).await;
+    })
+    .await;
+}
+
+/// Two ask for a track that a device here has not answered for yet, only
+/// the first says it waits. It leaves: the other has the track all the same.
+#[tokio::test]
+async fn a_track_about_to_be_answered_stays_for_one_that_does_not_wait() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, None, "c1");
+        let count = moqt_location::next_connect_count(0);
+        let device = device(&pki, &c1, "xx/acme/d1", count).await;
+        let announcing = device.publish_namespace(ns("xx/acme/d1"), Parameters::default());
+        let _announced = within(announcing).await.unwrap();
+        let (first, second) = (server(&pki, &c1).await, server(&pki, &c1).await);
+        let waits = waiting_for(&first, "xx/acme/d1", b"out");
+        let asked = within(device.accept_request()).await.unwrap();
+        let request = within(asked.request()).await.unwrap().unwrap();
+        let asking = second.clone();
+        let other = spawn_local(async move {
+            let name = b"out".to_vec();
+            asking
+                .subscribe(ns("xx/acme/d1"), name, Parameters::default())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waits.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let accepted = Message::SubscribeOk {
+            track_alias: 6,
+            parameters: Parameters::default(),
+            properties: properties(),
+        };
+        let _responder = within(request.accept(accepted)).await;
+        assert!(
+            within(other).await.unwrap().is_ok(),
+            "the other was sent away"
+        );
+    })
+    .await;
+}
+
+/// With no location server left the watch goes on at the core relays known
+/// so far, also at one that was away for longer than a try to reach it.
+#[tokio::test]
+async fn a_watch_goes_on_without_a_location_server() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, Some(&locations), "c1");
+        let c2 = relay(&pki, Some(&locations), "c2");
+        locator(&pki, &locations, &c1, &[]);
+        let watcher = server(&pki, &c1).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        let _first = heard_from(&pki, &c2, "xx/acme/d1", &watcher).await;
+        locations.endpoint.close(0u32.into(), b"gone");
+        until(|| locations.server.lookup(b"xx/acme/d1").is_none()).await;
+        let _second = heard_from(&pki, &c2, "xx/acme/d2", &watcher).await;
+        c2.relay.shutdown();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let endpoint = within(async {
+            loop {
+                match Endpoint::server(pki.server(), c2.address) {
+                    Ok(endpoint) => return endpoint,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await;
+        let back = Named {
+            relay: Relay::with_locations(Limits::default(), "c2"),
+            address: c2.address,
+        };
+        let serving = back.relay.clone();
+        spawn_local(async move { serving.serve(endpoint).await });
+        let _third = heard_from(&pki, &back, "xx/acme/d3", &watcher).await;
+    })
+    .await;
+}
+
+/// A core relay that no location server names any more, and that does not
+/// answer, is not asked for ever.
+#[tokio::test]
+async fn a_core_relay_that_is_gone_is_asked_no_more() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let silent = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+        let c1 = relay(&pki, Some(&locations), "c1");
+        locator(&pki, &locations, &c1, &[]);
+        let watcher = server(&pki, &c1).await;
+        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
+            .await
+            .unwrap();
+        // It pushes to the location server, and nobody answers where it says.
+        let pushing = Endpoint::client(loopback()).unwrap();
+        spawn_local(moqt_location::push_to(
+            moqt_location::Feed::new(),
+            moqt_location::CoreRelay {
+                name: "c2".to_string(),
+                core: None,
+                addresses: Addresses {
+                    internal: vec![silent.local_addr().unwrap()],
+                    public: Vec::new(),
+                },
+            },
+            pushing.clone(),
+            pki.client(),
+            locations.pushed,
+            "localhost".to_string(),
+            |_| {},
+        ));
+        let mut packet = [0; 2048];
+        within(silent.recv_from(&mut packet)).await.unwrap();
+        pushing.close(0u32.into(), b"gone");
+        // One try takes 2 s and the next begins within 1 s: after 3.5 s of
+        // nothing there is none.
+        let quiet = async {
+            let pause = Duration::from_millis(3_500);
+            while let Ok(read) = tokio::time::timeout(pause, silent.recv_from(&mut packet)).await {
+                read.unwrap();
+            }
+        };
+        within(quiet).await;
     })
     .await;
 }

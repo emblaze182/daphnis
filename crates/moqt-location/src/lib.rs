@@ -46,6 +46,7 @@ pub use addresses::{Addresses, ADDRESSES_OPTION, MAX_ADDRESSES};
 pub use directory::{Applied, Directory, DirectoryStats, Found};
 pub use feed::{Feed, PORTION};
 pub use hash::{NameHasher, NameMap};
+pub use server::relays::CoreRelays;
 pub use server::{Followed, Located, LocationServer, FILL_TIME};
 
 use moqt::session::Role;
@@ -79,6 +80,9 @@ pub struct CoreRelay {
 /// GOAWAY, as when the location server renews its certificate, it
 /// moves make before break: it pushes over a new session first, and the
 /// old one goes a moment later, so the server never loses the devices.
+/// `told` is given the core relays of the region, this one among them, as
+/// the server says them: at once, and whenever that changes.
+/// Dropped, it ends the push and closes its session at once.
 /// Says on stderr when it does not reach the server, and when it does
 /// again. Must run inside a `tokio::task::LocalSet`.
 pub async fn push_to(
@@ -88,6 +92,7 @@ pub async fn push_to(
     config: quinn::ClientConfig,
     address: SocketAddr,
     server_name: String,
+    told: impl Fn(CoreRelays) + Clone + 'static,
 ) {
     let server = format!("location server {server_name}");
     let connect = || async {
@@ -116,21 +121,27 @@ pub async fn push_to(
         if let Some(session) = session {
             window = FIRST_WINDOW;
             // Its own task, so the old push goes on while the next starts.
-            let mut pushing = tokio::task::spawn_local({
+            let task = tokio::task::spawn_local({
                 let (feed, relay, session) = (feed.clone(), relay.clone(), session.clone());
-                async move { feed.push_as(&session, &relay.name, relay.core).await }
+                let told = told.clone();
+                async move {
+                    tokio::select! {
+                        ended = feed.push_as(&session, &relay.name, relay.core) => ended,
+                        never = server::relays::follow(&session, told) => match never {},
+                    }
+                }
             });
+            let mut pushing = Pushing { task, session };
             tokio::select! {
-                ended = &mut pushing => {
+                ended = &mut pushing.task => {
                     moqt_quic::esay!("location server {address}: push ended: {ended:?}");
                 }
-                Ok(_) = session.goaway_received() => {
+                Ok(_) = pushing.session.goaway_received() => {
                     // A GOAWAY names no other server here: the same one.
                     next = connect().await;
                     tokio::task::spawn_local(async move {
                         tokio::time::sleep(MOVE_OVERLAP).await;
-                        pushing.abort();
-                        session.close(moqt::session_error::NO_ERROR, "moved");
+                        drop(pushing);
                     });
                     if next.is_some() {
                         continue;
@@ -140,6 +151,21 @@ pub async fn push_to(
         }
         tokio::time::sleep(jitter(window)).await;
         window = (window * 2).min(LONGEST_WINDOW);
+    }
+}
+
+/// A push, in a task of its own. Dropped, as when the relay stops, it ends,
+/// and the location server hears so at once, not by the relay's silence.
+struct Pushing {
+    task: tokio::task::JoinHandle<Result<(), moqt_quic::Error>>,
+    session: Session,
+}
+
+impl Drop for Pushing {
+    fn drop(&mut self) {
+        self.task.abort();
+        let no_error = moqt::session_error::NO_ERROR;
+        self.session.close(no_error, "this push is over");
     }
 }
 

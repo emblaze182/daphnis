@@ -374,6 +374,7 @@ async fn a_location_server_gets_the_devices_from_another_one() {
                 config,
                 pushed,
                 "localhost".to_string(),
+                |_| {},
             ));
             line_with(&first_lines, "devices: 100,").await;
 

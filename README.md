@@ -167,11 +167,11 @@ Measured with the project's own tools; the commands, the machines and every figu
 
 ## How it is checked
 
-635 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+651 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
 
 ## Not built yet
 
-Among others: what is watched by prefix is heard only from core relays given by hand, not from every region; a relay of several cores cannot link up to a relay above; a server in a call is not moved when its relay drains; MoQT's priorities, delivery timeouts and authorization tokens are not handled. A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side is not built. The whole list: [Where it stands](handbook/overview/status.md).
+Among others: what is watched by prefix is heard from every core relay of the region, not from other regions; a relay of several cores cannot link up to a relay above; a server in a call is not moved when its relay drains; MoQT's priorities, delivery timeouts and authorization tokens are not handled. A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side is not built. The whole list: [Where it stands](handbook/overview/status.md).
 
 ## Building and testing
 

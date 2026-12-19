@@ -291,10 +291,11 @@
 //! location servers' lookup addresses (tried in order), and a device found
 //! at another core relay is subscribed to there, over a link to that relay
 //! at the addresses the location servers give with its name. One given by
-//! hand, `--peer NAME=ADDRESS` (repeated for each), is tried before those,
-//! and what sessions here watch under a prefix is asked of the relays given
-//! so only. It needs `--name`. `--lookup-trust` and `--peer-trust` are the certificates (or
-//! issuers) of the location servers and of the peers, in DER form;
+//! hand, `--peer NAME=ADDRESS` (repeated for each), is tried before those.
+//! What sessions here watch under a prefix is asked of every core relay the
+//! location servers name as of this region, and of those given by hand. It
+//! needs `--name`. `--lookup-trust` and `--peer-trust` are the certificates
+//! (or issuers) of the location servers and of the peers, in DER form;
 //! `--peer-trust` defaults to `--lookup-trust`. `--lookup-name` is the
 //! name in the location servers' certificates (`localhost` by default).
 //!
@@ -1245,6 +1246,8 @@ fn main() -> Result<(), Failure> {
                 },
             ));
         }
+        // The sockets whose sessions are to hear of it when the relay stops.
+        let mut endpoints = vec![endpoint.clone()];
         if let Some((lookup_config, peer_config)) = locating {
             let lookups = moqt_location::lookup::LookupClient::new(
                 any_endpoint()?,
@@ -1252,10 +1255,12 @@ fn main() -> Result<(), Failure> {
                 lookup_servers,
                 &lookup_name,
             );
+            let linking = any_endpoint()?;
+            endpoints.push(linking.clone());
             relay.set_locator(Locator {
                 lookups,
                 peers,
-                endpoint: any_endpoint()?,
+                endpoint: linking,
                 config: peer_config,
                 server_name: "localhost".to_string(),
             });
@@ -1272,9 +1277,11 @@ fn main() -> Result<(), Failure> {
                     Some(local) => format!("{address}@{local}"),
                     None => address.to_string(),
                 };
+                let linking = quinn::Endpoint::client(from)?;
+                endpoints.push(linking.clone());
                 links.push(moqt_relay::links::Link {
                     name,
-                    endpoint: quinn::Endpoint::client(from)?,
+                    endpoint: linking,
                     config: config.clone(),
                     quiet: quiet.clone(),
                     address: *address,
@@ -1304,8 +1311,10 @@ fn main() -> Result<(), Failure> {
             }
         }
         if let Some(config) = location_config {
+            let pushing = any_endpoint()?;
+            endpoints.push(pushing.clone());
             relay.push_locations(
-                any_endpoint()?,
+                pushing,
                 config,
                 &location_servers,
                 &location_server_name,
@@ -1344,8 +1353,7 @@ fn main() -> Result<(), Failure> {
         stop_on_signal(&relay, drain, drain_asks).await?;
         relay.shutdown();
         let _ = serving.await;
-        // Sessions closed, their last packets out, then the program ends.
-        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        last_packets_out(&endpoints).await;
         say!("moqt-relay stopped");
         Ok(())
     })
@@ -1457,6 +1465,17 @@ struct Reporting {
     directors: Vec<(String, SocketAddr)>,
     lookup: Option<moqt_relay::Lookup>,
     about: moqt_relay::Reporting,
+}
+
+/// Waits, for 2 s at most, until the sessions closed as the relay stopped
+/// have said so to the other side, on each of these sockets.
+async fn last_packets_out(endpoints: &[quinn::Endpoint]) {
+    let idle = async {
+        for endpoint in endpoints {
+            endpoint.wait_idle().await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), idle).await;
 }
 
 /// A socket for addresses that may be IPv4 or IPv6: a dual-stack one where
@@ -1902,9 +1921,13 @@ fn run_core(
         };
         relay.set_credentials(start.credentials);
         relay.set_register(register);
+        // The sockets whose sessions are to hear of it when the relay stops.
+        let mut endpoints = vec![endpoint.clone()];
         // Each core pushes its own devices.
         if let Some((config, servers, server_name, addresses)) = start.locations {
-            relay.push_locations(any_endpoint()?, config, &servers, &server_name, addresses);
+            let pushing = any_endpoint()?;
+            endpoints.push(pushing.clone());
+            relay.push_locations(pushing, config, &servers, &server_name, addresses);
         }
         // Each core reports its own state.
         if let Some(reporting) = start.reporting {
@@ -1925,10 +1948,12 @@ fn run_core(
                 locating.lookup_servers,
                 &locating.lookup_name,
             );
+            let linking = any_endpoint()?;
+            endpoints.push(linking.clone());
             relay.set_locator(Locator {
                 lookups,
                 peers: locating.peers,
-                endpoint: any_endpoint()?,
+                endpoint: linking,
                 config: locating.peer_config,
                 server_name: "localhost".to_string(),
             });
@@ -1998,7 +2023,7 @@ fn run_core(
         }
         relay.shutdown();
         let _ = serving.await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        last_packets_out(&endpoints).await;
         Ok(())
     };
     local.block_on(&runtime, async move {

@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **635 saved tests** run on every change (`./run test`); 28 more are run by
+- **651 saved tests** run on every change (`./run test`); 29 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 635 run over real QUIC on
+  which needs a network of its own. Most of the 651 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.

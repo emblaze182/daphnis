@@ -98,6 +98,7 @@ async fn a_renewed_location_server_moves_its_relays_and_askers_without_losing_a_
                 client_config(roots.clone(), limits()).unwrap(),
                 pushed_at,
                 "localhost".to_string(),
+                |_| {},
             ));
             feed.arrived(b"xx/acme/d1", 3, 1);
             let asker = Rc::new(LookupClient::new(
