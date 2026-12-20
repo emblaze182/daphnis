@@ -34,8 +34,23 @@
 //!   its own devices still reach it. Joined again `--down` s later.
 //! - `stop`: one of its core relays is told to stop (SIGTERM), and not
 //!   started again.
+//! - `site`: nothing passes between its devices' network, where its local
+//!   relay is too, and any other: the line of a site is down.
+//! - `near`: nothing passes between that network and its own region's
+//!   servers; the other regions still reach it.
 //!
-//! Usage: moqt-idle-load --part regions [--fault dark|power|island|stop]
+//! A line that goes bad again and again: with `--times`, the cut of `dark`,
+//! `island`, `site` and `near` is made that often, each `--down` s long and
+//! `--up` s after the last one ended. `--loss` is the share of packets lost
+//! while it is cut, 100 % unless given, and after a comma the share lost
+//! between two cuts, none unless given. How often the core relays were
+//! connected to meanwhile by other relays is in the lines `LINKS`. Of the
+//! struck site's devices, `device-below-the-line` hangs on its local relay,
+//! `device-behind-the-line` straight on a core relay, across the line.
+//!
+//! Usage: moqt-idle-load --part regions
+//!            [--fault dark|power|island|stop|site|near]
+//!            [--times N] [--up S] [--loss PERCENT[,PERCENT]]
 //!            [--ways MS,MS,...] [--access MS] [--relays N] [--cores N]
 //!            [--devices N] [--below N] [--calls N] [--sample N]
 //!            [--keepalive S] [--idle S] [--silence S] [--valid-for S]
@@ -121,6 +136,8 @@ enum Fault {
     Power,
     Island,
     Stop,
+    Site,
+    Near,
 }
 
 struct Plan {
@@ -143,8 +160,31 @@ struct Plan {
     settle: Duration,
     steady: Duration,
     down: Duration,
+    /// How often the line is cut, and how long it is whole in between.
+    times: u32,
+    up: Duration,
+    /// The share of packets lost while it is cut and in between, in percent.
+    loss: [f64; 2],
     after: Duration,
     files: PathBuf,
+}
+
+impl Plan {
+    /// The share of packets the struck line loses from each of these times
+    /// after the fault on.
+    fn line(&self) -> Vec<(Duration, f64)> {
+        let each = self.down + self.up;
+        let mut line: Vec<(Duration, f64)> = (0..self.times)
+            .flat_map(|time| {
+                let cut = each * time;
+                [(cut, self.loss[0]), (cut + self.down, self.loss[1])]
+            })
+            .collect();
+        if let Some((_, after)) = line.last_mut() {
+            *after = 0.0;
+        }
+        line
+    }
 }
 
 /// The ways between regions from the round trips of each pair, in order.
@@ -271,7 +311,7 @@ fn networks(plan: &Plan) -> Result<(), Failure> {
             command(&format!(
                 "tc -n {name} qdisc add dev eth0 parent 1:{band:x} handle {:x}: {}",
                 16 + band,
-                netem(plan, *from, *to, false)
+                netem(plan, *from, *to, 0.0)
             ))?;
             command(&format!(
                 "tc -n {name} filter add dev eth0 parent 1: protocol ip prio 1 u32 \
@@ -283,30 +323,33 @@ fn networks(plan: &Plan) -> Result<(), Failure> {
     Ok(())
 }
 
-fn netem(plan: &Plan, from: Place, to: Place, cut: bool) -> String {
+fn netem(plan: &Plan, from: Place, to: Place, loss: f64) -> String {
     format!(
-        "netem delay {}us limit {DELAYED} loss {}%",
+        "netem delay {}us limit {DELAYED} loss {loss}%",
         delay(plan, from, to).as_micros(),
-        if cut { 100 } else { 0 }
     )
 }
 
-/// Cuts the struck region's servers off as `--fault` says, or joins them.
-/// What was on its way still arrives.
-fn cut(plan: &Plan, cut: bool) -> Result<(), Failure> {
+/// Makes the line `--fault` strikes lose this share of its packets. What
+/// was on its way still arrives.
+fn lose(plan: &Plan, loss: f64) -> Result<(), Failure> {
     let places = places(plan.ways.len());
-    let struck = |place: Place| place.region == STRUCK && !place.devices;
+    let site = matches!(plan.fault, Fault::Site | Fault::Near);
+    let struck = |place: Place| place.region == STRUCK && place.devices == site;
+    let between = |from: Place, to: Place| match plan.fault {
+        Fault::Island => from.region != to.region,
+        Fault::Near => from.region == to.region,
+        _ => true,
+    };
     for from in &places {
         for (at, to) in places.iter().enumerate() {
-            let apart = struck(*from) != struck(*to)
-                && (plan.fault == Fault::Dark || from.region != to.region);
-            if apart {
+            if struck(*from) != struck(*to) && between(*from, *to) {
                 let band = at + 2;
                 command(&format!(
                     "tc -n {} qdisc change dev eth0 parent 1:{band:x} handle {:x}: {}",
                     from.name(),
                     16 + band,
-                    netem(plan, *from, *to, cut)
+                    netem(plan, *from, *to, loss)
                 ))?;
             }
         }
@@ -513,7 +556,7 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
                 .server_role(ServerRole::CoreRelay, &name, &host)
                 .map_err(failed)?;
             let more = format!(
-                "--name {name} --listen {at} --internal {at} --announce {at} --cores {} \
+                "--name {name} --listen {at} --internal {at} --announce {at} --stats 1 --cores {} \
                  --reset-key {} --device-issuer {trust} --location-server {} \
                  --location-trust {trust} --location-server-name {ls} --lookup {} \
                  --lookup-trust {trust} --lookup-name {ls} --region r{} \
@@ -553,7 +596,7 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
             .map(|at| format!(" --director d{}={}", at + 1, director_at(at)))
             .collect();
         let more = format!(
-            "--name {name} --listen {} --device-issuer {trust} --upstream directors \
+            "--name {name} --listen {} --stats 1 --device-issuer {trust} --upstream directors \
              --upstream-trust {trust} --director-trust {trust}{directors}",
             local_relay_at(region),
         );
@@ -665,6 +708,8 @@ struct World {
     /// Frames each way of each call was sent.
     frames: AtomicU64,
     struck: AtomicBool,
+    /// Sessions the devices and the servers opened at core relays.
+    opened: AtomicU64,
 }
 
 impl World {
@@ -704,7 +749,7 @@ impl World {
     fn takes(&self, relay: Option<(usize, usize)>) -> bool {
         match self.plan.fault {
             Fault::Dark | Fault::Power => relay.is_some_and(|(region, _)| region == STRUCK),
-            Fault::Island => false,
+            Fault::Island | Fault::Site | Fault::Near => false,
             Fault::Stop => relay == Some((STRUCK, 0)),
         }
     }
@@ -817,7 +862,10 @@ async fn device(world: Arc<World>, index: usize) -> Result<(), Failure> {
     let connect = async |relay: &Relay, count: &mut u64| {
         *count = moqt_location::next_connect_count(*count);
         let options = vec![KeyValue::Int(moqt_location::CONNECT_COUNT_OPTION, *count)];
-        open(endpoint, config.clone(), relay, options).await
+        let opened = open(endpoint, config.clone(), relay, options).await;
+        let there = opened.is_some() && relay.at != BELOW;
+        world.opened.fetch_add(u64::from(there), Relaxed);
+        opened
     };
     loop {
         if !own.below && (relays.is_empty() || Instant::now() >= held_until) {
@@ -1122,6 +1170,7 @@ async fn serve(world: Arc<World>, region: usize, seat: usize) -> Result<(), Fail
             tokio::time::sleep(AGAIN).await;
             continue;
         };
+        world.opened.fetch_add(1, Relaxed);
         held.send_replace(Some(session.clone()));
         while let Ok(datagram) = session.read_datagram().await {
             if let Some((VOICE, leg, group, sent)) = read(&datagram) {
@@ -1347,6 +1396,9 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
         settle: Duration::from_secs(35),
         steady: Duration::from_secs(10),
         down: Duration::from_secs(120),
+        times: 1,
+        up: Duration::from_secs(10),
+        loss: [100.0, 0.0],
         after: Duration::from_secs(40),
         files: std::env::temp_dir().join("regions"),
     };
@@ -1361,6 +1413,8 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
                     "power" => Fault::Power,
                     "island" => Fault::Island,
                     "stop" => Fault::Stop,
+                    "site" => Fault::Site,
+                    "near" => Fault::Near,
                     other => return Err(format!("unknown fault {other}").into()),
                 }
             }
@@ -1380,10 +1434,19 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
             "--settle" => plan.settle = seconds()?,
             "--steady" => plan.steady = seconds()?,
             "--down" => plan.down = seconds()?,
+            "--times" => plan.times = value.parse::<u32>()?.max(1),
+            "--up" => plan.up = seconds()?,
+            "--loss" => {
+                let (cut, between) = value.split_once(',').unwrap_or((value, "0"));
+                plan.loss = [cut.parse()?, between.parse()?];
+            }
             "--after" => plan.after = seconds()?,
             "--files" => plan.files = value.into(),
             other => return Err(format!("unknown option {other}").into()),
         }
+    }
+    if plan.times > 1 && matches!(plan.fault, Fault::Power | Fault::Stop) {
+        return Err("--times is for a line that is cut: dark, island, site or near".into());
     }
     Ok(plan)
 }
@@ -1479,6 +1542,7 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
         stop: AtomicBool::new(false),
         frames: AtomicU64::new(0),
         struck: AtomicBool::new(false),
+        opened: AtomicU64::new(0),
         plan,
     })
 }
@@ -1561,12 +1625,14 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
     }
     .map(|relay| server_name(ServerRole::CoreRelay, &relay_name(STRUCK, relay)))
     .collect();
+    let line = plan.line();
+    let counted = counted(&world, programs);
     world.struck.store(true, Relaxed);
     let fault = world.now();
     let struck_program =
         |program: &Program| program.place.region == STRUCK && !program.place.devices;
     match plan.fault {
-        Fault::Dark | Fault::Island => cut(plan, true)?,
+        Fault::Dark | Fault::Island | Fault::Site | Fault::Near => lose(plan, line[0].1)?,
         Fault::Power => {
             let struck = programs
                 .iter_mut()
@@ -1585,7 +1651,9 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
     }
     eprintln!("progress: fault {:?} at {fault} ms", plan.fault);
     let directors: Vec<_> = (0..regions)
-        .filter(|director| *director != STRUCK || plan.fault == Fault::Stop)
+        .filter(|director| {
+            *director != STRUCK || matches!(plan.fault, Fault::Stop | Fault::Site | Fault::Near)
+        })
         .map(|director| {
             let watching = watch_director(world.clone(), director, gone.clone());
             (director, tokio::spawn(watching))
@@ -1593,21 +1661,15 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
         .collect();
     let mut timeline: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut joined = 0;
-    let whole = plan.down + plan.after;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.tick().await;
-    while world.now() < fault + whole.as_millis() as u64 {
-        tick.tick().await;
-        programs.iter_mut().for_each(Program::sample);
-        let mut at = vec![0; regions * plan.relays + 1];
-        for device in devices.iter().filter(|device| !device.below) {
-            at[usize::from(device.at.load(Relaxed))] += 1;
-        }
-        timeline.push((world.now() - fault, at));
-        if joined == 0 && world.now() >= fault + plan.down.as_millis() as u64 {
-            joined = world.now();
+    let begun = tokio::time::Instant::now();
+    let last = line.last().map_or(plan.down, |(at, _)| *at);
+    let mut changes = line.into_iter().skip(1).peekable();
+    let mut second = Duration::from_secs(1);
+    while second <= last + plan.after {
+        if let Some((at, loss)) = changes.next_if(|(at, _)| *at <= second) {
+            tokio::time::sleep_until(begun + at).await;
             match plan.fault {
-                Fault::Dark | Fault::Island => cut(plan, false)?,
+                Fault::Dark | Fault::Island | Fault::Site | Fault::Near => lose(plan, loss)?,
                 Fault::Power => {
                     for program in programs
                         .iter_mut()
@@ -1618,8 +1680,22 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
                 }
                 Fault::Stop => {}
             }
-            eprintln!("progress: joined again at {joined} ms");
+            joined = world.now();
+            match plan.fault {
+                Fault::Power => eprintln!("progress: started again at {joined} ms"),
+                Fault::Stop => {}
+                _ => eprintln!("progress: the line loses {loss} % from {joined} ms on"),
+            }
+            continue;
         }
+        tokio::time::sleep_until(begun + second).await;
+        second += Duration::from_secs(1);
+        programs.iter_mut().for_each(Program::sample);
+        let mut at = vec![0; regions * plan.relays + 1];
+        for device in devices.iter().filter(|device| !device.below) {
+            at[usize::from(device.at.load(Relaxed))] += 1;
+        }
+        timeline.push((world.now() - fault, at));
     }
     world.stop.store(true, Relaxed);
     let sent = world.frames.load(Relaxed);
@@ -1640,6 +1716,7 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
             after(first_not),
         );
     }
+    links(&world, programs, &counted);
     for program in programs.iter() {
         println!(
             "CPU {} most_in_a_second={:.2}",
@@ -1651,6 +1728,69 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
         println!("T {:.0} {}", at as f64 / 1000.0, counts.join(" "));
     }
     known(&world).await
+}
+
+/// What a relay counts, by the names in its `--stats`: handshakes done, hops
+/// from one link up to another, and tracks looked for anew.
+const COUNTERS: [&str; 4] = ["handshakes_hybrid", "handshakes_p256", "hops", "rerouted"];
+
+/// The counters in the last whole line of a relay's `--stats`, 0 before the
+/// first one. A name that is not there is a fault of this tool, not a 0.
+fn counters(said: &str) -> [u64; 4] {
+    let whole = said.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    let Some(last) = whole.lines().rev().find(|line| line.contains("Stats {")) else {
+        return [0; 4];
+    };
+    COUNTERS.map(|name| {
+        let value = last.split(&format!(" {name}: ")).nth(1);
+        let digits = value.and_then(|value| value.split([',', ' ']).next());
+        let count = digits.and_then(|digits| digits.parse().ok());
+        count.unwrap_or_else(|| panic!("no {name} in {last}"))
+    })
+}
+
+/// What each relay has counted so far, 0 for the programs that are none, and
+/// the sessions that the devices and the servers opened at core relays.
+fn counted(world: &World, programs: &[Program]) -> (Vec<[u64; 4]>, u64) {
+    let said = |program: &Program| {
+        if program.program != "moqt-relay" {
+            return [0; 4];
+        }
+        let file = world.plan.files.join(format!("{}.out", program.name));
+        counters(&std::fs::read_to_string(file).unwrap_or_default())
+    };
+    (
+        programs.iter().map(said).collect(),
+        world.opened.load(Relaxed),
+    )
+}
+
+/// How often core relays were connected to since the fault by relays, all
+/// but what the devices and the servers opened; and what each counted.
+fn links(world: &World, programs: &[Program], before: &(Vec<[u64; 4]>, u64)) {
+    let (now, opened) = counted(world, programs);
+    let mut handshakes = 0;
+    for ((program, now), before) in programs.iter().zip(&now).zip(&before.0) {
+        if program.program != "moqt-relay" {
+            continue;
+        }
+        // One started again counts from 0.
+        let since = |at: usize| now[at].checked_sub(before[at]).unwrap_or(now[at]);
+        if !program.place.devices {
+            handshakes += since(0) + since(1);
+        }
+        println!(
+            "LINKS {} handshakes={} hops={} tracks_looked_for_anew={}",
+            program.name,
+            since(0) + since(1),
+            since(2),
+            since(3)
+        );
+    }
+    println!(
+        "LINKS opened_by_relays_at_core_relays={}",
+        handshakes.saturating_sub(opened - before.1)
+    );
 }
 
 /// What the devices, the rings and the calls went through.
@@ -1666,12 +1806,17 @@ fn report(
     let devices = &world.devices;
     println!(
         "TRIAL fault={:?} regions={regions} devices={} keepalive_s={} idle_s={} silence_s={} \
-         down_s={}",
+         times={} down_s={} up_s={} loss={},{} over_after_s={}",
         plan.fault,
         devices.len(),
         plan.keepalive.as_secs(),
         plan.idle.as_secs(),
         plan.silence.as_secs_f64(),
+        plan.times,
+        plan.down.as_secs_f64(),
+        plan.up.as_secs_f64(),
+        plan.loss[0],
+        plan.loss[1],
         (joined.saturating_sub(fault)) as f64 / 1000.0,
     );
     // The proof that the distances are there: voice one way, by the
@@ -1835,6 +1980,10 @@ fn report(
             Fault::Dark | Fault::Power if there => "server-lost",
             Fault::Island if there != here => "between-the-cut",
             Fault::Stop if there && leg.seat == 0 => "server-lost",
+            Fault::Site | Fault::Near if device.region == STRUCK && device.below => {
+                "device-below-the-line"
+            }
+            Fault::Site | Fault::Near if device.region == STRUCK => "device-behind-the-line",
             _ if world.takes(relay) && device.below => "device-below-lost-relay",
             _ if world.takes(relay) => "device-lost-relay",
             _ => "apart",
@@ -1870,10 +2019,12 @@ fn report(
                 }
             }
             println!(
-                "CALLS {kind} {way} legs={} lost_before={before} lost_after={lost} late={late} \
+                "CALLS {kind} {way} legs={} lost_before={before} lost_after={lost} \
+                 lost_s_each={:.2} late={late} \
                  latest_ms={latest} twice={twice} \
                  gap_ms {} | hurt={} last_lost_ms {} | silent_at_end={silent_at_end}",
                 legs.len(),
+                (lost * frame) as f64 / 1000.0 / legs.len().max(1) as f64,
                 spread_of(most),
                 until.len(),
                 spread_of(until.clone()),
@@ -1954,6 +2105,49 @@ mod tests {
             super::ways("90,160").is_err(),
             "no number of regions has two pairs"
         );
+    }
+
+    #[test]
+    fn a_line_cut_again_and_again_is_whole_in_between_and_at_the_end() {
+        let words: Vec<String> = words("--fault site --times 3 --down 3 --up 10 --loss 100,5");
+        let seconds = |plan: &Plan| -> Vec<(u64, f64)> {
+            let line = plan.line().into_iter();
+            line.map(|(at, loss)| (at.as_secs(), loss)).collect()
+        };
+        assert_eq!(
+            seconds(&options(&words).unwrap()),
+            [
+                (0, 100.0),
+                (3, 5.0),
+                (13, 100.0),
+                (16, 5.0),
+                (26, 100.0),
+                (29, 0.0)
+            ]
+        );
+        assert_eq!(
+            seconds(&options(&[]).unwrap()),
+            [(0, 100.0), (120, 0.0)],
+            "once, unless told otherwise"
+        );
+        for fault in ["dark", "island", "near"] {
+            assert!(options(&super::words(&format!("--fault {fault} --times 2"))).is_ok());
+        }
+        for fault in ["stop", "power"] {
+            assert!(options(&super::words(&format!("--fault {fault} --times 2"))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_relays_counters_are_read_from_what_it_said_last() {
+        let said = "listening\n\
+            Stats { sessions: 2, handshakes: 0, handshakes_hybrid: 3, handshakes_p256: 0, hops: 1, hops_unsettled: 9, rerouted: 4 }\n\
+            Stats { sessions: 2, handshakes: 7, handshakes_hybrid: 12, handshakes_p256: 5, hops: 2, hops_unsettled: 9, rerouted: 40 }\n\
+            LinkStatus { name: \"c11\" }\n";
+        assert_eq!(counters(said), [12, 5, 2, 40]);
+        let cut_short = format!("{said}Stats {{ sessions: 2, handshakes: 9, handsh");
+        assert_eq!(counters(&cut_short), [12, 5, 2, 40], "a line half written");
+        assert_eq!(counters("listening\n"), [0; 4]);
     }
 
     #[test]

@@ -87,7 +87,7 @@ print what it gave; repeat them yourself before comparing.
 | `director-test` | What relays' reports and answers cost a director |
 | `device-auth-test` | Relay CPU per handshake with and without device certificates |
 | `moqt-drain-test` | A drain between two core relays with calls that move |
-| `moqt-regions-test` | Three regions with real distances between them, one of them lost in four ways |
+| `moqt-regions-test` | Three regions with real distances between them, one of them lost in four ways, or a line that fails again and again |
 | `discovery-test` | Local discovery over IPv6, on a dummy interface; IPv4 is in `./run test` |
 | `buffer-test`, `idle-cost` | Bare QUIC: UDP buffers, cores and sockets, idle cost |
 | `moqt-profile`, `device-cert-profile` | Where the relay spends its time, with perf |

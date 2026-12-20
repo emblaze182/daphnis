@@ -68,19 +68,34 @@ And one for a whole network in one container, `--part regions`, which
 region in a Linux network of its own, with `netem` delaying what passes
 between them by real distances (`--ways`, round trips in ms: 90, 160 and 220
 unless given). Devices, calls and a ring a second go between all of them;
-then the first region is struck (`--fault`; the script runs all four side by
-side, or those `FAULTS` names):
+then the first region is struck (`--fault`; the script runs the first four
+side by side, or those `FAULTS` names):
 
 - `dark`: cut off from everything, its own devices too;
 - `power`: all its programs killed, and started again later;
 - `island`: cut off from the other regions only;
-- `stop`: one of its core relays told to stop.
+- `stop`: one of its core relays told to stop;
+- `site`: its devices' network, with its local relay, cut off from
+  everything, as when the line of a site is down;
+- `near`: that network cut off from its own region's servers only.
 
 It prints when the devices were back and where, how long each kind of call
 was silent each way, how long each kind of ring did not arrive and why, when
 the directors stopped naming the lost relays, and what every location server
 knows at the end. How long the fault lasts is `--down`, so
 `FAULTS=island ./run moqt-regions-test --down 10` is a line broken for 10 s.
+`--times` cuts the line again and again, `--up` seconds after each cut, and
+`--loss` is the share of packets lost meanwhile and between two cuts. So
+
+    FAULTS="island site near" ./run moqt-regions-test \
+      --times 4 --down 3 --up 7 --loss 100,5 --keepalive 25 --idle 75
+
+is a bad line at each of the three places, with devices as patient as real
+ones. `lost_s_each` is the voice each call lost: over the first two lines
+at least what the line itself took, at `near` there is another way around
+it. `LINKS` says how often relays connected to the core relays
+meanwhile and how often a local relay moved, which a bad line alone should
+not cause.
 `--silence` tries devices that leave a relay once their call
 has been silent that long.
 

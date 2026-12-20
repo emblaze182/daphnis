@@ -109,7 +109,9 @@ Usage: ./run <command>
   moqt-regions-test [--devices N] [--ways MS,MS,MS] [...]
            Three regions with real distances between them, and one of them
            lost in four ways: calls, rings and devices of every region;
-           FAULTS=dark picks one of dark, power, island and stop
+           FAULTS=dark picks one of dark, power, island and stop, or of
+           site and near, a site's line; --times 4 --down 3 --up 7 cuts
+           the line again and again
   director-test
            The director: what the relays' state reports cost it at 100,
            1,000 and 3,000 relay cores, and an answer with that many known,

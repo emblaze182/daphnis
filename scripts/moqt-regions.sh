@@ -5,8 +5,9 @@
 # ./run moqt-regions-test. The four run side by side, each in a network
 # and under a /run of its own, with few devices and short idle times, in
 # about a minute and a half. FAULTS picks some of them, not --fault, which
-# would make all four the same; options given here come after the script's
-# own and win, for instance
+# would make all four the same; two more, site and near, break the line of
+# a site. Options given here come after the script's own and win, for
+# instance
 #   ./run moqt-regions-test --keepalive 25 --idle 75 --down 150
 set -eu
 
