@@ -3,7 +3,7 @@
 ## Status
 
 daphnis is work in progress, nowhere near a release. It follows
-`draft-ietf-moq-transport-18`, an IETF draft that still changes; its own
+`draft-ietf-moq-transport-23`, an IETF draft that still changes; its own
 options, files and wire extensions change without notice. Nothing has run in
 production. What this handbook describes is built and tested as of the commit
 it is in. Figures are from November and December 2026; those on AWS are from
@@ -33,7 +33,8 @@ before the latest changes to the memory a connection takes.
 - **Permissions for one device to reach another directly**, and a role for
   operators who command relays.
 - **Of MoQT:** priorities, delivery timeouts of streams, authorization tokens,
-  REQUEST_UPDATE, TRACK_STATUS, joining fetches; see
+  REQUEST_UPDATE, TRACK_STATUS, fills, filters, a second subscription of a
+  session to one track; see
   [What daphnis adds](../building/extensions.md#what-of-the-draft-is-not-handled).
 - **QUIC Retry**, against floods from forged addresses (see the gap below).
 - **The call server's side.** A call server that uses this network is a

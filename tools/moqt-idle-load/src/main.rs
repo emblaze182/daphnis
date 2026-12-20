@@ -354,7 +354,7 @@ async fn server_inbox(
         };
         let voice =
             matches!(&request.message, moqt::Message::Publish { name, .. } if name == b"audio");
-        let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
+        let Ok(mut subscription) = request.accept_publish().await else {
             continue;
         };
         if voice {

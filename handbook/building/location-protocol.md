@@ -46,7 +46,7 @@ then somewhere else after what the server knows.
 
 ## Pushes: core relay to location server, port 4460
 
-The core relay connects out with ALPN `moqt-18`, sends SETUP, and publishes
+The core relay connects out with ALPN `moqt-23`, sends SETUP, and publishes
 one track:
 
 - namespace `relay/<name>`, or `relay/<name>/<core>` on a relay server with
@@ -170,7 +170,7 @@ addresses          where it is reached, as in SETUP option 0x3F0F, by the
 
 A location server that starts with `--fill-from` takes the whole table from
 another one of its region, so that the core relays, which carry voice, need
-not hurry. It connects as a relay does, with ALPN `moqt-18`, and sends
+not hurry. It connects as a relay does, with ALPN `moqt-23`, and sends
 SUBSCRIBE for namespace `location-server`, track `locations`. With
 certificates on, only a certificate of role `location-server` is given the
 table; any other is refused with UNAUTHORIZED "only location servers". A

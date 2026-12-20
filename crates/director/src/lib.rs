@@ -1140,7 +1140,7 @@ impl Director {
                 let _ = request.reject(refused).await;
                 continue;
             };
-            if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+            if let Ok(subscription) = request.accept_publish().await {
                 match wanted {
                     Wanted::State(core) => followed.state = Some((core, subscription)),
                     Wanted::Times => followed.times = Some(subscription),
@@ -1230,7 +1230,7 @@ impl Director {
                 let _ = request.reject(refused).await;
                 continue;
             }
-            if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+            if let Ok(subscription) = request.accept_publish().await {
                 followed = Some(subscription);
             }
         }

@@ -8,8 +8,9 @@ use device_auth::{Scope, ServerRole};
 use director::state::{DirectorPlace, Directors, State};
 use director::times::{Figure, Network, NetworkTime, Times};
 use moqt::{
-    FetchHeader, FetchItem, FetchObject, FetchStream, KeyValue, Message, Namespace, ObjectContent,
-    ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject, SubgroupReader,
+    request_error, FetchHeader, FetchItem, FetchObject, FetchStream, Filter, KeyValue, Location,
+    Message, Missing, Namespace, ObjectContent, ObjectDatagram, Parameters, RequestError,
+    SubgroupHeader, SubgroupId, SubgroupObject, SubgroupReader,
 };
 use std::path::Path;
 
@@ -45,16 +46,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // moqt: the first byte picks the reader (fuzz_targets/wire.rs).
     let namespace = Namespace(vec![b"xx".to_vec(), b"acme".to_vec(), b"d1".to_vec()]);
+    let start = Location {
+        group: 2,
+        object: 1,
+    };
+    // All that both SUBSCRIBE and SUBSCRIBE_TRACKS may carry; each has one
+    // more of its own.
     let parameters = Parameters {
         object_delivery_timeout: Some(500),
         authorization_tokens: vec![b"token".to_vec()],
-        rendezvous_timeout: Some(30_000),
-        forward: Some(true),
+        paused: Some(true),
         subscriber_priority: Some(64),
+        location_filter: Some(Filter::ToGroup(start, 9)),
         group_order: Some(1),
-        track_name: Some(b"in".to_vec()),
+        fill: Some(Box::new(Parameters {
+            fill_timeout: Some(100),
+            location_filter: Some(Filter::To(start, start)),
+            ..Parameters::default()
+        })),
+        include_properties: Some(true),
         ..Parameters::default()
     };
+    // Where to ask instead: a URI, the namespace "a", the track "t".
+    let redirect = [&[1, b'u'][..], &[1, 1, b'a'], &[1, b't']].concat();
     let messages = [
         Message::Setup {
             options: vec![
@@ -65,7 +79,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Message::Goaway {
             uri: b"moqt://192.0.2.10:17443?n=c2.core-relay.relay-net".to_vec(),
             timeout: 30_000,
-            request_id: None,
         },
         Message::Reach {
             core: false,
@@ -75,17 +88,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             request_id: 2,
             namespace: namespace.clone(),
             name: b"in".to_vec(),
-            parameters: parameters.clone(),
+            parameters: Parameters {
+                rendezvous_timeout: Some(30_000),
+                ..parameters.clone()
+            },
+        },
+        Message::RequestUpdate {
+            request_id: 8,
+            parameters: Parameters {
+                location_filter: Some(Filter::Groups(1)),
+                namespace_prefix: Some(namespace.clone()),
+                ..Parameters::default()
+            },
+        },
+        Message::RequestError(RequestError {
+            code: request_error::REDIRECT,
+            retry_interval: 0,
+            reason: "elsewhere".to_string(),
+            details: vec![
+                KeyValue::Bytes(moqt::message::REDIRECT_DETAIL, redirect),
+                KeyValue::Int(moqt::message::UNSUPPORTED_PROPERTY_DETAIL, 0x4000),
+            ],
+        }),
+        Message::Fetch {
+            request_id: 10,
+            namespace: namespace.clone(),
+            name: b"2.4.1".to_vec(),
+            parameters: Parameters {
+                location_filter: Some(Filter::From(start)),
+                ..Parameters::default()
+            },
         },
         Message::PublishNamespace {
             request_id: 4,
             namespace: namespace.clone(),
             parameters: Parameters::default(),
         },
-        Message::SubscribeNamespace {
+        Message::SubscribeTracks {
             request_id: 6,
             prefix: namespace.clone(),
-            parameters,
+            parameters: Parameters {
+                track_name: Some(b"in".to_vec()),
+                ..parameters
+            },
         },
         Message::Namespace { suffix: namespace },
         Message::PublishDone {
@@ -148,12 +193,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         writer.write(&item, &mut out)?;
     }
-    let end = FetchItem::EndOfRange {
-        group: 3,
-        object: 0,
-        unknown: true,
-    };
-    writer.write(&end, &mut out)?;
+    for missing in [Missing::Unknown, Missing::TimedOut, Missing::Gone] {
+        let gap = FetchItem::EndOfRange {
+            group: 3,
+            object: missing as u64,
+            missing,
+        };
+        writer.write(&gap, &mut out)?;
+    }
+    writer.write(&FetchItem::EndOfTrack, &mut out)?;
     write("wire", "fetch", &out)?;
     let mut out = vec![4];
     moqt::varint::put(&mut out, 16_384);

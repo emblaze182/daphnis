@@ -1,113 +1,7 @@
-//! FETCH, FETCH_OK and the FETCH data stream (10.12, 10.13, 11.4.4):
-//! round trips, bytes built by hand from the draft text, and broken input.
+//! The FETCH data stream (11.4): round trips, bytes built by hand from the
+//! draft text, and broken input.
 
-use moqt::{
-    Error, FetchHeader, FetchItem, FetchKind, FetchObject, FetchStream, KeyValue, Location,
-    Message, Namespace, Parameters,
-};
-
-fn at(group: u64, object: u64) -> Location {
-    Location { group, object }
-}
-
-fn firmware() -> FetchKind {
-    FetchKind::Standalone {
-        namespace: Namespace::new(["fw", "model-a"]),
-        name: b"2.4.1".to_vec(),
-        start: at(0, 0),
-        end: at(750, 0),
-    }
-}
-
-fn round_trip(message: &Message) {
-    let mut bytes = Vec::new();
-    message.encode(&mut bytes).unwrap();
-    assert_eq!(Message::decode(&bytes), Ok((message.clone(), bytes.len())));
-}
-
-#[test]
-fn fetch_and_fetch_ok_round_trip() {
-    for kind in [
-        firmware(),
-        FetchKind::RelativeJoining {
-            joining_request_id: 4,
-            start: 2,
-        },
-        FetchKind::AbsoluteJoining {
-            joining_request_id: 6,
-            start: 0,
-        },
-    ] {
-        let fetch = Message::Fetch {
-            request_id: 8,
-            kind,
-            parameters: Parameters {
-                group_order: Some(1),
-                fill_timeout: Some(2000),
-                ..Parameters::default()
-            },
-        };
-        assert!(fetch.is_request());
-        assert_eq!(fetch.request_id(), Some(8));
-        round_trip(&fetch);
-    }
-    round_trip(&Message::FetchOk {
-        end_of_track: true,
-        end: at(749, 3),
-        parameters: Parameters::default(),
-        properties: vec![KeyValue::Int(0x22, 1)],
-    });
-}
-
-#[test]
-fn a_standalone_fetch_matches_the_draft_layout() {
-    let fetch = Message::Fetch {
-        request_id: 2,
-        kind: FetchKind::Standalone {
-            namespace: Namespace::new(["fw"]),
-            name: b"v1".to_vec(),
-            start: at(5, 0),
-            end: at(7, 0),
-        },
-        parameters: Parameters::default(),
-    };
-    let mut bytes = Vec::new();
-    fetch.encode(&mut bytes).unwrap();
-    // Type 0x16, length, Request ID 2, Fetch Type 1, one namespace field
-    // "fw", name "v1", start {5, 0}, end {7, 0}, no parameters.
-    let payload = [2, 1, 1, 2, b'f', b'w', 2, b'v', b'1', 5, 0, 7, 0, 0];
-    let mut expected = vec![0x16, 0, payload.len() as u8];
-    expected.extend_from_slice(&payload);
-    assert_eq!(bytes, expected);
-}
-
-#[test]
-fn a_broken_fetch_is_a_protocol_violation() {
-    let framed = |kind: u8, payload: &[u8]| {
-        let mut bytes = vec![kind, 0, payload.len() as u8];
-        bytes.extend_from_slice(payload);
-        bytes
-    };
-    let cases: [(&str, Vec<u8>); 4] = [
-        ("an unknown fetch type", framed(0x16, &[2, 4, 1, 0, 0])),
-        (
-            "an end before the start",
-            framed(0x16, &[2, 1, 1, 2, b'f', b'w', 1, b'v', 5, 3, 5, 3, 0]),
-        ),
-        ("End Of Track of 2", framed(0x18, &[2, 1, 0, 0])),
-        ("a cut FETCH_OK", framed(0x18, &[1, 1])),
-    ];
-    for (why, bytes) in cases {
-        let result = Message::decode(&bytes);
-        assert!(
-            matches!(result, Err(Error::Protocol(_))),
-            "{why}: {result:?}"
-        );
-    }
-    // The end is the last object plus one: {5, 4} asks for {5, 3} alone.
-    let one = framed(0x16, &[2, 1, 1, 2, b'f', b'w', 1, b'v', 5, 3, 5, 4, 0]);
-    assert!(Message::decode(&one).is_ok());
-}
+use moqt::{session_error, Error, FetchHeader, FetchItem, FetchObject, FetchStream, Missing};
 
 fn object(group: u64, subgroup: Option<u64>, id: u64, payload: &[u8]) -> FetchItem<'_> {
     FetchItem::Object(FetchObject {
@@ -118,6 +12,14 @@ fn object(group: u64, subgroup: Option<u64>, id: u64, payload: &[u8]) -> FetchIt
         properties: None,
         payload,
     })
+}
+
+fn range(group: u64, object: u64, missing: Missing) -> FetchItem<'static> {
+    FetchItem::EndOfRange {
+        group,
+        object,
+        missing,
+    }
 }
 
 fn write_all(items: &[FetchItem], descending: bool) -> Vec<u8> {
@@ -150,24 +52,24 @@ fn a_fetch_stream_round_trips_in_either_order() {
         object(2, Some(5), 0, b"x"),
         object(2, Some(6), 1, b"y"),
         object(2, None, 9, b"datagram"),
-        FetchItem::EndOfRange {
-            group: 4,
-            object: 2,
-            unknown: true,
-        },
+        range(4, 2, Missing::Unknown),
         object(4, Some(0), 3, b"after"),
-        FetchItem::EndOfRange {
-            group: 9,
-            object: 0,
-            unknown: false,
-        },
+        // A range may end in the group it starts in.
+        range(4, 9, Missing::TimedOut),
+        FetchItem::EndOfGroup,
+        range(9, 0, Missing::NonExistent),
+        range(9, 1, Missing::Gone),
+        object(9, Some(0), 2, b"last"),
+        FetchItem::EndOfTrack,
     ];
     let bytes = write_all(&ascending, false);
     assert_eq!(read_all(&bytes, false), ascending);
     let descending = vec![
         object(9, Some(0), 0, b"a"),
         object(9, Some(0), 1, b"b"),
+        FetchItem::EndOfTrack,
         object(3, Some(2), 0, b"c"),
+        range(2, 7, Missing::Unknown),
         object(0, Some(0), 4, b"d"),
     ];
     let bytes = write_all(&descending, true);
@@ -200,8 +102,60 @@ fn a_fetch_stream_matches_the_draft_layout() {
     );
 }
 
+/// How the IDs count from the item before (11.4.1.1, 11.4.2.1).
 #[test]
-fn a_broken_fetch_stream_is_a_protocol_violation() {
+fn ids_on_a_fetch_stream_count_as_the_draft_says() {
+    let first = [0x1C, 3, 5, 128, 0];
+    let cases: [(&str, FetchItem, &[u8]); 7] = [
+        // In a group: the prior ID plus the delta plus 2, as plus 1 needs
+        // no delta.
+        ("the next object", object(3, Some(0), 6, b""), &[0x00, 0]),
+        ("one left out", object(3, Some(0), 7, b""), &[0x04, 0, 0]),
+        // In a later group: the prior group plus the delta plus 1, and the
+        // object's own ID.
+        (
+            "the next group",
+            object(4, Some(0), 5, b""),
+            &[0x0C, 0, 5, 0],
+        ),
+        // A range: the delta of the group as it is, and in the same group
+        // the prior ID plus the delta plus 1.
+        (
+            "a range to the next object",
+            range(3, 6, Missing::NonExistent),
+            &[0x80, 0x8C, 0, 0],
+        ),
+        (
+            "a range to another group",
+            range(5, 6, Missing::Unknown),
+            &[0x81, 0x0C, 2, 6],
+        ),
+        ("the group's end", FetchItem::EndOfGroup, &[0x80, 0x80]),
+        ("the track's end", FetchItem::EndOfTrack, &[0x80, 0x81]),
+    ];
+    for (why, item, wire) in cases {
+        let items = [object(3, Some(0), 5, b""), item];
+        let bytes = write_all(&items, false);
+        assert_eq!(bytes, [&first[..], wire].concat(), "{why}");
+        assert_eq!(read_all(&bytes, false), items, "{why}");
+    }
+    // Counting down, the group's delta is taken away.
+    let down = [object(3, Some(0), 5, b""), object(1, Some(0), 2, b"")];
+    let bytes = write_all(&down, true);
+    assert_eq!(bytes, [&first[..], &[0x0C, 1, 2, 0]].concat());
+    assert_eq!(read_all(&bytes, true), down);
+    // First on the stream, a range gives its place in full.
+    let alone = [range(7, 9, Missing::Gone)];
+    assert_eq!(write_all(&alone, false), [0x84, 0x0C, 7, 9]);
+}
+
+#[test]
+fn a_broken_fetch_stream_is_refused_with_the_code_that_says_why() {
+    use session_error::*;
+    let check = |why: &str, code: u64, result: Result<(), Error>| match result {
+        Err(Error::Protocol(found, _)) => assert_eq!(found, code, "{why}"),
+        other => panic!("{why}: {other:?}"),
+    };
     let cases: [(&str, &[u8]); 5] = [
         ("first object without its group", &[0x04 | 0x10, 0, 128, 0]),
         (
@@ -209,28 +163,36 @@ fn a_broken_fetch_stream_is_a_protocol_violation() {
             &[0x0C | 0x10 | 0x01, 0, 0, 128, 0],
         ),
         ("first object without a priority", &[0x0C, 0, 0, 0]),
-        ("serialization flags 0x80", &[0x40, 0x80, 0, 0]),
-        ("not a fetch stream", &[0x06, 1]),
+        ("the end of a group before any object", &[0x80, 0x80]),
+        ("serialization flags 0x90", &[0x80, 0x90, 0, 0]),
     ];
     for (why, bytes) in cases {
-        let result = if why == "not a fetch stream" {
-            FetchHeader::decode(bytes).map(|_| ())
-        } else {
-            FetchStream::new(false).next(bytes).map(|_| ())
-        };
-        assert!(
-            matches!(result, Err(Error::Protocol(_))),
-            "{why}: {result:?}"
-        );
+        let result = FetchStream::new(false).next(bytes).map(|_| ());
+        check(why, MALFORMED_OBJECT, result);
     }
-    // A group below zero, counting down.
-    let mut reader = FetchStream::new(true);
-    let first = write_all(&[object(1, Some(0), 0, b"a")], true);
-    reader.next(&first).unwrap();
-    assert!(matches!(
-        reader.next(&[0x08 | 0x04, 5, 0, 0]),
-        Err(Error::Protocol(_))
-    ));
+    let header = FetchHeader::decode(&[0x06, 1]).map(|_| ());
+    check("not a fetch stream", INVALID_STREAM_HEADER, header);
+    // A group below zero, counting down, and an object after the last.
+    for (why, next) in [
+        ("a group below zero", &[0x0C, 5, 0, 0][..]),
+        ("a range below zero", &[0x80, 0x8C, 5, 0][..]),
+        (
+            "an object after the last of its group",
+            &[0x80, 0x80, 0x00, 0][..],
+        ),
+    ] {
+        let mut reader = FetchStream::new(true);
+        let first = write_all(&[object(1, Some(0), 0, b"a")], true);
+        reader.next(&first).unwrap();
+        let mut rest = next;
+        let result = loop {
+            match reader.next(rest) {
+                Ok((_, used)) => rest = &rest[used..],
+                Err(error) => break Err(error),
+            }
+        };
+        check(why, DELTA_ENCODING_OVERFLOW, result);
+    }
 }
 
 #[test]
@@ -256,21 +218,25 @@ fn writing_out_of_order_is_refused() {
         .write(&object(4, Some(0), 0, b"b"), &mut bytes)
         .is_err());
     assert!(writer
-        .write(&object(5, Some(0), 2, b"b"), &mut bytes)
+        .write(&object(5, Some(0), 3, b"b"), &mut bytes)
+        .is_err());
+    assert!(writer
+        .write(&range(5, 3, Missing::Gone), &mut bytes)
         .is_err());
 }
 
 #[test]
 fn the_highest_object_id_is_written_back_as_read() {
-    // In one group the Object ID is the prior one plus the delta
-    // (11.4.4.1), so a delta of 0 gives the same ID again, also the
-    // highest a vi64 holds; it is written back without overflowing.
-    let items = [
-        object(0, Some(0), u64::MAX, b"a"),
-        object(0, Some(0), u64::MAX, b"b"),
-    ];
-    let bytes = write_all(&items, false);
-    assert_eq!(read_all(&bytes, false), items);
+    // Written back without overflowing, next to the one before and after
+    // one left out.
+    for before in [u64::MAX - 1, u64::MAX - 2] {
+        let items = [
+            object(0, Some(0), before, b"a"),
+            object(0, Some(0), u64::MAX, b"b"),
+        ];
+        let bytes = write_all(&items, false);
+        assert_eq!(read_all(&bytes, false), items);
+    }
 }
 
 #[test]
@@ -279,11 +245,8 @@ fn damaged_fetch_input_never_panics() {
         &[
             object(0, Some(0), 0, b"abc"),
             object(1, Some(3), 2, b"de"),
-            FetchItem::EndOfRange {
-                group: 5,
-                object: 0,
-                unknown: true,
-            },
+            range(5, 0, Missing::Unknown),
+            FetchItem::EndOfGroup,
         ],
         false,
     );

@@ -694,7 +694,7 @@ async fn take_list(incoming: moqt_quic::Incoming, list: &mut Option<moqt_quic::S
         let _ = request.reject(refused).await;
         return;
     }
-    if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+    if let Ok(subscription) = request.accept_publish().await {
         *list = Some(subscription);
     }
 }

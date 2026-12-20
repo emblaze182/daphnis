@@ -20,7 +20,7 @@
 //!   or its bytes at once loses that stream; the others are not delayed.
 //! - **SUBSCRIBE_NAMESPACE:** the matching namespaces now, then changes.
 //! - **A SUBSCRIBE that waits:** with RENDEZVOUS_TIMEOUT, a SUBSCRIBE for a
-//!   track nobody publishes is held until a publisher appears (10.2.6). An
+//!   track nobody publishes is held until a publisher appears (9.19.6). An
 //!   idle device holds one of these for its incoming signals, and costs
 //!   nothing beyond this relay.
 //! - **PUBLISH:** a publisher offers a track without being asked. It goes
@@ -173,16 +173,20 @@
 //!
 //! - One publisher per track: the session that announced the longest
 //!   matching namespace last, or the first to PUBLISH it. The draft wants
-//!   every matching publisher subscribed (9.5). A second PUBLISH for a
+//!   every matching publisher subscribed (7.7). A second PUBLISH for a
 //!   track is refused.
 //! - A PUBLISH is answered once a subscriber is ready for its objects, so
-//!   none is lost; the draft answers it first (9.5).
-//! - The Forward State cannot be changed after a subscription starts, as
+//!   none is lost; the draft answers it first (7.7).
+//! - A session holds a track once: a second SUBSCRIBE for it is refused
+//!   with UNAVAILABLE, and a second SUBSCRIBE_TRACKS that wants it hears
+//!   PUBLISH_SKIPPED (3.1, 3.6).
+//! - A subscription cannot be paused or resumed after it starts, as
 //!   REQUEST_UPDATE is refused.
 //! - A subscriber that joins while a subgroup stream is under way gets the
 //!   track from the next stream on.
-//! - An AbsoluteRange filter is refused; other filters are taken as "from
-//!   now", since there is no cache to serve earlier objects from.
+//! - A location filter with an end is refused; the others are taken as
+//!   "from now", since there is no cache to serve earlier objects from. So
+//!   are a fill (3.4) and range filters (3.3.2).
 
 // Output goes through `moqt_quic::say!` and `esay!`, which go on when
 // nobody reads it any more.
@@ -199,7 +203,7 @@ mod turns;
 
 use bytes::Bytes;
 use links::{Health, HopRules, Link, LinkStatus, Sample};
-use moqt::message::REACH_OPTION;
+use moqt::message::{REACH_OPTION, UNSUPPORTED_PROPERTY_DETAIL};
 use moqt::session::{is_reserved, Close, Reach, RequestKind, Role};
 use moqt::{
     publish_done, request_error, reset, session_error, Filter, KeyValue, Location, Message,
@@ -212,7 +216,7 @@ use moqt_quic::{
 };
 use rules::{Grants, Limited, RelayScopes, Rules, Serving, Want};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -225,9 +229,13 @@ use tokio::time::Instant;
 /// our PUBLISH.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest retry interval of a publisher that we wait for on behalf of
+/// subscribers: milliseconds plus one, as REQUEST_ERROR carries it (9.4.1).
+const BUSY_MAX: u64 = UPSTREAM_TIMEOUT.as_millis() as u64 + 1;
+
 /// How long a track whose publisher ended it waits for the subgroup
 /// streams its PUBLISH_DONE counts and that have not come in: those sent
-/// before it may still be on their way (10.11). A count that is never met
+/// before it may still be on their way (9.9). A count that is never met
 /// (a stream reset before its header, or 2^62-1 from a publisher that
 /// cannot count) ends the track this much later.
 const DONE_STREAMS_WAIT: Duration = Duration::from_secs(2);
@@ -268,17 +276,35 @@ impl Drop for Arrivals {
         self.counts.borrow_mut().remove(&self.uplink);
     }
 }
-/// Tracks a SUBSCRIBE_TRACKS could not be sent, waiting to be reported.
-const BLOCKED_BACKLOG: usize = 64;
 /// How long a namespace subscriber may take to accept one message.
 const WATCH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Namespace changes waiting for one subscriber before it is dropped.
+/// Namespace changes, or tracks it is not offered, waiting for one
+/// subscriber before it is dropped.
 const WATCH_BACKLOG: usize = 1024;
-/// Track properties a relay must understand to pass the track on (2.5.1).
+/// Track properties a relay must understand to pass the track on (3.7).
 /// This relay understands none.
 const MANDATORY_PROPERTIES: std::ops::RangeInclusive<u64> = 0x4000..=0x7FFF;
+
+/// The refusal of a track with properties this relay would have to
+/// understand, naming each.
+pub(crate) fn not_understood(properties: &[KeyValue]) -> Option<RequestError> {
+    let details: Vec<KeyValue> = properties
+        .iter()
+        .map(KeyValue::kind)
+        .filter(|kind| MANDATORY_PROPERTIES.contains(kind))
+        .map(|kind| KeyValue::Int(UNSUPPORTED_PROPERTY_DETAIL, kind))
+        .collect();
+    (!details.is_empty()).then(|| RequestError {
+        details,
+        ..refusal(
+            request_error::UNSUPPORTED_EXTENSION,
+            "track needs an extension this relay lacks",
+        )
+    })
+}
+
 /// The track properties OBJECT_DELIVERY_TIMEOUT and
-/// SUBGROUP_DELIVERY_TIMEOUT (12.1, 12.2), in milliseconds.
+/// SUBGROUP_DELIVERY_TIMEOUT (10.1, 10.2), in milliseconds.
 const TIMEOUT_PROPERTIES: [u64; 2] = [0x02, 0x06];
 /// A link to another relay that does not answer is probed at least this
 /// often, so a line that was dark carries again at once when it is back.
@@ -306,7 +332,7 @@ pub struct Limits {
     /// For a device, the subgroup stream limit is never raised above this.
     pub device_streams_max: u32,
     /// The longest a SUBSCRIBE is held for a publisher, whatever it asks
-    /// (10.2.6).
+    /// (9.19.6).
     pub wait_max: Duration,
     /// Handshakes in progress at once, from a connection's first packet to
     /// its session set up; a connection beyond these is refused before any
@@ -712,8 +738,8 @@ pub const DRAIN_PER_SECOND: u32 = 300;
 pub const SESSION_URI_MAX: usize = 255;
 
 /// The session URI a GOAWAY gives to send a session to `place` at
-/// `address`, one of its addresses, as MoQT's URIs are (draft 18, 3.1.1
-/// and 3.1.4: the client connects to the authority's host and port):
+/// `address`, one of its addresses, as MoQT's URIs are (draft 23, 6.1
+/// and 6.1.2: the client connects to the authority's host and port):
 /// `moqt://<address:port>?n=<name>[&c=<core>]`, an IPv6 address in
 /// brackets, `n` the name its certificate must give, `c` the core to name.
 /// `None` when it would be longer than [`SESSION_URI_MAX`].
@@ -952,7 +978,7 @@ type TrackName = (Namespace, Vec<u8>);
 /// Where a track stands with its publisher.
 #[derive(Debug, Clone)]
 enum Status {
-    /// Nobody publishes the track: its subscribers wait (10.2.6).
+    /// Nobody publishes the track: its subscribers wait (9.19.6).
     Waiting,
     /// Our SUBSCRIBE is on its way.
     Pending,
@@ -979,14 +1005,14 @@ struct Downstream {
     session: Session,
     /// False until SUBSCRIBE_OK is written: no object may come before it.
     live: bool,
-    /// The subscriber's Forward State (5.1).
-    forward: bool,
+    /// It asked for no objects (3.1.1).
+    paused: bool,
     /// Whether it asked to wait for a publisher.
     waits: bool,
     /// The longest a datagram may wait to be sent to it, in milliseconds:
     /// as it asked, or as long as any may here ([`datagram_wait`]).
     datagram_wait: u32,
-    /// Subgroup streams opened for it, for PUBLISH_DONE (10.11).
+    /// Subgroup streams opened for it, for PUBLISH_DONE (9.9).
     streams: Rc<Cell<u64>>,
     /// Told when it is taken off a track whose publisher went away: a
     /// relay above or a peer, which looks for the track elsewhere itself.
@@ -1005,7 +1031,7 @@ struct Track {
     ready: Rc<Notify>,
     /// The publisher's session and the alias it chose, once it accepted.
     uplink: Option<(u64, u64)>,
-    /// The largest location seen or reported by the publisher (10.2.11).
+    /// The largest location seen or reported by the publisher (3.1.4).
     largest: Option<Location>,
     subscribers: Vec<Downstream>,
     /// Our PUBLISH requests for this track that are not answered yet.
@@ -1138,9 +1164,13 @@ struct TrackWatcher {
     prefix: Namespace,
     /// Only tracks of this name, when it asked so.
     name: Option<Vec<u8>>,
-    forward: bool,
-    /// Tracks we could not send it a PUBLISH for.
-    blocked: mpsc::Sender<TrackName>,
+    /// What our PUBLISH requests to it carry ([`offering`]).
+    asked: Rc<Parameters>,
+    skips: Skips,
+    /// Another watch of its session that was there before it wants some of
+    /// the same tracks. Those go to that one, as a session holds a track
+    /// once.
+    overlaps: bool,
     /// The session's grants, when it is a verified device.
     grants: Option<GrantsWatch>,
     /// The session routes tracks by itself: a peer core relay, or the
@@ -1150,10 +1180,41 @@ struct TrackWatcher {
     routes: bool,
 }
 
+/// Takes the tracks a SUBSCRIBE_TRACKS is sent no PUBLISH for, to be named
+/// to it.
+#[derive(Clone)]
+struct Skips {
+    names: mpsc::Sender<TrackName>,
+    /// One was lost, as too many wait: the request ends, and whoever made
+    /// it asks anew and hears them all.
+    lost: Rc<Cell<bool>>,
+}
+
+impl Skips {
+    fn tell(&self, name: TrackName) {
+        // Closed, there is nobody left to tell.
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.names.try_send(name) {
+            self.lost.set(true);
+        }
+    }
+}
+
 impl TrackWatcher {
     /// Whether it asked for this track.
     fn wants(&self, name: &TrackName) -> bool {
         self.prefix.is_prefix_of(&name.0) && self.name.as_ref().is_none_or(|only| *only == name.1)
+    }
+}
+
+/// The parameters of a PUBLISH that answers a SUBSCRIBE_TRACKS: the first
+/// ones of its subscription, as asked, and which request it answers
+/// (3.6.2).
+fn offering(request_id: u64, asked: &Parameters) -> Parameters {
+    Parameters {
+        authorization_tokens: Vec::new(),
+        track_name: None,
+        subscribe_tracks_id: Some(request_id),
+        ..asked.clone()
     }
 }
 
@@ -1188,8 +1249,9 @@ fn cover_of(mut asked: Vec<(&Namespace, &Option<Vec<u8>>)>) -> Cover {
 struct Target {
     session_id: u64,
     session: Session,
-    forward: bool,
-    blocked: mpsc::Sender<TrackName>,
+    /// Of the watch it is for; none for a session that did not ask.
+    asked: Rc<Parameters>,
+    skips: Option<Skips>,
     grants: Option<GrantsWatch>,
     /// For one that waits to know: told true if the session took the
     /// track, or refused it for any reason but that nobody listens there
@@ -1257,7 +1319,6 @@ enum NamespaceChange {
 /// One SUBSCRIBE_NAMESPACE.
 struct Watcher {
     id: u64,
-    session_id: u64,
     prefix: Namespace,
     changes: mpsc::Sender<NamespaceChange>,
 }
@@ -1745,8 +1806,9 @@ impl State {
 
     /// The sessions that asked for the tracks of this namespace with
     /// SUBSCRIBE_TRACKS, without the track's publisher and without those
-    /// that are subscribed already (6.1). A track from a peer or the relay
+    /// that are subscribed already (3.6). A track from a peer or the relay
     /// above goes to no peer: each peer asks every other for itself.
+    /// Watches of a session that gets it through another are told so.
     fn targets(&self, track_id: u64, publisher_id: u64, routed: bool) -> Vec<Target> {
         let Some(track) = self.tracks.get(&track_id) else {
             return Vec::new();
@@ -1762,25 +1824,41 @@ impl State {
                         .iter()
                         .any(|subscriber| subscriber.session_id == watcher.session_id)
             })
+            .filter(|watcher| {
+                let twice = self.has_earlier_watch(watcher, &track.name);
+                if twice {
+                    watcher.skips.tell(track.name.clone());
+                }
+                !twice
+            })
             .map(|watcher| Target {
                 session_id: watcher.session_id,
                 session: watcher.session.clone(),
-                forward: watcher.forward,
-                blocked: watcher.blocked.clone(),
+                asked: watcher.asked.clone(),
+                skips: Some(watcher.skips.clone()),
                 grants: watcher.grants.clone(),
                 answered: None,
             })
             .collect()
     }
 
+    /// Whether a watch its session opened before wants this track too.
+    fn has_earlier_watch(&self, watcher: &TrackWatcher, name: &TrackName) -> bool {
+        watcher.overlaps
+            && self
+                .track_watchers
+                .iter()
+                .take_while(|other| other.id != watcher.id)
+                .any(|other| other.session_id == watcher.session_id && other.wants(name))
+    }
+
     /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as it is
     /// asked of the relay above and of the peer core relays: the fewest
     /// prefixes that hold every watch, each with a track name only where
     /// every watch under it asks that prefix and that name. Watches of the
-    /// relay above and of peers are left out, so nothing goes round. One
-    /// session per watch upward would be refused for an overlap there
-    /// (PREFIX_OVERLAP), and a watch left standing when the one asked for
-    /// it ended would no longer be heard.
+    /// relay above and of peers are left out, so nothing goes round. Watches
+    /// asked upward as they are would overlap, and a track be offered for
+    /// the one and skipped for the other.
     fn cover(&self) -> Cover {
         cover_of(
             self.track_watchers
@@ -2983,7 +3061,7 @@ fn rewrite(scratch: &mut Vec<u8>, object: ObjectDatagram<'_>) -> Result<Bytes, m
 impl Hub {
     /// Passes one datagram from a publisher to the track's subscribers. An
     /// error means the datagram broke the draft's rules: the publisher's
-    /// session must close, and nothing was passed on (9.5).
+    /// session must close, and nothing was passed on (7.7).
     fn datagram(&self, session_id: u64, datagram: &[u8]) -> Result<(), moqt::Error> {
         let object = ObjectDatagram::decode(datagram)?;
         add(&self.datagrams_in, 1);
@@ -3030,7 +3108,7 @@ impl Hub {
         )?;
         let now = tokio::time::Instant::now().into_std();
         for subscriber in &track.subscribers {
-            if subscriber.live && subscriber.forward {
+            if subscriber.live && !subscriber.paused {
                 let wait = subscriber.datagram_wait.min(track.datagram_wait);
                 let drop_after = now + Duration::from_millis(wait.into());
                 let sent = subscriber
@@ -3104,10 +3182,14 @@ impl Hub {
                 .iter()
                 .any(|other| other.session_id == downstream.session_id);
             if twice {
-                return Err(refusal(
-                    request_error::DUPLICATE_SUBSCRIPTION,
-                    "already subscribed to this track",
-                ));
+                return Err(RequestError {
+                    // Milliseconds plus one.
+                    retry_interval: DUPLICATE_RETRY.as_millis() as u64 + 1,
+                    ..refusal(
+                        request_error::UNAVAILABLE,
+                        "already subscribed to this track",
+                    )
+                });
             }
             track.subscribers.push(downstream);
             track.wait = track.wait.max((!wait.is_zero()).then_some(wait));
@@ -3319,6 +3401,25 @@ impl Hub {
         }
     }
 
+    /// Waits until a subscription of ours that serves a track ends. The
+    /// largest object its publisher tells of meanwhile is the track's, if
+    /// none larger was seen (7.5).
+    async fn done(
+        &self,
+        track_id: u64,
+        subscription: &mut moqt_quic::Subscription,
+    ) -> Result<moqt_quic::Done, Error> {
+        loop {
+            let largest = match subscription.next().await? {
+                moqt_quic::Event::Done(done) => return Ok(done),
+                moqt_quic::Event::Largest(largest) => largest,
+            };
+            if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&track_id) {
+                track.largest = track.largest.max(Some(largest));
+            }
+        }
+    }
+
     /// Marks a subscriber as ready for objects, and gives the largest
     /// location to report in its SUBSCRIBE_OK.
     fn largest(&self, track_id: u64) -> Option<Location> {
@@ -3344,7 +3445,7 @@ impl Hub {
 
 impl Hub {
     /// A namespace was announced: the tracks under it whose subscribers
-    /// wait for a publisher are now subscribed to at its publisher (9.5).
+    /// wait for a publisher are now subscribed to at its publisher (7.7).
     fn stop_waiting(self: &Rc<Self>, namespace: &Namespace) {
         let mut state = self.state.borrow_mut();
         let found: Vec<TrackName> = state.waiting.under(namespace).cloned().collect();
@@ -3717,7 +3818,7 @@ impl Hub {
 /// looked for anew: longer than its own subscriptions take to end.
 const LEFT_GRACE: Duration = Duration::from_millis(500);
 
-/// How long a waiting subscription refused as a duplicate waits before it
+/// How long a subscription refused as UNAVAILABLE waits at least before it
 /// is asked again: an older one of ours is still at the other relay.
 const DUPLICATE_RETRY: Duration = Duration::from_millis(50);
 
@@ -4403,8 +4504,8 @@ impl Hub {
             let target = Target {
                 session_id: to.0,
                 session: to.1.clone(),
-                forward: true,
-                blocked: mpsc::channel(1).0,
+                asked: Rc::default(),
+                skips: None,
                 grants: None,
                 answered: None,
             };
@@ -4539,7 +4640,7 @@ impl Move {
                     self.old_cancel.notify_one();
                     return false;
                 }
-                _ = subscription.done() => {
+                _ = hub.done(self.id, subscription) => {
                     self.undo(hub);
                     return false;
                 }
@@ -4571,7 +4672,7 @@ impl Move {
             _ = self.switch.notified() => {}
             _ = tokio::time::sleep(QUIET_SWITCH) => {}
             _ = self.cancel.notified() => return self.old_cancel.notify_one(),
-            _ = subscription.done() => return self.undo(&hub),
+            _ = hub.done(self.id, &mut subscription) => return self.undo(&hub),
         }
         // A track that carries nothing, or whose old uplink has ended,
         // switches anyway.
@@ -4597,7 +4698,7 @@ impl Move {
             }
         }
         tokio::select! {
-            done = subscription.done() => {
+            done = hub.done(self.id, &mut subscription) => {
                 if let Ok(done) = &done {
                     arrivals.all_in(done.stream_count).await;
                 }
@@ -4688,7 +4789,7 @@ impl Upstream {
     }
 
     /// `wait` is set when the subscription goes to the relay above and
-    /// should wait there for a publisher (10.2.6).
+    /// should wait there for a publisher (9.19.6).
     async fn run(
         self,
         publisher: Session,
@@ -4696,8 +4797,7 @@ impl Upstream {
         cancel: Rc<Notify>,
         wait: Option<Duration>,
     ) {
-        // Forward is left at its default of 1, whatever the subscribers
-        // asked (9.2).
+        // Never paused, whatever the subscribers asked (7.2).
         let parameters = Parameters {
             rendezvous_timeout: wait
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
@@ -4719,17 +4819,31 @@ impl Upstream {
             Ok(Err(Error::Refused(error))) if error.code == request_error::GOING_AWAY => {
                 return self.gone();
             }
-            // An older subscription of ours to it is still there: looked
-            // for again once it has gone; subscribers that wait keep
-            // waiting.
+            // It cannot take it now, as when an older subscription of ours
+            // is still there, and says when to ask again; subscribers that
+            // wait keep waiting. One that says never, or not for long, is
+            // left to them.
             Ok(Err(Error::Refused(error)))
-                if error.code == request_error::DUPLICATE_SUBSCRIPTION =>
+                if error.code == request_error::UNAVAILABLE
+                    && (1..=BUSY_MAX).contains(&error.retry_interval) =>
             {
-                tokio::select! {
-                    _ = tokio::time::sleep(DUPLICATE_RETRY) => {}
-                    _ = cancel.notified() => return,
+                let again = Duration::from_millis(error.retry_interval - 1).max(DUPLICATE_RETRY);
+                // Another relay: by then the track may be elsewhere.
+                if self.hub.routes_itself(self.publisher_id) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(again) => {}
+                        _ = cancel.notified() => return,
+                    }
+                    return self.gone();
                 }
-                return self.gone();
+                // A session here: the track waits, for another one too.
+                let name = match self.hub.state.borrow().tracks.get(&self.id) {
+                    Some(track) => track.name.clone(),
+                    None => return,
+                };
+                self.gone();
+                tokio::time::sleep(again).await;
+                return self.hub.stop_waiting(&name.0);
             }
             Ok(Err(Error::Refused(error))) => return self.end(Status::Failed(error)),
             // The publisher's session went away before it answered, or
@@ -4747,15 +4861,7 @@ impl Upstream {
                 return self.end(Status::Failed(late));
             }
         };
-        let mandatory = subscription
-            .properties
-            .iter()
-            .any(|property| MANDATORY_PROPERTIES.contains(&property.kind()));
-        if mandatory {
-            let unknown = refusal(
-                request_error::UNSUPPORTED_EXTENSION,
-                "track needs an extension this relay lacks",
-            );
+        if let Some(unknown) = not_understood(&subscription.properties) {
             return self.end(Status::Failed(unknown));
         }
         {
@@ -4780,7 +4886,7 @@ impl Upstream {
         self.hub
             .set_published(self.id, subscription.properties.clone());
         tokio::select! {
-            done = subscription.done() => {
+            done = self.hub.done(self.id, &mut subscription) => {
                 if let Ok(done) = &done {
                     arrivals.all_in(done.stream_count).await;
                 }
@@ -5346,15 +5452,15 @@ impl Hub {
 
     /// A relay elsewhere could not send us a PUBLISH for a track: the
     /// sessions here that want it are told so, and subscribe by
-    /// themselves (6.1).
-    fn blocked_elsewhere(&self, name: &TrackName) {
+    /// themselves (3.6.3).
+    fn skipped_elsewhere(&self, name: &TrackName) {
         let state = self.state.borrow();
         let wanting = state
             .track_watchers
             .iter()
             .filter(|watcher| !watcher.routes && watcher.wants(name));
         for watcher in wanting {
-            let _ = watcher.blocked.try_send(name.clone());
+            watcher.skips.tell(name.clone());
         }
     }
 }
@@ -5556,8 +5662,8 @@ async fn hold_watch(
     let _ = answers.send((what.clone(), number, true));
     loop {
         tokio::select! {
-            blocked = watch.blocked() => match blocked {
-                Ok(name) => hub.blocked_elsewhere(&name),
+            skipped = watch.skipped() => match skipped {
+                Ok(name) => hub.skipped_elsewhere(&name),
                 Err(_) => break,
             },
             _ = &mut cancelled => return,
@@ -6144,7 +6250,7 @@ async fn leave_when_idle(hub: Rc<Hub>, session_id: u64, session: Session) {
     }
 }
 
-/// A namespace the draft reserves (3.2.1), other than the one our own
+/// A namespace the draft reserves (2.4.3), other than the one our own
 /// extension defines: `.relay/<role>/<name>`, where servers renew their
 /// certificates. A renewing session is held to its own
 /// path, a server's ordinary session may use only its own
@@ -6349,7 +6455,7 @@ fn identify(hub: &Hub, session: &Session) -> Result<Who, &'static str> {
 }
 
 /// The soft limit: tells a new session where to go instead, refuses
-/// whatever it asks meanwhile (with GOING_AWAY, 10.4), and closes it if it
+/// whatever it asks meanwhile (with GOING_AWAY, 9.2), and closes it if it
 /// stays past the timeout.
 async fn send_elsewhere(hub: &Hub, session: &Session, elsewhere: &[u8]) {
     let timeout = hub.limits.goaway_timeout;
@@ -6447,9 +6553,7 @@ async fn request(
         RequestKind::PublishNamespace => {
             Box::pin(announce(hub, session_id, session, request, guard)).await
         }
-        RequestKind::SubscribeNamespace => {
-            Box::pin(watch_namespaces(hub, session_id, request, guard)).await
-        }
+        RequestKind::SubscribeNamespace => Box::pin(watch_namespaces(hub, request, guard)).await,
         RequestKind::Publish => Box::pin(publish(hub, session_id, request, guard)).await,
         RequestKind::SubscribeTracks => {
             watch_tracks(hub, session_id, session, request, guard).await
@@ -6520,6 +6624,16 @@ async fn serve_directors(hub: Rc<Hub>, session_id: u64, session: &Session, reque
     }
 }
 
+/// Whether a location filter has an end, which no subscription here may
+/// have: nothing on the way of an object looks at where it is.
+fn ends(filter: Option<Filter>) -> bool {
+    matches!(filter, Some(Filter::ToGroup(..) | Filter::To(..)))
+}
+
+fn no_end() -> RequestError {
+    refusal(request_error::NOT_SUPPORTED, "location filter with an end")
+}
+
 /// A subscriber's SUBSCRIBE, for as long as the subscription lasts.
 async fn subscribe(
     hub: Rc<Hub>,
@@ -6542,15 +6656,11 @@ async fn subscribe(
         let _ = request.reject(reserved).await;
         return;
     }
-    if matches!(
-        parameters.subscription_filter,
-        Some(Filter::AbsoluteRange(..))
-    ) {
-        let unsupported = refusal(request_error::NOT_SUPPORTED, "range filter needs a cache");
-        let _ = request.reject(unsupported).await;
+    if ends(parameters.location_filter) {
+        let _ = request.reject(no_end()).await;
         return;
     }
-    // How long this subscriber waits for a publisher (10.2.6).
+    // How long this subscriber waits for a publisher (9.19.6).
     let wait = Duration::from_millis(parameters.rendezvous_timeout.unwrap_or(0));
     let wait = wait.min(hub.limits.wait_max);
     let streams = Rc::new(Cell::new(0));
@@ -6559,7 +6669,7 @@ async fn subscribe(
         session_id,
         session,
         live: false,
-        forward: parameters.forward.unwrap_or(true),
+        paused: parameters.paused == Some(true),
         waits: !wait.is_zero(),
         datagram_wait: asked_wait(&hub.limits, parameters),
         streams: streams.clone(),
@@ -6575,7 +6685,7 @@ async fn subscribe(
     };
 
     // The draft wants the upstream subscription established before
-    // SUBSCRIBE_OK goes downstream (9.4). Until then the subscriber may
+    // SUBSCRIBE_OK goes downstream (7.5). Until then the subscriber may
     // give up, and a track without a publisher is waited for only so long.
     let deadline = tokio::time::sleep(wait);
     tokio::pin!(deadline);
@@ -6805,8 +6915,8 @@ impl Hub {
         let target = Target {
             session_id: peer_id,
             session: peer,
-            forward: true,
-            blocked: mpsc::channel(1).0,
+            asked: Rc::default(),
+            skips: None,
             grants: None,
             answered: Some(answered),
         };
@@ -7180,7 +7290,7 @@ fn going_away() -> RequestError {
     refusal(request_error::GOING_AWAY, "publisher went away")
 }
 
-/// A publisher's PUBLISH, for as long as the track lasts (10.10).
+/// A publisher's PUBLISH, for as long as the track lasts (9.8).
 async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard: Guard) {
     let Message::Publish {
         namespace,
@@ -7195,16 +7305,8 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
     };
     let refused = if reserved(namespace) {
         Some(refusal(request_error::DOES_NOT_EXIST, "reserved namespace"))
-    } else if properties
-        .iter()
-        .any(|property| MANDATORY_PROPERTIES.contains(&property.kind()))
-    {
-        Some(refusal(
-            request_error::UNSUPPORTED_EXTENSION,
-            "track needs an extension this relay lacks",
-        ))
     } else {
-        None
+        not_understood(properties)
     };
     if let Some(error) = refused {
         let _ = request.reject(error).await;
@@ -7332,8 +7434,8 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
                         targets.push(Target {
                             session_id: *route_id,
                             session: route.clone(),
-                            forward: true,
-                            blocked: mpsc::channel(1).0,
+                            asked: Rc::default(),
+                            skips: None,
                             grants: None,
                             answered,
                         });
@@ -7399,7 +7501,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
     }
     // Counted before the answer: the publisher may send right after it.
     let mut arrivals = Arrivals::count(&hub, uplink);
-    let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
+    let Ok(mut subscription) = request.accept_publish().await else {
         // It took its offer back, or left: no end of the track.
         return hub.source_ended(track_id, uplink, true);
     };
@@ -7413,7 +7515,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
         ));
     }
     tokio::select! {
-        done = subscription.done() => {
+        done = hub.done(track_id, &mut subscription) => {
             if let Ok(done) = &done {
                 arrivals.all_in(done.stream_count).await;
             }
@@ -7446,11 +7548,16 @@ async fn offer(
     let mut guard = Guard::new(target.grants.clone(), Some(Want::Subscribe(name.0.clone())));
     let mut refused_settled = false;
     let mut wait = ASK_AGAIN;
+    let paused = target.asked.paused == Some(true);
+    let properties = match target.asked.include_properties {
+        Some(false) => Vec::new(),
+        _ => properties,
+    };
     let publication = loop {
         let parameters = Parameters {
             largest_object: hub.largest(track_id),
-            forward: (!target.forward).then_some(false),
-            ..Parameters::default()
+            include_properties: None,
+            ..Parameters::clone(&target.asked)
         };
         let publishing = target.session.publish(
             name.0.clone(),
@@ -7483,21 +7590,23 @@ async fn offer(
             }
             Err(_) => {
                 // No stream to send it on, or no answer: the session can
-                // subscribe by itself (6.1).
-                let _ = target.blocked.try_send(name);
+                // subscribe by itself (3.6.3).
+                if let Some(skips) = &target.skips {
+                    skips.tell(name);
+                }
                 break None;
             }
         }
     };
     let streams = Rc::new(Cell::new(0));
     let evicted = Rc::new(Notify::new());
-    let accepted = publication.as_ref().map(|publication| Downstream {
+    let accepted = publication.as_ref().map(|_| Downstream {
         session_id: target.session_id,
         session: target.session.clone(),
         live: true,
-        forward: target.forward && publication.forward(),
+        paused,
         waits: false,
-        datagram_wait: asked_wait(&hub.limits, publication.parameters()),
+        datagram_wait: asked_wait(&hub.limits, &target.asked),
         streams: streams.clone(),
         evicted: evicted.clone(),
     });
@@ -7553,7 +7662,7 @@ async fn offer(
     };
 }
 
-/// A SUBSCRIBE_TRACKS, for as long as it lasts (10.19).
+/// A SUBSCRIBE_TRACKS, for as long as it lasts (9.17).
 async fn watch_tracks(
     hub: Rc<Hub>,
     session_id: u64,
@@ -7562,44 +7671,47 @@ async fn watch_tracks(
     mut guard: Guard,
 ) {
     let Message::SubscribeTracks {
-        prefix, parameters, ..
+        request_id,
+        prefix,
+        parameters,
     } = &request.message
     else {
         return;
     };
+    if ends(parameters.location_filter) {
+        let _ = request.reject(no_end()).await;
+        return;
+    }
     let prefix = prefix.clone();
     let only = parameters.track_name.clone();
-    let forward = parameters.forward.unwrap_or(true);
+    let asked = Rc::new(offering(*request_id, parameters));
     let routes = hub.routes_itself(session_id);
-    let (blocked_tx, mut blocked) = mpsc::channel(BLOCKED_BACKLOG);
-    let registered = {
+    let (names, mut skipped) = mpsc::channel(WATCH_BACKLOG);
+    let lost = Rc::new(Cell::new(false));
+    let skips = Skips {
+        names,
+        lost: lost.clone(),
+    };
+    let watcher_id = {
         let mut state = hub.state.borrow_mut();
         let overlaps = state.track_watchers.iter().any(|watcher| {
             watcher.session_id == session_id
                 && (watcher.prefix.is_prefix_of(&prefix) || prefix.is_prefix_of(&watcher.prefix))
         });
-        if overlaps {
-            None
-        } else {
-            let id = state.next_id();
-            state.track_watchers.push(TrackWatcher {
-                id,
-                session_id,
-                session: session.clone(),
-                prefix: prefix.clone(),
-                name: only.clone(),
-                forward,
-                blocked: blocked_tx.clone(),
-                grants: guard.grants.clone(),
-                routes,
-            });
-            Some(id)
-        }
-    };
-    let Some(watcher_id) = registered else {
-        let overlap = refusal(request_error::PREFIX_OVERLAP, "prefix overlaps another");
-        let _ = request.reject(overlap).await;
-        return;
+        let id = state.next_id();
+        state.track_watchers.push(TrackWatcher {
+            id,
+            session_id,
+            session: session.clone(),
+            prefix: prefix.clone(),
+            name: only,
+            asked: asked.clone(),
+            skips: skips.clone(),
+            overlaps,
+            grants: guard.grants.clone(),
+            routes,
+        });
+        id
     };
     let unregister = || {
         hub.state
@@ -7615,44 +7727,58 @@ async fn watch_tracks(
     // watches here, for as long as it stands.
     hub.cover_changed();
     // The tracks that exist now; later ones are offered as they appear.
+    // Those another watch of the session has got it already are named
+    // first.
+    let mut had: VecDeque<TrackName> = VecDeque::new();
     let existing: Vec<(u64, Vec<KeyValue>)> = {
         let state = hub.state.borrow();
-        let wanted = |track: &Track| {
-            prefix.is_prefix_of(&track.name.0)
-                && only.as_ref().is_none_or(|name| *name == track.name.1)
-                && track.uplink.is_some_and(|(publisher, _)| {
-                    publisher != session_id && !(routes && hub.routes_itself(publisher))
-                })
-                && !track
-                    .subscribers
-                    .iter()
-                    .any(|subscriber| subscriber.session_id == session_id)
-        };
-        state
-            .tracks
+        let watcher = state
+            .track_watchers
             .iter()
-            .filter(|(_, track)| wanted(track))
-            .filter_map(|(id, track)| match &*track.status.borrow() {
-                Status::Live(properties) => Some((*id, properties.clone())),
-                _ => None,
+            .find(|watcher| watcher.id == watcher_id)
+            .expect("registered above");
+        let elsewhere = |track: &Track| {
+            track.uplink.is_some_and(|(publisher, _)| {
+                publisher != session_id && !(routes && hub.routes_itself(publisher))
             })
-            .collect()
+        };
+        let mut existing = Vec::new();
+        for (id, track) in state.tracks.iter() {
+            let Status::Live(properties) = &*track.status.borrow() else {
+                continue;
+            };
+            if !watcher.wants(&track.name) || !elsewhere(track) {
+                continue;
+            }
+            if state.has_earlier_watch(watcher, &track.name) {
+                had.push_back(track.name.clone());
+            } else if !track
+                .subscribers
+                .iter()
+                .any(|subscriber| subscriber.session_id == session_id)
+            {
+                existing.push((*id, properties.clone()));
+            }
+        }
+        existing
     };
     for (track_id, properties) in existing {
         let target = Target {
             session_id,
             session: session.clone(),
-            forward,
-            blocked: blocked_tx.clone(),
+            asked: asked.clone(),
+            skips: Some(skips.clone()),
             grants: guard.grants.clone(),
             answered: None,
         };
         hub.offer(track_id, &properties, vec![target]);
     }
-    drop(blocked_tx);
+    drop(skips);
     loop {
         let name = tokio::select! {
-            name = blocked.recv() => name,
+            biased;
+            name = std::future::ready(had.pop_front()), if !had.is_empty() => name,
+            name = skipped.recv() => name,
             _ = responder.ended() => None,
             _ = guard.lost() => {
                 add(&hub.requests_revoked, 1);
@@ -7660,10 +7786,13 @@ async fn watch_tracks(
             }
         };
         let Some((namespace, name)) = name else { break };
+        if lost.get() {
+            break;
+        }
         let Some(suffix) = namespace.suffix_after(&prefix) else {
             continue;
         };
-        let message = Message::PublishBlocked { suffix, name };
+        let message = Message::PublishSkipped { suffix, name };
         let sent = tokio::time::timeout(WATCH_WRITE_TIMEOUT, responder.send(&message)).await;
         if !matches!(sent, Ok(Ok(()))) {
             break;
@@ -7718,7 +7847,7 @@ async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _op
             let targets: Vec<(Session, Rc<Cell<u64>>)> = track
                 .subscribers
                 .iter()
-                .filter(|subscriber| subscriber.live && subscriber.forward)
+                .filter(|subscriber| subscriber.live && !subscriber.paused)
                 .map(|subscriber| (subscriber.session.clone(), subscriber.streams.clone()))
                 .collect();
             (id.unwrap_or_default(), targets)
@@ -7858,7 +7987,7 @@ async fn announce(
             };
             // However the request ends, the announcement ends with it,
             // also while the relay above has not answered; a
-            // refused update closes the stream as the draft asks (10.9.1).
+            // refused update closes the stream as the draft asks (9.5.1).
             let _above = tokio::select! {
                 above = announcing => above,
                 _ = responder.ended() => break,
@@ -7894,41 +8023,27 @@ async fn announce(
 }
 
 /// A SUBSCRIBE_NAMESPACE, for as long as it lasts.
-async fn watch_namespaces(hub: Rc<Hub>, session_id: u64, request: Request, mut guard: Guard) {
+async fn watch_namespaces(hub: Rc<Hub>, request: Request, mut guard: Guard) {
     let Message::SubscribeNamespace { prefix, .. } = &request.message else {
         return;
     };
     let prefix = prefix.clone();
     let (changes_tx, mut changes) = mpsc::channel(WATCH_BACKLOG);
-    let registered = {
+    let (watcher_id, current) = {
         let mut state = hub.state.borrow_mut();
-        let overlaps = state.watchers.iter().any(|watcher| {
-            watcher.session_id == session_id
-                && (watcher.prefix.is_prefix_of(&prefix) || prefix.is_prefix_of(&watcher.prefix))
+        // Namespaces under a prefix sort right after it.
+        let current: Vec<Namespace> = state
+            .published
+            .range(prefix.clone()..)
+            .map_while(|(namespace, _)| namespace.suffix_after(&prefix))
+            .collect();
+        let id = state.next_id();
+        state.watchers.push(Watcher {
+            id,
+            prefix,
+            changes: changes_tx,
         });
-        if overlaps {
-            None
-        } else {
-            // Namespaces under a prefix sort right after it.
-            let current: Vec<Namespace> = state
-                .published
-                .range(prefix.clone()..)
-                .map_while(|(namespace, _)| namespace.suffix_after(&prefix))
-                .collect();
-            let id = state.next_id();
-            state.watchers.push(Watcher {
-                id,
-                session_id,
-                prefix,
-                changes: changes_tx,
-            });
-            Some((id, current))
-        }
-    };
-    let Some((watcher_id, current)) = registered else {
-        let overlap = refusal(request_error::PREFIX_OVERLAP, "prefix overlaps another");
-        let _ = request.reject(overlap).await;
-        return;
+        (id, current)
     };
     let unregister = || {
         let mut state = hub.state.borrow_mut();
@@ -7942,7 +8057,7 @@ async fn watch_namespaces(hub: Rc<Hub>, session_id: u64, request: Request, mut g
     let mut pending = current
         .into_iter()
         .map(|suffix| Message::Namespace { suffix })
-        .collect::<std::collections::VecDeque<_>>();
+        .collect::<VecDeque<_>>();
     loop {
         let message = match pending.pop_front() {
             Some(message) => message,
@@ -8678,7 +8793,7 @@ async fn take_over_publish(
     if !stands_by {
         moving.expect(&hub, uplink);
     }
-    let Ok(mut subscription) = request.accept_publish(Parameters::default()).await else {
+    let Ok(mut subscription) = request.accept_publish().await else {
         return moving.undo(&hub);
     };
     // While it came from a peer it was offered to no other. Now it is this
@@ -8860,7 +8975,7 @@ mod tests {
         }
     }
 
-    /// A GOAWAY names a relay as MoQT draft 18 has a URI: its address and
+    /// A GOAWAY names a relay as MoQT draft 23 has a URI: its address and
     /// port in the authority, brackets only around an IPv6 host, the
     /// certificate's name and the core in the query; never longer than
     /// devices take.
@@ -9615,7 +9730,7 @@ mod tests {
                         session_id: device,
                         session: session.clone(),
                         live,
-                        forward: true,
+                        paused: false,
                         waits: !live,
                         datagram_wait: 500,
                         streams: Rc::new(Cell::new(0)),

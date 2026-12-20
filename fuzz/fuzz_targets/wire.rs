@@ -7,8 +7,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use moqt::{
-    FetchHeader, FetchStream, KeyValue, Message, ObjectContent, ObjectDatagram, SubgroupHeader,
-    SubgroupReader,
+    FetchHeader, FetchStream, KeyValue, Message, ObjectContent, ObjectDatagram, Parameters,
+    SubgroupHeader, SubgroupReader,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -31,6 +31,17 @@ fn message(input: &[u8]) {
         return;
     };
     assert!(used <= input.len());
+    // Range filters are read past and not kept, so nothing writes them.
+    let parameters = match &message {
+        Message::RequestUpdate { parameters, .. } => Some(parameters),
+        other => other.request().map(|(_, parameters)| parameters),
+    };
+    let filtered = |parameters: &Parameters| parameters.range_filters;
+    if parameters.is_some_and(|parameters| {
+        filtered(parameters) || parameters.fill.as_deref().is_some_and(filtered)
+    }) {
+        return;
+    }
     let mut out = Vec::new();
     message
         .encode(&mut out)
@@ -49,7 +60,7 @@ fn datagram(input: &[u8]) {
         .encode(&mut out)
         .expect("a datagram read can be written");
     let again = ObjectDatagram::decode(&out).expect("a datagram written can be read");
-    // An empty normal object is written as the Normal status (11.2.1.1),
+    // An empty normal object is written as the Normal status (11.1.1),
     // unless it ends its group.
     let read = match datagram.content {
         ObjectContent::Payload([]) if !datagram.end_of_group => ObjectDatagram {

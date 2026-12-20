@@ -3,9 +3,10 @@
 
 use moqt::session::Role;
 use moqt::{
-    request_error, FetchItem, FetchKind, FetchObject, Location, Message, Namespace, Parameters,
+    request_error, FetchItem, FetchObject, Filter, KeyValue, Location, Missing, Namespace,
+    Parameters,
 };
-use moqt_quic::{client_config, server_config, transport, Error, Request, Session};
+use moqt_quic::{client_config, server_config, transport, Error, Fetch, Request, Session};
 use moqt_relay::rules::Pattern;
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -121,13 +122,13 @@ fn image_namespace() -> Namespace {
     Namespace::new(["fw", "model-a"])
 }
 
-fn image(start: Location, end: Location) -> FetchKind {
-    FetchKind::Standalone {
-        namespace: image_namespace(),
-        name: b"2.4.1".to_vec(),
-        start,
-        end,
-    }
+/// A FETCH of the image's chunks a filter names.
+async fn ask(session: &Session, filter: Filter) -> Result<Fetch, Error> {
+    let parameters = Parameters {
+        location_filter: Some(filter),
+        ..Parameters::default()
+    };
+    within(session.fetch(image_namespace(), b"2.4.1".to_vec(), parameters)).await
 }
 
 /// A firmware server: announces the image's namespace and answers every
@@ -167,34 +168,21 @@ async fn firmware_server(relay: &Fixture, hold: bool) -> Server {
 }
 
 async fn serve(request: Request) -> Result<(), Error> {
-    let Message::Fetch {
-        kind: FetchKind::Standalone { start, end, .. },
-        ..
-    } = request.message.clone()
-    else {
-        panic!("not a standalone fetch: {:?}", request.message);
+    let asked = request.message.request().unwrap().1.location_filter;
+    let last = CHUNKS - 1;
+    let (start, end) = match asked {
+        Some(Filter::From(start)) => (start, last),
+        Some(Filter::ToGroup(start, end)) => (start, end),
+        other => panic!("not a range of chunks: {other:?}"),
     };
-    let last = (if end.object == 0 {
-        end.group + 1
-    } else {
-        end.group
-    })
-    .min(CHUNKS);
-    if last <= start.group {
+    if start.group > last {
         let past = moqt_quic::refusal(request_error::INVALID_RANGE, "past the end");
         return request.reject(past).await;
     }
-    // Through group `last - 1`, whole; the track ends there only if that
-    // is its last chunk.
-    let mut writer = request
-        .accept_fetch(
-            last == CHUNKS,
-            at(last - 1, 0),
-            Parameters::default(),
-            vec![],
-        )
-        .await?;
-    for group in start.group..last {
+    // The track ends with its last chunk, and the answer says so.
+    let largest = (end >= last).then(|| at(last, 0));
+    let mut writer = request.accept_fetch(largest, vec![]).await?;
+    for group in start.group..=end.min(last) {
         let payload = chunk(group);
         let object = FetchItem::Object(FetchObject {
             group,
@@ -206,25 +194,34 @@ async fn serve(request: Request) -> Result<(), Error> {
         });
         writer.write(&object).await?;
     }
+    if largest.is_some() {
+        writer.write(&FetchItem::EndOfTrack).await?;
+    }
     writer.finish();
     Ok(())
 }
 
 /// Fetches from `start` to the end of the image and checks every chunk.
 async fn fetch_image(device: &Session, start: u64) -> u64 {
-    let mut fetch = within(device.fetch(image(at(start, 0), at(10_000, 0)), Parameters::default()))
-        .await
-        .unwrap();
-    assert!(fetch.end_of_track);
+    let mut fetch = ask(device, Filter::From(at(start, 0))).await.unwrap();
+    assert_eq!(fetch.largest, Some(at(CHUNKS - 1, 0)));
     let mut next = start;
+    let mut ended = false;
     while let Some(item) = within(fetch.next()).await.unwrap() {
-        let FetchItem::Object(object) = item else {
-            panic!("no ranges in this image")
-        };
-        assert_eq!(object.group, next);
-        assert_eq!(object.payload, &chunk(next)[..]);
-        next += 1;
+        assert!(!ended);
+        match item {
+            FetchItem::Object(object) => {
+                assert_eq!(object.group, next);
+                assert_eq!(object.payload, &chunk(next)[..]);
+                next += 1;
+            }
+            other => {
+                assert_eq!(other, FetchItem::EndOfTrack);
+                ended = true;
+            }
+        }
     }
+    assert!(ended);
     next - start
 }
 
@@ -371,8 +368,7 @@ async fn a_fetch_nobody_publishes_is_refused() {
             if cached {
                 cache_firmware(&relay.relay);
             }
-            let result =
-                within(device.fetch(image(at(0, 0), at(1, 0)), Parameters::default())).await;
+            let result = ask(&device, Filter::ToGroup(at(0, 0), 1)).await;
             let Err(Error::Refused(error)) = result else {
                 panic!("not refused");
             };
@@ -390,11 +386,8 @@ async fn a_fetch_past_the_end_of_a_cached_image_is_an_invalid_range() {
         let _server = firmware_server(&relay, false).await;
         let device = relay.client().await;
         assert_eq!(fetch_image(&device, 0).await, CHUNKS);
-        let result = within(device.fetch(
-            image(at(CHUNKS + 5, 0), at(CHUNKS + 9, 0)),
-            Parameters::default(),
-        ))
-        .await;
+        let past = Filter::ToGroup(at(CHUNKS + 5, 0), CHUNKS + 9);
+        let result = ask(&device, past).await;
         let Err(Error::Refused(error)) = result else {
             panic!("not refused");
         };
@@ -406,9 +399,7 @@ async fn a_fetch_past_the_end_of_a_cached_image_is_an_invalid_range() {
 /// Starts a FETCH of the whole image, reads its first object and then no
 /// more, as a device that stops without cancelling would.
 async fn stall(device: &Session) -> moqt_quic::Fetch {
-    let mut fetch = within(device.fetch(image(at(0, 0), at(10_000, 0)), Parameters::default()))
-        .await
-        .unwrap();
+    let mut fetch = ask(device, Filter::From(at(0, 0))).await.unwrap();
     assert!(matches!(within(fetch.next()).await, Ok(Some(_))));
     fetch
 }
@@ -464,6 +455,246 @@ async fn a_fetch_that_makes_no_progress_is_ended() {
             matches!(ended, Err(Error::Reset(code)) if code == u64::from(moqt::reset::TOO_FAR_BEHIND)),
             "{ended:?}"
         );
+    })
+    .await;
+}
+
+/// Serves one FETCH after the other with these answers, each the largest
+/// object of FETCH_OK and its items, and counts them.
+async fn answering(
+    relay: &Fixture,
+    properties: Vec<KeyValue>,
+    answers: Vec<(Option<Location>, Vec<FetchItem<'static>>)>,
+) -> Rc<Cell<usize>> {
+    let session = relay.client().await;
+    let announcement = session
+        .publish_namespace(image_namespace(), Parameters::default())
+        .await
+        .unwrap();
+    let served = Rc::new(Cell::new(0));
+    let counting = served.clone();
+    spawn_local(async move {
+        let _announcement = announcement;
+        while let Ok(incoming) = session.accept_request().await {
+            let request = incoming.request().await.unwrap().unwrap();
+            let (largest, items) = answers[counting.get().min(answers.len() - 1)].clone();
+            counting.set(counting.get() + 1);
+            let accepted = request.accept_fetch(largest, properties.clone()).await;
+            // One the relay does not want is cancelled.
+            let Ok(mut writer) = accepted else { continue };
+            for item in &items {
+                let _ = writer.write(item).await;
+            }
+            writer.finish();
+        }
+    });
+    served
+}
+
+fn small(group: u64, object: u64) -> FetchItem<'static> {
+    FetchItem::Object(FetchObject {
+        group,
+        subgroup: Some(0),
+        object,
+        priority: 128,
+        properties: None,
+        payload: b"12345678",
+    })
+}
+
+/// All items of an answer, and its largest object.
+async fn read_all(device: &Session, filter: Filter) -> (Option<Location>, Vec<FetchItem<'static>>) {
+    let mut fetch = ask(device, filter).await.unwrap();
+    let mut items = Vec::new();
+    while let Some(item) = within(fetch.next()).await.unwrap() {
+        items.push(match item {
+            FetchItem::Object(object) => small(object.group, object.object),
+            FetchItem::EndOfRange {
+                group,
+                object,
+                missing,
+            } => FetchItem::EndOfRange {
+                group,
+                object,
+                missing,
+            },
+            FetchItem::EndOfGroup => FetchItem::EndOfGroup,
+            FetchItem::EndOfTrack => FetchItem::EndOfTrack,
+        });
+    }
+    (fetch.largest, items)
+}
+
+/// What the publisher says of objects that are missing reaches the device,
+/// and an answer that lacks some is not kept as if it were whole.
+#[tokio::test]
+async fn missing_objects_are_told_and_not_kept() {
+    run(async {
+        for missing in [Missing::Unknown, Missing::TimedOut, Missing::Gone] {
+            let items = vec![
+                small(0, 0),
+                FetchItem::EndOfRange {
+                    group: 0,
+                    object: 4,
+                    missing,
+                },
+                small(1, 0),
+                FetchItem::EndOfGroup,
+            ];
+            let relay = Fixture::start(Limits::default());
+            cache_firmware(&relay.relay);
+            let answer = (None, items.clone());
+            let served = answering(&relay, vec![], vec![answer.clone()]).await;
+            let device = relay.client().await;
+            let range = Filter::ToGroup(at(0, 0), 1);
+            assert_eq!(read_all(&device, range).await, answer);
+            // Tried to keep it, then passed it on, and so again.
+            assert_eq!(served.get(), 2);
+            assert_eq!(read_all(&device, range).await, answer);
+            assert_eq!(served.get(), 4);
+            assert_eq!(relay.relay.stats().fetch_cache_bytes, 0);
+        }
+    })
+    .await;
+}
+
+/// From the cache, any range of what was fetched, and each answer says
+/// what its last object ends.
+#[tokio::test]
+async fn ranges_from_the_cache_end_as_their_objects_do() {
+    run(async {
+        let relay = Fixture::start(Limits::default());
+        cache_firmware(&relay.relay);
+        let first = vec![small(0, 0), small(0, 1), small(1, 0), FetchItem::EndOfGroup];
+        let nothing_there = FetchItem::EndOfRange {
+            group: 1,
+            object: 3,
+            missing: Missing::NonExistent,
+        };
+        let second = vec![
+            small(1, 0),
+            nothing_there,
+            small(2, 5),
+            FetchItem::EndOfTrack,
+        ];
+        let end = Some(at(2, 5));
+        let answers = vec![(None, first.clone()), (end, second)];
+        let served = answering(&relay, vec![], answers).await;
+        let device = relay.client().await;
+        // The first answer fills the cache, the second the rest of it.
+        let here = read_all(&device, Filter::ToGroup(at(0, 0), 1)).await;
+        assert_eq!(here, (None, first));
+        let here = read_all(&device, Filter::From(at(1, 0))).await;
+        let rest = vec![small(1, 0), small(2, 5), FetchItem::EndOfTrack];
+        assert_eq!(here, (end, rest));
+        assert_eq!(served.get(), 2);
+        // Four objects of eight bytes: the one that came twice counts once.
+        assert_eq!(relay.relay.stats().fetch_cache_bytes, 32);
+
+        // All of it, with or without saying so; then parts.
+        let all = vec![
+            small(0, 0),
+            small(0, 1),
+            small(1, 0),
+            small(2, 5),
+            FetchItem::EndOfTrack,
+        ];
+        for filter in [
+            Filter::None,
+            Filter::From(at(0, 0)),
+            Filter::ToGroup(at(0, 0), 2),
+            Filter::To(at(0, 0), at(2, 5)),
+            Filter::To(at(0, 0), at(9, 0)),
+        ] {
+            assert_eq!(
+                read_all(&device, filter).await,
+                (end, all.clone()),
+                "{filter:?}"
+            );
+        }
+        let parts = [
+            (Filter::To(at(0, 1), at(0, 1)), vec![small(0, 1)]),
+            // Up to a place where nothing is.
+            (
+                Filter::To(at(0, 1), at(2, 4)),
+                vec![small(0, 1), small(1, 0)],
+            ),
+            (Filter::To(at(1, 1), at(1, 2)), vec![]),
+        ];
+        for (filter, items) in parts {
+            assert_eq!(read_all(&device, filter).await, (None, items), "{filter:?}");
+        }
+        assert_eq!(served.get(), 2);
+    })
+    .await;
+}
+
+/// An answer to an open range has to name the largest object (3.2). One
+/// that does not is kept as far as it went, not as all there will ever be.
+#[tokio::test]
+async fn an_open_range_without_its_largest_object_is_not_taken_for_whole() {
+    run(async {
+        let relay = Fixture::start(Limits::default());
+        cache_firmware(&relay.relay);
+        let early = vec![small(0, 0)];
+        let later = vec![small(0, 0), small(0, 1)];
+        // The relay fills its cache, and passes on what that did not bring.
+        let answers = [&early, &early, &later].map(|items| (None, items.clone()));
+        let _served = answering(&relay, vec![], answers.to_vec()).await;
+        let device = relay.client().await;
+        for items in [early, later] {
+            assert_eq!(
+                read_all(&device, Filter::From(at(0, 0))).await,
+                (None, items)
+            );
+        }
+    })
+    .await;
+}
+
+/// A FETCH counts from no place that moves, and ends after it starts (3.2).
+#[tokio::test]
+async fn a_range_that_cannot_be_fetched_is_invalid() {
+    run(async {
+        let relay = Fixture::start(Limits::default());
+        let server = firmware_server(&relay, false).await;
+        let device = relay.client().await;
+        for filter in [
+            Filter::Groups(1),
+            Filter::NextObject,
+            Filter::To(at(3, 4), at(3, 3)),
+        ] {
+            let Err(Error::Refused(error)) = ask(&device, filter).await else {
+                panic!("{filter:?} not refused");
+            };
+            assert_eq!(error.code, request_error::INVALID_RANGE, "{filter:?}");
+        }
+        assert_eq!(server.fetches.get(), 0);
+    })
+    .await;
+}
+
+/// An image with a property a relay must understand is refused, kept or
+/// not (3.7).
+#[tokio::test]
+async fn an_image_the_relay_does_not_understand_is_refused() {
+    run(async {
+        for cached in [false, true] {
+            let relay = Fixture::start(Limits::default());
+            if cached {
+                cache_firmware(&relay.relay);
+            }
+            let unknown = vec![KeyValue::Int(0x4000, 1)];
+            let answers = vec![(None, vec![small(0, 0)])];
+            let _served = answering(&relay, unknown, answers).await;
+            let device = relay.client().await;
+            let result = ask(&device, Filter::ToGroup(at(0, 0), 0)).await;
+            let Err(Error::Refused(error)) = result else {
+                panic!("not refused");
+            };
+            assert_eq!(error.code, request_error::UNSUPPORTED_EXTENSION);
+            assert_eq!(relay.relay.stats().fetch_cache_bytes, 0);
+        }
     })
     .await;
 }

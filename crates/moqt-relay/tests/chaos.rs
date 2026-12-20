@@ -73,7 +73,7 @@ use device_auth::pki::{Issuer, Leaf};
 use device_auth::ServerRole;
 use moqt::session::Role;
 use moqt::{
-    FetchItem, FetchKind, FetchObject, KeyValue, Location, Message, Namespace, ObjectContent,
+    FetchItem, FetchObject, Filter, KeyValue, Location, Message, Namespace, ObjectContent,
     ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
@@ -1590,33 +1590,22 @@ fn image_namespace() -> Namespace {
 
 /// Answers a FETCH from the image.
 async fn serve_image(request: moqt_quic::Request) -> Result<(), moqt_quic::Error> {
-    let Message::Fetch {
-        kind: FetchKind::Standalone { start, end, .. },
-        ..
-    } = request.message.clone()
-    else {
+    let asked = request.message.request().expect("a request").1;
+    let Some(Filter::ToGroup(start, end)) = asked.location_filter else {
         return Ok(());
     };
-    let last = (if end.object == 0 {
-        end.group + 1
-    } else {
-        end.group
-    })
-    .min(IMAGE_CHUNKS);
-    if last <= start.group {
+    let last = IMAGE_CHUNKS - 1;
+    if start.group > last {
         let past = moqt_quic::refusal(moqt::request_error::INVALID_RANGE, "past the end");
         return request.reject(past).await;
     }
-    // The answer ends with group `last - 1`, whole; the track ends there
-    // only if that is its last chunk.
-    let end = Location {
-        group: last - 1,
+    // The track ends with its last chunk, and the answer says so.
+    let largest = (end >= last).then_some(Location {
+        group: last,
         object: 0,
-    };
-    let mut writer = request
-        .accept_fetch(last == IMAGE_CHUNKS, end, Parameters::default(), vec![])
-        .await?;
-    for group in start.group..last {
+    });
+    let mut writer = request.accept_fetch(largest, vec![]).await?;
+    for group in start.group..=end.min(last) {
         let payload = image_chunk(group);
         let object = FetchItem::Object(FetchObject {
             group,
@@ -1627,6 +1616,9 @@ async fn serve_image(request: moqt_quic::Request) -> Result<(), moqt_quic::Error
             payload: &payload,
         });
         writer.write(&object).await?;
+    }
+    if largest.is_some() {
+        writer.write(&FetchItem::EndOfTrack).await?;
     }
     writer.finish();
     Ok(())
@@ -1693,7 +1685,7 @@ async fn take_track(incoming: moqt_quic::Incoming, offered: Offered) {
             return;
         }
     };
-    if let Ok(mut subscription) = request.accept_publish(Parameters::default()).await {
+    if let Ok(mut subscription) = request.accept_publish().await {
         offered.borrow_mut().insert(track);
         let _ = subscription.done().await;
     }
@@ -1761,20 +1753,17 @@ enum Fetched {
 }
 
 async fn fetch_image(session: Session, start: u64, end: u64, at: String) -> Fetched {
-    let kind = FetchKind::Standalone {
-        namespace: image_namespace(),
-        name: b"1.0".to_vec(),
-        start: Location {
-            group: start,
-            object: 0,
-        },
-        end: Location {
-            group: end - 1,
-            object: 0,
-        },
+    let start_of_range = Location {
+        group: start,
+        object: 0,
+    };
+    let range = Parameters {
+        location_filter: Some(Filter::ToGroup(start_of_range, end - 1)),
+        ..Parameters::default()
     };
     let fetched = tokio::time::timeout(FETCH_WAIT, async {
-        let mut fetch = match session.fetch(kind, Parameters::default()).await {
+        let fetching = session.fetch(image_namespace(), b"1.0".to_vec(), range);
+        let mut fetch = match fetching.await {
             Ok(fetch) => fetch,
             Err(moqt_quic::Error::Refused(error)) => {
                 return Fetched::Failed(format!("{at}: refused {:#x} {}", error.code, error.reason))
@@ -1793,6 +1782,7 @@ async fn fetch_image(session: Session, start: u64, end: u64, at: String) -> Fetc
                     }
                     next += 1;
                 }
+                Ok(Some(FetchItem::EndOfTrack)) if next == IMAGE_CHUNKS => {}
                 Ok(Some(other)) => return Fetched::Wrong(format!("{other:?}")),
                 Ok(None) if next == end => return Fetched::Whole,
                 Ok(None) => return Fetched::Wrong(format!("ended at {next} of {start}..{end}")),

@@ -1,17 +1,18 @@
-//! Objects on datagrams (11.3) and subgroup streams (11.4.2).
+//! Objects on datagrams (11.2), subgroup streams (11.3) and FETCH streams
+//! (11.4).
 //!
 //! Reading borrows the payload from the received bytes, so a relay can pass
 //! it on without copying.
 
 use crate::codec::{put_prefixed, Error, Reader};
 use crate::message::KeyValue;
-use crate::varint;
+use crate::{session_error as code, varint};
 
 const STATUS_NORMAL: u64 = 0x0;
 const STATUS_END_OF_GROUP: u64 = 0x3;
 const STATUS_END_OF_TRACK: u64 = 0x4;
 
-/// An object's payload, or its status when it has none (11.2.1.1).
+/// An object's payload, or its status when it has none (11.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectContent<'a> {
     Payload(&'a [u8]),
@@ -25,9 +26,13 @@ impl ObjectContent<'_> {
             STATUS_NORMAL => Ok(()),
             STATUS_END_OF_GROUP | STATUS_END_OF_TRACK if !has_properties => Ok(()),
             STATUS_END_OF_GROUP | STATUS_END_OF_TRACK => Err(Error::Protocol(
+                code::INVALID_OBJECT_STATUS,
                 "properties on an object that is not normal",
             )),
-            _ => Err(Error::Protocol("unknown object status")),
+            _ => Err(Error::Protocol(
+                code::INVALID_OBJECT_STATUS,
+                "unknown object status",
+            )),
         }
     }
 }
@@ -40,7 +45,7 @@ mod datagram_bit {
     pub const STATUS: u64 = 0x20;
 }
 
-/// OBJECT_DATAGRAM (11.3.1).
+/// OBJECT_DATAGRAM (11.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectDatagram<'a> {
     pub track_alias: u64,
@@ -57,7 +62,7 @@ pub struct ObjectDatagram<'a> {
 impl<'a> ObjectDatagram<'a> {
     /// Reads a whole datagram.
     pub fn decode(datagram: &'a [u8]) -> Result<Self, Error> {
-        Self::decode_inner(datagram).map_err(Error::bounded)
+        Self::decode_inner(datagram).map_err(|error| error.bounded(code::MALFORMED_OBJECT))
     }
 
     fn decode_inner(datagram: &'a [u8]) -> Result<Self, Error> {
@@ -66,7 +71,10 @@ impl<'a> ObjectDatagram<'a> {
         let kind = reader.vi64()?;
         let shape_ok = kind <= 0x0F || (0x20..=0x2F).contains(&kind);
         if !shape_ok || (kind & STATUS != 0 && kind & END_OF_GROUP != 0) {
-            return Err(Error::Protocol("invalid datagram type"));
+            return Err(Error::Protocol(
+                code::INVALID_STREAM_HEADER,
+                "invalid datagram type",
+            ));
         }
         let track_alias = reader.vi64()?;
         let group = reader.vi64()?;
@@ -83,7 +91,10 @@ impl<'a> ObjectDatagram<'a> {
         let properties = if kind & PROPERTIES != 0 {
             let properties = reader.prefixed()?;
             if properties.is_empty() {
-                return Err(Error::Protocol("properties bit with no properties"));
+                return Err(Error::Protocol(
+                    code::MALFORMED_OBJECT,
+                    "properties bit with no properties",
+                ));
             }
             KeyValue::check_all(properties)?;
             Some(properties)
@@ -94,7 +105,10 @@ impl<'a> ObjectDatagram<'a> {
             let status = reader.vi64()?;
             ObjectContent::check_status(status, properties.is_some())?;
             if !reader.is_empty() {
-                return Err(Error::Protocol("bytes after object status"));
+                return Err(Error::Protocol(
+                    code::MALFORMED_OBJECT,
+                    "bytes after object status",
+                ));
             }
             ObjectContent::Status(status)
         } else {
@@ -116,9 +130,9 @@ impl<'a> ObjectDatagram<'a> {
         use datagram_bit::*;
         let mut kind = 0;
         let content = match self.content {
-            // An empty normal object is sent as a status (11.2.1.1); one
+            // An empty normal object is sent as a status (11.1.1); one
             // that ends its group cannot be, as a status datagram cannot
-            // end a group (11.3.1): it goes with END_OF_GROUP and no
+            // end a group (11.2): it goes with END_OF_GROUP and no
             // payload.
             ObjectContent::Payload([]) if !self.end_of_group => {
                 ObjectContent::Status(STATUS_NORMAL)
@@ -127,7 +141,10 @@ impl<'a> ObjectDatagram<'a> {
         };
         if let Some(properties) = self.properties {
             if properties.is_empty() {
-                return Err(Error::Protocol("properties set but empty"));
+                return Err(Error::Protocol(
+                    code::MALFORMED_OBJECT,
+                    "properties set but empty",
+                ));
             }
             kind |= PROPERTIES;
         }
@@ -140,7 +157,10 @@ impl<'a> ObjectDatagram<'a> {
         if let ObjectContent::Status(status) = content {
             ObjectContent::check_status(status, self.properties.is_some())?;
             if self.end_of_group {
-                return Err(Error::Protocol("a status datagram cannot end the group"));
+                return Err(Error::Protocol(
+                    code::INVALID_STREAM_HEADER,
+                    "a status datagram cannot end the group",
+                ));
             }
             kind |= STATUS;
         } else if self.end_of_group {
@@ -175,7 +195,7 @@ mod subgroup_bit {
     pub const FIRST_OBJECT: u64 = 0x40;
 }
 
-/// How a subgroup header gives the Subgroup ID (11.4.2).
+/// How a subgroup header gives the Subgroup ID (11.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubgroupId {
     Zero,
@@ -184,7 +204,7 @@ pub enum SubgroupId {
     Explicit(u64),
 }
 
-/// SUBGROUP_HEADER, the start of a subgroup stream (11.4.2).
+/// SUBGROUP_HEADER, the start of a subgroup stream (11.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubgroupHeader {
     pub track_alias: u64,
@@ -201,7 +221,7 @@ pub struct SubgroupHeader {
 }
 
 impl SubgroupHeader {
-    /// True for a stream type that starts a subgroup stream (3.4).
+    /// True for a stream type that starts a subgroup stream (6.4.1).
     pub fn is_type(kind: u64) -> bool {
         kind <= 0x7F && kind & subgroup_bit::ALWAYS != 0 && kind & 0x80 == 0
     }
@@ -213,7 +233,10 @@ impl SubgroupHeader {
         let mut reader = Reader::new(input);
         let kind = reader.vi64()?;
         if !Self::is_type(kind) || (kind & ID_MODE) >> 1 == 0b11 {
-            return Err(Error::Protocol("invalid subgroup header type"));
+            return Err(Error::Protocol(
+                code::INVALID_STREAM_HEADER,
+                "invalid subgroup header type",
+            ));
         }
         let track_alias = reader.vi64()?;
         let group = reader.vi64()?;
@@ -271,7 +294,7 @@ impl SubgroupHeader {
     }
 }
 
-/// One object on a subgroup stream (11.4.2), with its absolute Object ID.
+/// One object on a subgroup stream (11.3), with its absolute Object ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubgroupObject<'a> {
     pub object: u64,
@@ -315,7 +338,7 @@ impl SubgroupReader {
             Some(previous) => previous
                 .checked_add(delta)
                 .and_then(|id| id.checked_add(1))
-                .ok_or(Error::Protocol("object ID overflows"))?,
+                .ok_or(ID_OVERFLOWS)?,
         };
         let properties = if self.header.has_properties {
             let properties = reader.prefixed()?;
@@ -352,10 +375,18 @@ impl SubgroupReader {
         let delta = match self.previous {
             None => object.object,
             Some(previous) if object.object > previous => object.object - previous - 1,
-            Some(_) => return Err(Error::Protocol("object IDs must rise on a stream")),
+            Some(_) => {
+                return Err(Error::Protocol(
+                    code::MALFORMED_OBJECT,
+                    "object IDs must rise on a stream",
+                ))
+            }
         };
         if object.properties.is_some() && !self.header.has_properties {
-            return Err(Error::Protocol("properties on a stream without them"));
+            return Err(Error::Protocol(
+                code::MALFORMED_OBJECT,
+                "properties on a stream without them",
+            ));
         }
         varint::put(out, delta);
         if self.header.has_properties {
@@ -380,7 +411,13 @@ impl SubgroupReader {
     }
 }
 
-/// FETCH_HEADER, the start of a FETCH data stream (11.4.4): its objects
+/// An ID its delta puts below zero or over the highest there is.
+const ID_OVERFLOWS: Error = Error::Protocol(
+    code::DELTA_ENCODING_OVERFLOW,
+    "group, subgroup or object ID out of range",
+);
+
+/// FETCH_HEADER, the start of a FETCH data stream (11.4.1): its objects
 /// answer the FETCH with this Request ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchHeader {
@@ -393,7 +430,10 @@ impl FetchHeader {
     pub fn decode(input: &[u8]) -> Result<(Self, usize), Error> {
         let mut reader = Reader::new(input);
         if reader.vi64()? != crate::session::FETCH_STREAM {
-            return Err(Error::Protocol("not a fetch stream"));
+            return Err(Error::Protocol(
+                code::INVALID_STREAM_HEADER,
+                "not a fetch stream",
+            ));
         }
         let request_id = reader.vi64()?;
         Ok((FetchHeader { request_id }, reader.position()))
@@ -412,11 +452,17 @@ mod fetch_bit {
     pub const PRIORITY: u64 = 0x10;
     pub const PROPERTIES: u64 = 0x20;
     pub const DATAGRAM: u64 = 0x40;
+    /// From here on the flags are one of the values below.
+    pub const INDICATOR: u64 = 0x80;
+    pub const END_OF_GROUP: u64 = 0x80;
+    pub const END_OF_TRACK: u64 = 0x81;
     pub const END_OF_NON_EXISTENT_RANGE: u64 = 0x8C;
     pub const END_OF_UNKNOWN_RANGE: u64 = 0x10C;
+    pub const END_OF_TIMED_OUT_RANGE: u64 = 0x20C;
+    pub const END_OF_GONE_RANGE: u64 = 0x40C;
 }
 
-/// One object on a FETCH data stream (11.4.4), with absolute IDs.
+/// One object on a FETCH data stream (11.4.1), with absolute IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchObject<'a> {
     pub group: u64,
@@ -429,21 +475,34 @@ pub struct FetchObject<'a> {
     pub payload: &'a [u8],
 }
 
-/// What a FETCH data stream carries: objects, and ranges up to a location
-/// whose objects do not exist or are unknown (11.4.4.2).
+/// Why objects in a range are not on a FETCH data stream (11.4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    NonExistent,
+    Unknown,
+    TimedOut,
+    Gone,
+}
+
+/// What a FETCH data stream carries (11.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchItem<'a> {
     Object(FetchObject<'a>),
+    /// Every object after the item before and up to this location is not
+    /// sent, and why.
     EndOfRange {
         group: u64,
         object: u64,
-        /// Unknown, rather than known not to exist.
-        unknown: bool,
+        missing: Missing,
     },
+    /// The object before was the last of its group.
+    EndOfGroup,
+    /// The object before was the last of its track.
+    EndOfTrack,
 }
 
 /// Reads and writes the items of one FETCH data stream, keeping what the
-/// next item counts from (11.4.4.1).
+/// next item counts from (11.4.1.1, 11.4.2).
 #[derive(Debug, Clone)]
 pub struct FetchStream {
     descending: bool,
@@ -454,7 +513,7 @@ pub struct FetchStream {
 }
 
 impl FetchStream {
-    /// `descending` as the FETCH's GROUP_ORDER asked (10.2.8).
+    /// `descending` as the FETCH's GROUP_ORDER asked (9.19.8).
     pub fn new(descending: bool) -> Self {
         FetchStream {
             descending,
@@ -463,55 +522,97 @@ impl FetchStream {
         }
     }
 
+    /// The group `steps` further in the stream's order.
+    fn further(&self, group: u64, steps: u64) -> Result<u64, Error> {
+        match self.descending {
+            true => group.checked_sub(steps),
+            false => group.checked_add(steps),
+        }
+        .ok_or(ID_OVERFLOWS)
+    }
+
+    /// How many groups `group` is further than `prior` in the stream's
+    /// order.
+    fn steps(&self, prior: u64, group: u64) -> Result<u64, Error> {
+        match self.descending {
+            true => prior.checked_sub(group),
+            false => group.checked_sub(prior),
+        }
+        .ok_or(Error::Protocol(
+            code::MALFORMED_OBJECT,
+            "groups out of the stream's order",
+        ))
+    }
+
     /// Reads the next item from the start of `input`: the item and the
     /// bytes it used. `Error::Incomplete` means wait for more bytes.
     pub fn next<'a>(&mut self, input: &'a [u8]) -> Result<(FetchItem<'a>, usize), Error> {
         use fetch_bit::*;
+        const NO_PRIOR: Error = Error::Protocol(
+            code::MALFORMED_OBJECT,
+            "refers to an object before the first",
+        );
         let mut reader = Reader::new(input);
         let flags = reader.vi64()?;
-        let end_of_range = match flags {
-            END_OF_NON_EXISTENT_RANGE => Some(false),
-            END_OF_UNKNOWN_RANGE => Some(true),
-            0..=0x7F => None,
-            _ => return Err(Error::Protocol("invalid fetch serialization flags")),
-        };
-        let first = self.prior.is_none();
-        if first && flags & (GROUP_DELTA | OBJECT_DELTA) != GROUP_DELTA | OBJECT_DELTA {
-            return Err(Error::Protocol("first fetch object refers to a prior one"));
-        }
-        let (prior_group, prior_object) = self.prior.unwrap_or((0, 0));
-        let group = if flags & GROUP_DELTA != 0 {
-            let delta = reader.vi64()?;
-            if first {
-                delta
-            } else if self.descending {
-                prior_group
-                    .checked_sub(delta)
-                    .and_then(|group| group.checked_sub(1))
-                    .ok_or(Error::Protocol("group ID below zero"))?
-            } else {
-                prior_group
-                    .checked_add(delta)
-                    .and_then(|group| group.checked_add(1))
-                    .ok_or(Error::Protocol("group ID overflows"))?
-            }
-        } else {
-            prior_group
-        };
-        if let Some(unknown) = end_of_range {
-            let object = reader.vi64()?;
+        if flags >= INDICATOR {
+            let missing = match flags {
+                END_OF_GROUP | END_OF_TRACK => {
+                    let (group, _) = self.prior.ok_or(NO_PRIOR)?;
+                    self.prior = Some((group, u64::MAX));
+                    let item = match flags {
+                        END_OF_GROUP => FetchItem::EndOfGroup,
+                        _ => FetchItem::EndOfTrack,
+                    };
+                    return Ok((item, reader.position()));
+                }
+                END_OF_NON_EXISTENT_RANGE => Missing::NonExistent,
+                END_OF_UNKNOWN_RANGE => Missing::Unknown,
+                END_OF_TIMED_OUT_RANGE => Missing::TimedOut,
+                END_OF_GONE_RANGE => Missing::Gone,
+                _ => {
+                    return Err(Error::Protocol(
+                        code::MALFORMED_OBJECT,
+                        "invalid fetch serialization flags",
+                    ))
+                }
+            };
+            let (group_delta, object_delta) = (reader.vi64()?, reader.vi64()?);
+            let (group, object) = match self.prior {
+                None => (group_delta, object_delta),
+                Some((group, object)) if group_delta == 0 => (
+                    group,
+                    object
+                        .checked_add(object_delta)
+                        .and_then(|id| id.checked_add(1))
+                        .ok_or(ID_OVERFLOWS)?,
+                ),
+                Some((group, _)) => (self.further(group, group_delta)?, object_delta),
+            };
             self.prior = Some((group, object));
             let item = FetchItem::EndOfRange {
                 group,
                 object,
-                unknown,
+                missing,
             };
             return Ok((item, reader.position()));
         }
+        if self.prior.is_none()
+            && flags & (GROUP_DELTA | OBJECT_DELTA) != GROUP_DELTA | OBJECT_DELTA
+        {
+            return Err(NO_PRIOR);
+        }
+        let group = match (flags & GROUP_DELTA != 0, self.prior) {
+            (false, prior) => prior.ok_or(NO_PRIOR)?.0,
+            (true, None) => reader.vi64()?,
+            (true, Some((prior, _))) => {
+                let steps = reader.vi64()?.checked_add(1).ok_or(ID_OVERFLOWS)?;
+                self.further(prior, steps)?
+            }
+        };
         let prior_subgroup = || {
             self.last_object
                 .and_then(|(subgroup, _)| subgroup)
-                .ok_or(Error::Protocol("no prior subgroup to refer to"))
+                .ok_or(NO_PRIOR)
         };
         let subgroup = if flags & DATAGRAM != 0 {
             None
@@ -519,32 +620,33 @@ impl FetchStream {
             Some(match flags & SUBGROUP_MODE {
                 0x00 => 0,
                 0x01 => prior_subgroup()?,
-                0x02 => prior_subgroup()?
-                    .checked_add(1)
-                    .ok_or(Error::Protocol("subgroup ID overflows"))?,
+                0x02 => prior_subgroup()?.checked_add(1).ok_or(ID_OVERFLOWS)?,
                 _ => reader.vi64()?,
             })
         };
-        let object = if flags & OBJECT_DELTA != 0 {
-            let delta = reader.vi64()?;
-            if flags & GROUP_DELTA != 0 {
-                delta
-            } else {
-                prior_object
+        let delta = match flags & OBJECT_DELTA != 0 {
+            true => Some(reader.vi64()?),
+            false => None,
+        };
+        let object = match (flags & GROUP_DELTA != 0, delta) {
+            // In a new group the delta is the ID itself.
+            (true, Some(id)) => id,
+            (false, Some(delta)) => {
+                let (_, prior) = self.prior.ok_or(NO_PRIOR)?;
+                prior
                     .checked_add(delta)
-                    .ok_or(Error::Protocol("object ID overflows"))?
+                    .and_then(|id| id.checked_add(2))
+                    .ok_or(ID_OVERFLOWS)?
             }
-        } else {
-            prior_object
-                .checked_add(1)
-                .ok_or(Error::Protocol("object ID overflows"))?
+            (_, None) => {
+                let (_, prior) = self.prior.ok_or(NO_PRIOR)?;
+                prior.checked_add(1).ok_or(ID_OVERFLOWS)?
+            }
         };
         let priority = if flags & PRIORITY != 0 {
             reader.u8()?
         } else {
-            self.last_object
-                .map(|(_, priority)| priority)
-                .ok_or(Error::Protocol("no prior priority to refer to"))?
+            self.last_object.ok_or(NO_PRIOR)?.1
         };
         let properties = if flags & PROPERTIES != 0 {
             let properties = reader.prefixed()?;
@@ -572,43 +674,77 @@ impl FetchStream {
     /// in the stream's group order, and objects in a group in ID order.
     pub fn write(&mut self, item: &FetchItem, out: &mut Vec<u8>) -> Result<(), Error> {
         use fetch_bit::*;
-        let (group, object) = match item {
-            FetchItem::Object(found) => (found.group, found.object),
-            FetchItem::EndOfRange { group, object, .. } => (*group, *object),
-        };
-        // The Group ID Delta, if the group changes or this is the first.
-        let group_delta = match self.prior {
-            None => Some(group),
-            Some((prior, _)) if prior == group => None,
-            Some((prior, _)) if !self.descending && group > prior => Some(group - prior - 1),
-            Some((prior, _)) if self.descending && group < prior => Some(prior - group - 1),
-            Some(_) => return Err(Error::Protocol("groups out of the stream's order")),
+        const NOT_AFTER: Error =
+            Error::Protocol(code::MALFORMED_OBJECT, "objects out of order in a group");
+        let found = match item {
+            FetchItem::Object(found) => found,
+            FetchItem::EndOfRange {
+                group,
+                object,
+                missing,
+            } => {
+                let (group_delta, object_delta) = match self.prior {
+                    None => (*group, *object),
+                    Some((prior, last)) => match self.steps(prior, *group)? {
+                        0 => (
+                            0,
+                            object
+                                .checked_sub(last)
+                                .and_then(|apart| apart.checked_sub(1))
+                                .ok_or(NOT_AFTER)?,
+                        ),
+                        steps => (steps, *object),
+                    },
+                };
+                varint::put(
+                    out,
+                    match missing {
+                        Missing::NonExistent => END_OF_NON_EXISTENT_RANGE,
+                        Missing::Unknown => END_OF_UNKNOWN_RANGE,
+                        Missing::TimedOut => END_OF_TIMED_OUT_RANGE,
+                        Missing::Gone => END_OF_GONE_RANGE,
+                    },
+                );
+                varint::put(out, group_delta);
+                varint::put(out, object_delta);
+                self.prior = Some((*group, *object));
+                return Ok(());
+            }
+            FetchItem::EndOfGroup | FetchItem::EndOfTrack => {
+                let (group, _) = self.prior.ok_or(NOT_AFTER)?;
+                varint::put(
+                    out,
+                    match item {
+                        FetchItem::EndOfGroup => END_OF_GROUP,
+                        _ => END_OF_TRACK,
+                    },
+                );
+                self.prior = Some((group, u64::MAX));
+                return Ok(());
+            }
         };
         let mut flags = 0;
         let mut fields = Vec::with_capacity(16);
-        if let FetchItem::EndOfRange { unknown, .. } = item {
-            // Both deltas are always present; the group must change.
-            let Some(group_delta) = group_delta else {
-                return Err(Error::Protocol("an end of range must change the group"));
-            };
-            flags = if *unknown {
-                END_OF_UNKNOWN_RANGE
-            } else {
-                END_OF_NON_EXISTENT_RANGE
-            };
-            varint::put(out, flags);
-            varint::put(out, group_delta);
-            varint::put(out, object);
-            self.prior = Some((group, object));
-            return Ok(());
-        }
-        let FetchItem::Object(found) = item else {
-            unreachable!("handled above");
+        // `None`: the ID after the prior one, which is not written.
+        let object_delta = match self.prior {
+            None => {
+                flags |= GROUP_DELTA;
+                varint::put(&mut fields, found.group);
+                Some(found.object)
+            }
+            Some((prior, last)) => match self.steps(prior, found.group)? {
+                0 => match found.object.checked_sub(last) {
+                    None | Some(0) => return Err(NOT_AFTER),
+                    Some(1) => None,
+                    Some(apart) => Some(apart - 2),
+                },
+                steps => {
+                    flags |= GROUP_DELTA;
+                    varint::put(&mut fields, steps - 1);
+                    Some(found.object)
+                }
+            },
         };
-        if let Some(delta) = group_delta {
-            flags |= GROUP_DELTA;
-            varint::put(&mut fields, delta);
-        }
         let last_subgroup = self.last_object.and_then(|(subgroup, _)| subgroup);
         match found.subgroup {
             None => flags |= DATAGRAM,
@@ -622,21 +758,9 @@ impl FetchStream {
                 varint::put(&mut fields, id);
             }
         }
-        let prior_object = self.prior.map(|(_, object)| object);
-        if group_delta.is_some() {
+        if let Some(delta) = object_delta {
             flags |= OBJECT_DELTA;
-            varint::put(&mut fields, object);
-        } else {
-            let prior = prior_object.unwrap_or(0);
-            if object < prior {
-                return Err(Error::Protocol("objects out of order in a group"));
-            }
-            // Without the delta the next ID is the prior one plus one,
-            // which the highest ID does not have.
-            if prior.checked_add(1) != Some(object) {
-                flags |= OBJECT_DELTA;
-                varint::put(&mut fields, object - prior);
-            }
+            varint::put(&mut fields, delta);
         }
         if self.last_object.map(|(_, priority)| priority) != Some(found.priority) {
             flags |= PRIORITY;
@@ -649,7 +773,7 @@ impl FetchStream {
         varint::put(out, flags);
         out.extend_from_slice(&fields);
         put_prefixed(out, found.payload);
-        self.prior = Some((group, object));
+        self.prior = Some((found.group, found.object));
         self.last_object = Some((found.subgroup, found.priority));
         Ok(())
     }

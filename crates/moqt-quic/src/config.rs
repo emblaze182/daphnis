@@ -146,10 +146,10 @@ pub fn provider(key_exchange: KeyExchange) -> Arc<CryptoProvider> {
 ///
 /// `requests` is how many requests the peer may hold open at once. Every
 /// subscription and every announced namespace keeps one bidirectional
-/// stream open for as long as it lasts (3.3), so this limit is the number
+/// stream open for as long as it lasts (6.4.2), so this limit is the number
 /// of subscriptions a peer can hold on this connection, where QUIC's usual
 /// default is 100. `streams` is how many subgroup streams the peer may have
-/// open at once. Datagrams stay enabled, as MoQT requires (3.1).
+/// open at once. Datagrams stay enabled, as MoQT requires (6.2.2).
 pub fn transport(
     requests: u32,
     streams: u32,

@@ -4,8 +4,9 @@
 use moqt::message::setup_option;
 use moqt::session::{Reach, Role, PADDING_DATAGRAM, PADDING_STREAM};
 use moqt::{
-    publish_done, request_error, session_error, varint, KeyValue, Message, Namespace,
-    ObjectContent, ObjectDatagram, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
+    publish_done, request_error, session_error, varint, Filter, KeyValue, Location, Message,
+    Namespace, ObjectContent, ObjectDatagram, Parameters, SubgroupHeader, SubgroupId,
+    SubgroupObject,
 };
 use moqt_quic::{
     client_config, implementation_option, refusal, server_config, transport, Error, NamespaceEvent,
@@ -252,7 +253,7 @@ async fn a_refused_subscription_reports_the_error() {
     let subscribing = client.subscribe(device(), b"signal".to_vec(), Parameters::default());
     let answering = async {
         let request = next_request(&server).await;
-        assert_eq!(request.message.request_id(), Some(2));
+        assert_eq!(request.message.request().unwrap().0, 2);
         request.accept(subscribe_ok(1)).await.unwrap()
     };
     let (subscription, _responder) = within(async { tokio::join!(subscribing, answering) }).await;
@@ -403,8 +404,6 @@ async fn goaway_reaches_the_peer_and_new_requests_are_refused() {
     let goaway = within(client.goaway_received()).await.unwrap();
     assert_eq!(goaway.uri, b"moqt://relay2.example");
     assert_eq!(goaway.timeout, 3000);
-    // No request of the client had been seen.
-    assert_eq!(goaway.request_id, 0);
     assert_eq!(client.goaway(), Some(goaway));
 
     let subscribing = client.subscribe(device(), b"signal".to_vec(), Parameters::default());
@@ -507,23 +506,45 @@ async fn requests_this_code_does_not_know_are_refused_not_fatal() {
         }
     });
 
-    // TRACK_STATUS, with only a Request ID in its payload: refused before
-    // anything else is read.
-    for (kind, id) in [(0x0Du8, 0u8)] {
-        let (_send, answer) = raw_request(&client, &[kind, 0x00, 0x01, id]).await;
+    let subscribe = |request_id, parameters| Message::Subscribe {
+        request_id,
+        namespace: device(),
+        name: b"signal".to_vec(),
+        parameters,
+    };
+    let fill = Parameters {
+        fill: Some(Box::default()),
+        ..Parameters::default()
+    };
+    for (why, request, code) in [
+        // With only a Request ID in its payload: refused before anything
+        // else is read.
+        (
+            "TRACK_STATUS",
+            vec![0x0D, 0x01, 0],
+            request_error::NOT_SUPPORTED,
+        ),
+        (
+            "a subscription with a fill",
+            encoded(&subscribe(2, fill)),
+            request_error::NOT_SUPPORTED,
+        ),
+        // SUBSCRIBE to "a", "t" with an empty SUBGROUP_FILTER (0x25).
+        (
+            "a range filter",
+            vec![0x03, 0x09, 4, 1, 1, b'a', 1, b't', 1, 0x25, 0],
+            request_error::INVALID_FILTER,
+        ),
+    ] {
+        let (_send, answer) = raw_request(&client, &request).await;
         let Message::RequestError(error) = answer else {
-            panic!("not refused: {answer:?}")
+            panic!("{why} not refused: {answer:?}")
         };
-        assert_eq!(error.code, request_error::NOT_SUPPORTED);
+        assert_eq!(error.code, code, "{why}");
     }
 
     // The session still works, with the next Request ID.
-    let subscribe = Message::Subscribe {
-        request_id: 2,
-        namespace: device(),
-        name: b"signal".to_vec(),
-        parameters: Parameters::default(),
-    };
+    let subscribe = subscribe(6, Parameters::default());
     let (_send, answer) = raw_request(&client, &encoded(&subscribe)).await;
     assert_eq!(answer, subscribe_ok(1));
     assert!(server.connection().close_reason().is_none());
@@ -542,9 +563,7 @@ async fn a_request_update_is_refused_and_ends_the_request() {
         let (mut send, mut recv) = client.open_bi().await.unwrap();
         send.write_all(&encoded(&subscribe)).await.unwrap();
         // REQUEST_UPDATE with Request ID 2 and no parameters.
-        send.write_all(&[0x02, 0x00, 0x02, 0x02, 0x00])
-            .await
-            .unwrap();
+        send.write_all(&[0x02, 0x02, 0x02, 0x00]).await.unwrap();
         let mut answer = Vec::new();
         let mut messages = Vec::new();
         while messages.len() < 3 {
@@ -589,14 +608,17 @@ async fn rule_breaks_close_the_session_with_the_right_code() {
     let (client, server, _endpoints) = raw_pair().await;
     let mut stream = client.open_uni().await.unwrap();
     stream.write_all(&[0x3F]).await.unwrap();
-    assert_eq!(close_code(&client).await, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(
+        close_code(&client).await,
+        session_error::INVALID_STREAM_HEADER
+    );
     drop(server);
 
     // A second control stream.
     let (client, server, _endpoints) = raw_pair().await;
     let mut stream = client.open_uni().await.unwrap();
     stream.write_all(&encoded(&setup())).await.unwrap();
-    assert_eq!(close_code(&client).await, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(close_code(&client).await, session_error::UNEXPECTED_MESSAGE);
     drop(server);
 
     // A request stream that starts with a response.
@@ -609,7 +631,7 @@ async fn rule_breaks_close_the_session_with_the_right_code() {
     });
     let (mut send, _recv) = client.open_bi().await.unwrap();
     send.write_all(&encoded(&request_ok())).await.unwrap();
-    assert_eq!(close_code(&client).await, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(close_code(&client).await, session_error::UNEXPECTED_MESSAGE);
 
     // A Request ID of the server's parity, then one used twice.
     for ids in [[1u64, 3], [0, 0]] {
@@ -651,7 +673,7 @@ async fn rule_breaks_close_the_session_with_the_right_code() {
         .await
         .unwrap();
     stream.finish().unwrap();
-    assert_eq!(close_code(&client).await, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(close_code(&client).await, session_error::TRUNCATED_OBJECT);
 
     // The control stream closed.
     let (client_endpoint, server_endpoint, client, server) = connect().await;
@@ -659,8 +681,104 @@ async fn rule_breaks_close_the_session_with_the_right_code() {
     control.write_all(&encoded(&setup())).await.unwrap();
     let server = Session::start(server, Role::Server, vec![]).await.unwrap();
     control.finish().unwrap();
-    assert_eq!(close_code(&client).await, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(
+        close_code(&client).await,
+        session_error::CLOSED_CONTROL_STREAM
+    );
     drop((server, client_endpoint, server_endpoint));
+}
+
+/// What a subscriber may not send after its SUBSCRIBE was answered.
+#[tokio::test]
+async fn what_only_the_other_side_may_send_closes_the_session() {
+    for (why, message, code) in [
+        (
+            "GOAWAY for a request of its own",
+            Message::Goaway {
+                uri: vec![],
+                timeout: 0,
+            },
+            session_error::PROTOCOL_VIOLATION,
+        ),
+        (
+            "a state change told to the publisher",
+            Message::PublishStateNotify {
+                parameters: Parameters::default(),
+            },
+            session_error::ROLE_VIOLATION,
+        ),
+        (
+            "an answer to nothing",
+            request_ok(),
+            session_error::UNEXPECTED_MESSAGE,
+        ),
+    ] {
+        let (client, server, _endpoints) = raw_pair().await;
+        tokio::spawn(async move {
+            let request = next_request(&server).await;
+            let mut responder = request.accept(subscribe_ok(1)).await.unwrap();
+            assert_eq!(responder.ended().await, RequestEnd::Cancelled);
+            std::mem::forget(server);
+        });
+        let subscribe = Message::Subscribe {
+            request_id: 0,
+            namespace: device(),
+            name: b"signal".to_vec(),
+            parameters: Parameters::default(),
+        };
+        let (mut send, _answer) = raw_request(&client, &encoded(&subscribe)).await;
+        send.write_all(&encoded(&message)).await.unwrap();
+        assert_eq!(close_code(&client).await, code, "{why}");
+    }
+}
+
+/// The publisher may ask once, on the request's own stream, that the
+/// subscriber take it elsewhere, and may say that something changed.
+#[tokio::test]
+async fn a_publisher_may_ask_once_to_move_a_subscription() {
+    for times in [1, 2] {
+        // Our client against a server written by hand.
+        let (client_endpoint, server_endpoint, client, server) = connect().await;
+        let mut control = server.open_uni().await.unwrap();
+        control.write_all(&encoded(&setup())).await.unwrap();
+        let client = Session::start(client, Role::Client, vec![]).await.unwrap();
+        let goaway = Message::Goaway {
+            uri: b"moqt://relay2.example".to_vec(),
+            timeout: 0,
+        };
+        let notify = Message::PublishStateNotify {
+            parameters: Parameters {
+                largest_object: Some(Location::default()),
+                ..Parameters::default()
+            },
+        };
+        let done = Message::PublishDone {
+            status: publish_done::TRACK_ENDED,
+            stream_count: 0,
+            reason: String::new(),
+        };
+        let mut answer = encoded(&subscribe_ok(1));
+        for _ in 0..times {
+            answer.extend_from_slice(&encoded(&goaway));
+        }
+        answer.extend_from_slice(&encoded(&notify));
+        answer.extend_from_slice(&encoded(&done));
+        let answering = async {
+            let (mut send, recv) = server.accept_bi().await.unwrap();
+            send.write_all(&answer).await.unwrap();
+            (send, recv)
+        };
+        let subscribing = client.subscribe(device(), b"signal".to_vec(), Parameters::default());
+        let (subscription, _streams) = within(async { tokio::join!(subscribing, answering) }).await;
+        let ended = within(subscription.unwrap().done()).await;
+        if times == 1 {
+            assert_eq!(ended.unwrap().status, publish_done::TRACK_ENDED);
+        } else {
+            assert!(ended.is_err());
+            assert_eq!(close_code(&server).await, session_error::UNEXPECTED_MESSAGE);
+        }
+        drop((control, client_endpoint, server_endpoint));
+    }
 }
 
 #[tokio::test]
@@ -703,12 +821,11 @@ async fn a_publish_starts_a_subscription_from_the_publisher_and_ends_with_done()
             (&device(), &b"signal"[..], 7)
         );
         // A PUBLISH is not answered like the other requests.
-        request.accept_publish(Parameters::default()).await.unwrap()
+        request.accept_publish().await.unwrap()
     };
     let (publication, subscription) = within(async { tokio::join!(publishing, answering) }).await;
     let publication = publication.unwrap();
     let mut subscription = subscription;
-    assert!(publication.forward());
     assert_eq!(subscription.track_alias, 7);
     assert_eq!(subscription.properties, properties);
 
@@ -758,32 +875,120 @@ async fn a_publish_can_be_refused_or_cancelled_by_the_subscriber() {
     };
     assert_eq!(error.code, request_error::UNINTERESTED);
 
-    // Accepted without objects wanted yet, then cancelled by dropping.
+    // Accepted, then cancelled by dropping.
     let accepting = async {
         let request = next_request(&server).await;
-        let quiet = Parameters {
-            forward: Some(false),
-            ..Parameters::default()
-        };
-        request.accept_publish(quiet).await.unwrap()
+        request.accept_publish().await.unwrap()
     };
     let (publication, subscription) = within(async { tokio::join!(publish(2), accepting) }).await;
     let mut publication = publication.unwrap();
-    assert!(!publication.forward());
     drop(subscription);
     assert_eq!(within(publication.ended()).await, RequestEnd::Cancelled);
 
     // The alias is free again once the subscription is gone.
     let again = async {
         let request = next_request(&server).await;
-        request.accept_publish(Parameters::default()).await.unwrap()
+        request.accept_publish().await.unwrap()
     };
     let (publication, _subscription) = within(async { tokio::join!(publish(2), again) }).await;
     assert!(publication.is_ok());
 }
 
+/// A publisher that offers its track paused hears that objects are
+/// wanted, in a request of its own (3.1.1).
 #[tokio::test]
-async fn tracks_under_a_prefix_are_asked_for_and_blocked_ones_are_named() {
+async fn a_track_offered_paused_is_resumed() {
+    let (client, server, _endpoints) = raw_pair().await;
+    let publish = Message::Publish {
+        request_id: 0,
+        namespace: device(),
+        name: b"signal".to_vec(),
+        track_alias: 7,
+        parameters: Parameters {
+            paused: Some(true),
+            ..Parameters::default()
+        },
+        properties: vec![],
+    };
+    let publishing = async {
+        let (mut send, mut recv) = client.open_bi().await.unwrap();
+        send.write_all(&encoded(&publish)).await.unwrap();
+        let mut answer = Vec::new();
+        let mut messages = Vec::new();
+        while messages.len() < 2 {
+            let chunk = within(recv.read_chunk(4096, true)).await.unwrap().unwrap();
+            answer.extend_from_slice(&chunk.bytes);
+            while let Ok((message, used)) = Message::decode(&answer) {
+                answer.drain(..used);
+                messages.push(message);
+            }
+        }
+        let done = Message::PublishDone {
+            status: publish_done::TRACK_ENDED,
+            stream_count: 0,
+            reason: String::new(),
+        };
+        let mut rest = encoded(&request_ok());
+        rest.extend_from_slice(&encoded(&done));
+        send.write_all(&rest).await.unwrap();
+        (send, recv, messages)
+    };
+    let accepting = async {
+        let request = next_request(&server).await;
+        let mut subscription = request.accept_publish().await.unwrap();
+        subscription.done().await.unwrap()
+    };
+    let ((_send, _recv, messages), done) =
+        within(async { tokio::join!(publishing, accepting) }).await;
+    let resume = Message::RequestUpdate {
+        request_id: 1,
+        parameters: Parameters {
+            paused: Some(false),
+            ..Parameters::default()
+        },
+    };
+    assert_eq!(messages, [request_ok(), resume]);
+    assert_eq!(done.status, publish_done::TRACK_ENDED);
+}
+
+/// A subscriber that does not want the track's properties is not sent
+/// them.
+#[tokio::test]
+async fn properties_are_left_out_when_not_wanted() {
+    let (client, server, _endpoints) = pair().await;
+    let properties = vec![KeyValue::Int(0x38, 1)];
+    for (include_properties, expected) in [
+        (None, properties.clone()),
+        (Some(true), properties.clone()),
+        (Some(false), vec![]),
+    ] {
+        let parameters = Parameters {
+            include_properties,
+            location_filter: Some(Filter::NextObject),
+            ..Parameters::default()
+        };
+        let subscribing = client.subscribe(device(), b"signal".to_vec(), parameters);
+        let answering = async {
+            let response = Message::SubscribeOk {
+                track_alias: 1,
+                parameters: Parameters::default(),
+                properties: properties.clone(),
+            };
+            let request = next_request(&server).await;
+            request.accept(response).await.unwrap()
+        };
+        let (subscription, _responder) =
+            within(async { tokio::join!(subscribing, answering) }).await;
+        assert_eq!(
+            subscription.unwrap().properties,
+            expected,
+            "{include_properties:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tracks_under_a_prefix_are_asked_for_and_skipped_ones_are_named() {
     let (client, server, _endpoints) = pair().await;
     let prefix = Namespace::new(["rs", "site1"]);
     let watching = client.subscribe_tracks(prefix.clone(), Parameters::default());
@@ -798,12 +1003,12 @@ async fn tracks_under_a_prefix_are_asked_for_and_blocked_ones_are_named() {
     let (watch, mut responder) = within(async { tokio::join!(watching, answering) }).await;
     let mut watch = watch.unwrap();
 
-    let blocked = Message::PublishBlocked {
+    let skipped = Message::PublishSkipped {
         suffix: Namespace::new(["dev42"]),
         name: b"signal".to_vec(),
     };
-    responder.send(&blocked).await.unwrap();
-    let (namespace, name) = within(watch.blocked()).await.unwrap();
+    responder.send(&skipped).await.unwrap();
+    let (namespace, name) = within(watch.skipped()).await.unwrap();
     assert_eq!((namespace, name.as_slice()), (device(), &b"signal"[..]));
 
     drop(watch);

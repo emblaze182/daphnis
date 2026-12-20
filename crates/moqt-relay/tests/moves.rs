@@ -872,9 +872,7 @@ async fn taken(watcher: &Session) -> (Namespace, moqt_quic::Subscription) {
     };
     assert_eq!(name, b"out");
     let namespace = namespace.clone();
-    let subscription = within(request.accept_publish(Parameters::default()))
-        .await
-        .unwrap();
+    let subscription = within(request.accept_publish()).await.unwrap();
     (namespace, subscription)
 }
 
@@ -1058,7 +1056,7 @@ fn hears(server: &Session) -> Rc<RefCell<HashSet<Vec<u8>>>> {
         let mut tracks = Vec::new();
         while let Ok(incoming) = taking.accept_request().await {
             if let Ok(Some(request)) = incoming.request().await {
-                tracks.push(request.accept_publish(Parameters::default()).await);
+                tracks.push(request.accept_publish().await);
             }
         }
     });
@@ -1427,7 +1425,7 @@ async fn measure_watches_across_core_relays() {
                             continue;
                         };
                         if let Ok(subscription) =
-                            request.accept_publish(Parameters::default()).await
+                            request.accept_publish().await
                         {
                             held.push(subscription);
                         }
@@ -1824,9 +1822,7 @@ async fn take_any(watcher: &Session) -> moqt_quic::Subscription {
         .await
         .unwrap()
         .expect("a request");
-    within(request.accept_publish(Parameters::default()))
-        .await
-        .unwrap()
+    within(request.accept_publish()).await.unwrap()
 }
 
 /// A device's voice offered as a device does it: `audio-out.<connect
@@ -2333,7 +2329,7 @@ async fn a_track_sent_after_a_device_that_has_it_from_another_sender_is_not_offe
                     code: moqt::request_error::UNINTERESTED,
                     retry_interval: 0,
                     reason: "not this one".to_string(),
-                    redirect: Vec::new(),
+                    details: Vec::new(),
                 };
                 request.reject(refused).await.unwrap();
                 take_any(&watcher).await
@@ -2555,7 +2551,7 @@ async fn measure_call_moves() {
                         continue;
                     };
                     let namespace = namespace.clone();
-                    if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                    if let Ok(subscription) = request.accept_publish().await {
                         aliases
                             .borrow_mut()
                             .entry(namespace)
@@ -3015,7 +3011,7 @@ fn take_every_track(session: &Session) {
                 continue;
             };
             if let Message::Publish { .. } = request.message {
-                if let Ok(subscription) = request.accept_publish(Parameters::default()).await {
+                if let Ok(subscription) = request.accept_publish().await {
                     taken.push(subscription);
                 }
             }

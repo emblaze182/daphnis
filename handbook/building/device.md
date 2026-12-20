@@ -1,7 +1,7 @@
 # Writing a device or client
 
 What a device, an app or any client must do to live on a daphnis network.
-Everything here is MoQT `draft-ietf-moq-transport-18` over QUIC, plus the few
+Everything here is MoQT `draft-ietf-moq-transport-23` over QUIC, plus the few
 extensions in [What daphnis adds](extensions.md). The Rust crates of this
 repository are a working reference for each step; they are named as they come.
 
@@ -9,7 +9,7 @@ repository are a working reference for each step; they are named as they come.
 
 - QUIC (RFC 9000) with DATAGRAM frames (RFC 9221), TLS 1.3, and a client
   certificate.
-- MoQT draft 18: SETUP, SUBSCRIBE, PUBLISH, FETCH, GOAWAY, the object
+- MoQT draft 23: SETUP, SUBSCRIBE, PUBLISH, FETCH, GOAWAY, the object
   datagram and subgroup stream formats.
 - The network's name (such as `relay-net`) and the working issuer's
   certificate, to check every server it meets.
@@ -34,7 +34,7 @@ Reference: `director::ask::ask` and `moqt_location::enroll::ask`.
 
 ## Connecting to a relay
 
-- ALPN `moqt-18`, UDP port 17443 unless told otherwise.
+- ALPN `moqt-23`, UDP port 17443 unless told otherwise.
 - **The server name** is the relay's full certificate name, as the director's
   answer or a GOAWAY gives it (`c1.core-relay.relay-net`). Check that the
   certificate comes from the issuer and names it. A relay found by local
@@ -79,7 +79,7 @@ What more it may do is in the relay's rules file
 ([Files](../running/relay/files.md)); a request outside them is refused with
 UNAUTHORIZED, and one the rules stop allowing is ended.
 
-Track names are the application's own. A common shape:
+Track names are the application's own, at least one byte long. A common shape:
 
 - the device publishes what it says on a track of its own, such as `out`;
 - it holds a **waiting subscription** on a track others send it on, such as
@@ -110,11 +110,12 @@ Track names are the application's own. A common shape:
 
 ## Software updates
 
-Fetch the image with a standalone FETCH, ascending, for the range still
-missing: a broken download resumes where it broke. The relay may serve it
-from its cache. Check the image's signature and hash before installing it:
-the relays carry it, they do not vouch for it. A device that takes nothing
-for 30 s loses its fetch.
+Fetch the image with a FETCH, ascending, whose location filter (parameter
+`0x21`) starts at the first object still missing: a broken download resumes
+where it broke. The image is whole when its last object is followed by End of
+Track. The relay may serve it from its cache. Check the image's signature and
+hash before installing it: the relays carry it, they do not vouch for it. A
+device that takes nothing for 30 s loses its fetch.
 
 ## Moving to another session
 

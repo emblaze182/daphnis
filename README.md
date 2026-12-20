@@ -142,7 +142,7 @@ flowchart LR
 
 ## Built on MoQT, written from the draft
 
-The wire format and the session are this project's own code for `draft-ietf-moq-transport-18`, on the `quinn` QUIC library, in crates that keep the wire format apart from everything else ([How the code is built](handbook/inside/architecture.md)). Where the draft leaves room, the project adds a few extensions in the ranges the draft keeps free; [What daphnis adds to MoQT](handbook/building/extensions.md) lists every one.
+The wire format and the session are this project's own code for `draft-ietf-moq-transport-23`, on the `quinn` QUIC library, in crates that keep the wire format apart from everything else ([How the code is built](handbook/inside/architecture.md)). Where the draft leaves room, the project adds a few extensions in the ranges the draft keeps free; [What daphnis adds to MoQT](handbook/building/extensions.md) lists every one.
 
 ## The handbook
 
@@ -167,7 +167,7 @@ Measured with the project's own tools; the commands, the machines and every figu
 
 ## How it is checked
 
-675 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+696 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
 
 ## Not built yet
 

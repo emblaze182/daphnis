@@ -270,7 +270,7 @@ async fn a_device_signal_below_reaches_the_session_above_that_asked_for_tracks()
                 panic!("not a PUBLISH: {:?}", request.message)
             };
             assert_eq!((namespace, name.as_slice()), (&device(1), &b"out"[..]));
-            request.accept_publish(Parameters::default()).await.unwrap()
+            request.accept_publish().await.unwrap()
         };
         let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
         let _publication = publication.unwrap();
@@ -594,23 +594,42 @@ async fn requests_end_while_the_relay_above_is_silent() {
         drop(announced);
         until(|| local.relay.stats().namespaces == 0).await;
 
-        // The same prefix again is taken only once the first is gone.
+        // Once the first watch of a prefix is gone, a track is offered for
+        // the second, as its Request ID shows: 2 and 4, after the 0 of the
+        // announcement.
         let prefix = Namespace::new(["xx", "acme"]);
         let watching = within(device.subscribe_tracks(prefix.clone(), Parameters::default()))
             .await
             .unwrap();
         drop(watching);
+        let _again = within(device.subscribe_tracks(prefix, Parameters::default()))
+            .await
+            .unwrap();
+        let publisher = local.client().await;
         within(async {
-            loop {
-                let again = device
-                    .subscribe_tracks(prefix.clone(), Parameters::default())
-                    .await;
-                match again {
-                    Ok(_) => break,
-                    Err(Error::Refused(error)) => {
-                        assert_eq!(error.code, request_error::PREFIX_OVERLAP)
-                    }
-                    Err(other) => panic!("{other:?}"),
+            for number in 0.. {
+                // Answered only once the silent relay above is given up.
+                let (publisher, namespace) = (publisher.clone(), namespace.clone());
+                let publishing = spawn_local(async move {
+                    let name = format!("out{number}").into_bytes();
+                    let parameters = Parameters::default();
+                    let published = publisher.publish(namespace, name, number, parameters, vec![]);
+                    published.await.map(drop)
+                });
+                let offered = async {
+                    let incoming = device.accept_request().await.unwrap();
+                    let request = incoming.request().await.unwrap().unwrap();
+                    let (_, parameters) = request.message.request().unwrap();
+                    let answers = parameters.subscribe_tracks_id;
+                    let unwanted = moqt_quic::refusal(request_error::UNINTERESTED, "seen");
+                    request.reject(unwanted).await.unwrap();
+                    answers
+                };
+                let answers = offered.await;
+                publishing.abort();
+                match answers {
+                    Some(4) => break,
+                    other => assert_eq!(other, Some(2)),
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

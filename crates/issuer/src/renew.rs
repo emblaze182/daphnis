@@ -72,9 +72,7 @@ pub async fn serve_renewals(
                 };
                 let taken = taken.clone();
                 spawn_local(async move {
-                    if let Ok(mut subscription) =
-                        request.accept_publish(Parameters::default()).await
-                    {
+                    if let Ok(mut subscription) = request.accept_publish().await {
                         let alias = subscription.track_alias;
                         taken.borrow_mut().insert(alias, namespace);
                         // Held until its one object came, or the wait is over.

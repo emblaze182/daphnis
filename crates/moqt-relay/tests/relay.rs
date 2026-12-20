@@ -152,8 +152,8 @@ async fn accept_subscribe(publisher: &Session, name: &[u8], track_alias: u64) ->
         panic!("not a SUBSCRIBE: {:?}", request.message)
     };
     assert_eq!(asked, name);
-    // The relay asks for objects whatever its subscribers said (9.2).
-    assert_ne!(parameters.forward, Some(false));
+    // The relay asks for objects whatever its subscribers said (7.2).
+    assert_ne!(parameters.paused, Some(true));
     let accepted = Message::SubscribeOk {
         track_alias,
         parameters: Parameters::default(),
@@ -417,7 +417,7 @@ async fn voice_and_signals_reach_every_subscriber_through_one_upstream_subscript
         let (first_subscription, _upstream) =
             within(async { tokio::join!(subscribing, accepting) }).await;
         let first_subscription = first_subscription.unwrap();
-        // The track's properties pass through unchanged (9.6).
+        // The track's properties pass through unchanged (7.8).
         assert_eq!(first_subscription.properties, [KeyValue::Int(0x3800, 7)]);
 
         // The second joins the same upstream subscription: the publisher
@@ -470,7 +470,7 @@ async fn voice_and_signals_reach_every_subscriber_through_one_upstream_subscript
         assert_eq!((stats.datagrams_dropped, stats.streams_dropped), (0, 0));
 
         // A subscriber that joins later is told the largest object so far
-        // (10.2.11).
+        // (3.1.4).
         let third = fixture.client().await;
         let third_subscription =
             within(third.subscribe(device(1), b"audio".to_vec(), Parameters::default()))
@@ -483,6 +483,44 @@ async fn voice_and_signals_reach_every_subscriber_through_one_upstream_subscript
                 object: 1
             })
         );
+    })
+    .await
+}
+
+/// What a publisher says of its largest object while the subscription
+/// stands counts for those who join later (7.5).
+#[tokio::test]
+async fn a_largest_object_told_later_is_passed_on() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let first = fixture.client().await;
+        let subscribing = first.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"audio", 9);
+        let (subscription, mut upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let subscription = subscription.unwrap();
+        assert_eq!(subscription.parameters.largest_object, None);
+
+        // The second is behind the first: it takes nothing back.
+        for (told, largest) in [((7, 3), (7, 3)), ((6, 9), (7, 3)), ((8, 0), (8, 0))] {
+            let at = |(group, object)| Some(Location { group, object });
+            let notify = Message::PublishStateNotify {
+                parameters: Parameters {
+                    largest_object: at(told),
+                    ..Parameters::default()
+                },
+            };
+            within(upstream.send(&notify)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let later = fixture.client().await;
+            let joined = later.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+            let joined = within(joined).await.unwrap();
+            assert_eq!(joined.parameters.largest_object, at(largest), "{told:?}");
+        }
     })
     .await
 }
@@ -502,20 +540,27 @@ async fn a_subscription_without_a_publisher_is_refused() {
             assert_eq!(error.code, request_error::DOES_NOT_EXIST);
         }
 
-        // A range filter needs a cache, which this relay has not.
+        // A range of a track needs somebody to count its objects, and older
+        // ones a cache: this relay has neither.
         let publisher = fixture.client().await;
         let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
             .await
             .unwrap();
-        let range = Parameters {
-            subscription_filter: Some(Filter::AbsoluteRange(Location::default(), 3)),
-            ..Parameters::default()
-        };
-        let refused = within(subscriber.subscribe(device(1), b"audio".to_vec(), range)).await;
-        let Err(Error::Refused(error)) = refused else {
-            panic!("not refused")
-        };
-        assert_eq!(error.code, request_error::NOT_SUPPORTED);
+        let start = Location::default();
+        for filter in [Filter::ToGroup(start, 3), Filter::To(start, start)] {
+            let range = || Parameters {
+                location_filter: Some(filter),
+                ..Parameters::default()
+            };
+            let track = within(subscriber.subscribe(device(1), b"audio".to_vec(), range())).await;
+            let tracks = within(subscriber.subscribe_tracks(device(1), range())).await;
+            for refused in [track.err(), tracks.err()] {
+                let Some(Error::Refused(error)) = refused else {
+                    panic!("not refused: {refused:?}")
+                };
+                assert_eq!(error.code, request_error::NOT_SUPPORTED);
+            }
+        }
         assert_eq!(fixture.relay.stats().tracks, 0);
     })
     .await
@@ -568,7 +613,9 @@ async fn a_track_is_subscribed_once_per_session() {
         let Err(Error::Refused(error)) = again else {
             panic!("not refused")
         };
-        assert_eq!(error.code, request_error::DUPLICATE_SUBSCRIPTION);
+        // It may ask again: the first one may have ended by then.
+        assert_eq!(error.code, request_error::UNAVAILABLE);
+        assert!(error.retry_interval > 0);
     })
     .await
 }
@@ -655,7 +702,7 @@ async fn a_track_the_publisher_ends_is_ended_for_its_subscribers() {
     .await
 }
 
-/// PUBLISH_DONE counts the publisher's subgroup streams (10.11) and may
+/// PUBLISH_DONE counts the publisher's subgroup streams (9.9) and may
 /// overtake the last of them on its way: the relay waits for them, so the
 /// subscriber gets every object and the count of what it got.
 #[tokio::test]
@@ -823,21 +870,19 @@ async fn namespaces_are_reported_under_a_prefix_as_they_come_and_go() {
             Ok(NamespaceEvent::Withdrawn(device(2)))
         );
 
-        // A second watch on the same session may not overlap the first,
-        // in either direction; another session may.
-        for overlapping in [Namespace::new(["rs"]), device(3)] {
-            let refused =
-                within(watcher.subscribe_namespace(overlapping, Parameters::default())).await;
-            let Err(Error::Refused(error)) = refused else {
-                panic!("not refused")
-            };
-            assert_eq!(error.code, request_error::PREFIX_OVERLAP);
-        }
-        assert!(
-            within(second.subscribe_namespace(Namespace::new(["rs"]), Parameters::default()))
+        // A second watch on the same session may overlap the first, in
+        // either direction, and hears everything under its own prefix.
+        for (overlapping, here) in [(Namespace::new(["rs"]), Some(device(1))), (device(3), None)] {
+            let mut second = within(watcher.subscribe_namespace(overlapping, none()))
                 .await
-                .is_ok()
-        );
+                .unwrap();
+            if let Some(here) = here {
+                assert_eq!(
+                    within(second.next()).await,
+                    Ok(NamespaceEvent::Published(here))
+                );
+            }
+        }
 
         // Reserved and empty namespaces cannot be announced.
         for (namespace, code) in [
@@ -919,7 +964,7 @@ async fn a_broken_object_closes_its_publisher_and_nobody_else() {
 
 #[tokio::test]
 async fn an_empty_object_that_ends_its_group_is_passed_on() {
-    // Draft 18 lets a datagram end its group with no payload (11.3.1),
+    // The draft lets a datagram end its group with no payload (11.2),
     // where a status datagram cannot end one. The relay passes it on, and
     // the publisher's session stays.
     run(async {
@@ -1162,7 +1207,7 @@ async fn a_subscriber_can_ask_not_to_be_sent_objects() {
             .unwrap();
         let quiet = fixture.client().await;
         let paused = Parameters {
-            forward: Some(false),
+            paused: Some(true),
             ..Parameters::default()
         };
         let subscribing = quiet.subscribe(device(1), b"audio".to_vec(), paused);
@@ -1183,6 +1228,10 @@ async fn a_subscriber_can_ask_not_to_be_sent_objects() {
         assert_eq!(fixture.relay.stats().datagrams_out, 1);
     })
     .await
+}
+
+fn none() -> Parameters {
+    Parameters::default()
 }
 
 /// A SUBSCRIBE that waits for a publisher for as long as it takes.
@@ -1346,13 +1395,6 @@ async fn a_device_signal_reaches_the_session_that_asked_for_tracks() {
         let _tracks = within(server.subscribe_tracks(site.clone(), Parameters::default()))
             .await
             .unwrap();
-        // The same session may not ask for an overlapping prefix (10.19).
-        let overlap = within(server.subscribe_tracks(device(1), Parameters::default())).await;
-        let Err(Error::Refused(error)) = overlap else {
-            panic!("not refused")
-        };
-        assert_eq!(error.code, request_error::PREFIX_OVERLAP);
-
         // The device has something to say: it publishes its signal track,
         // and the server is offered it.
         let publishing = publish(&device_session, device(1), b"out", 3);
@@ -1365,7 +1407,7 @@ async fn a_device_signal_reaches_the_session_that_asked_for_tracks() {
                 panic!("not a PUBLISH: {:?}", request.message)
             };
             assert_eq!((namespace, name.as_slice()), (&device(1), &b"out"[..]));
-            request.accept_publish(Parameters::default()).await.unwrap()
+            request.accept_publish().await.unwrap()
         };
         let (publication, subscription) = within(async { tokio::join!(publishing, taking) }).await;
         let mut publication = publication.unwrap();
@@ -1404,6 +1446,267 @@ async fn a_device_signal_reaches_the_session_that_asked_for_tracks() {
     .await
 }
 
+/// The name of the track offered next, and the Request ID of the watch it
+/// is offered for. The offer is accepted and kept.
+async fn take_offer(session: &Session) -> (Vec<u8>, Option<u64>, moqt_quic::Subscription) {
+    let request = next_request(session).await;
+    let Message::Publish {
+        name, parameters, ..
+    } = &request.message
+    else {
+        panic!("not a PUBLISH: {:?}", request.message)
+    };
+    let (name, watch) = (name.clone(), parameters.subscribe_tracks_id);
+    (name, watch, request.accept_publish().await.unwrap())
+}
+
+/// A session may watch a prefix and one under it. A track under both is
+/// offered for the one that was first, and the other hears its name, also
+/// when the track was there before it.
+#[tokio::test]
+async fn a_track_under_two_watches_of_a_session_is_offered_once() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let server = fixture.client().await;
+        // Request IDs 0 and 2.
+        let wide = within(server.subscribe_tracks(Namespace::new(["rs"]), none()))
+            .await
+            .unwrap();
+        let publishing = publish(&device_session, device(1), b"one", 1);
+        let (one, taken) = within(async { tokio::join!(publishing, take_offer(&server)) }).await;
+        assert_eq!((&taken.0[..], taken.1), (&b"one"[..], Some(0)));
+
+        let mut narrow = within(server.subscribe_tracks(device(1), none()))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(narrow.skipped()).await,
+            Ok((device(1), b"one".to_vec()))
+        );
+        let publishing = publish(&device_session, device(1), b"two", 2);
+        let (two, taken) = within(async { tokio::join!(publishing, take_offer(&server)) }).await;
+        assert_eq!((&taken.0[..], taken.1), (&b"two"[..], Some(0)));
+        assert_eq!(
+            within(narrow.skipped()).await,
+            Ok((device(1), b"two".to_vec()))
+        );
+
+        // Without the first, the second is offered what comes.
+        drop(wide);
+        within(async {
+            for number in 3.. {
+                let publishing = publish(&device_session, device(1), b"more", number);
+                let (more, taken) = tokio::join!(publishing, take_offer(&server));
+                if taken.1 == Some(2) {
+                    break;
+                }
+                assert_eq!(taken.1, Some(0));
+                let ended = publish_done::TRACK_ENDED;
+                more.unwrap().done(ended, 0, "").await.unwrap();
+                until(&fixture.relay, |stats| stats.tracks == 2).await;
+            }
+        })
+        .await;
+        drop((one, two));
+        assert!(server.connection().close_reason().is_none());
+    })
+    .await
+}
+
+/// Many tracks that appear at one moment are all named to the watch that
+/// is not offered them.
+#[tokio::test]
+async fn every_track_of_a_burst_is_named_to_the_second_watch() {
+    run(async {
+        let fixture = Fixture::start();
+        let server = fixture.client().await;
+        let _wide = within(server.subscribe_tracks(Namespace::new(["rs"]), none()))
+            .await
+            .unwrap();
+        let mut narrow = within(server.subscribe_tracks(device(1), none()))
+            .await
+            .unwrap();
+        let offers = tokio::task::spawn_local(async move {
+            let mut taken = Vec::new();
+            while let Ok(incoming) = server.accept_request().await {
+                let request = incoming.request().await.unwrap().unwrap();
+                taken.push(request.accept_publish().await.unwrap());
+            }
+        });
+        let mut publishers = Vec::new();
+        for _ in 0..16 {
+            publishers.push(fixture.client().await);
+        }
+        let mut publishing = tokio::task::JoinSet::new();
+        for (session, publisher) in publishers.iter().enumerate() {
+            for track in 0..8 {
+                let publisher = publisher.clone();
+                publishing.spawn_local(async move {
+                    let name = format!("{session}-{track}");
+                    publish(&publisher, device(1), name.as_bytes(), track).await
+                });
+            }
+        }
+        let mut named = std::collections::HashSet::new();
+        for count in 0..16 * 8 {
+            let Ok(told) = tokio::time::timeout(WAIT, narrow.skipped()).await else {
+                panic!("only {count} named");
+            };
+            named.insert(told.unwrap().1);
+        }
+        assert_eq!(named.len(), 16 * 8);
+        offers.abort();
+    })
+    .await
+}
+
+/// A publisher that cannot take a subscription now says when to ask again
+/// (9.4.1). One that says never, or not for long, leaves that to the
+/// subscriber.
+#[tokio::test]
+async fn a_busy_publisher_is_asked_again_when_it_said() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), none()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        let busy = |retry_interval| moqt::RequestError {
+            retry_interval,
+            ..refusal(request_error::UNAVAILABLE, "busy")
+        };
+
+        let answering = async {
+            let first = next_request(&publisher).await;
+            first.reject(busy(401)).await.unwrap();
+            let refused = tokio::time::Instant::now();
+            let second = accept_subscribe(&publisher, b"soon", 1).await;
+            (refused.elapsed(), second)
+        };
+        let subscribing = subscriber.subscribe(device(1), b"soon".to_vec(), waiting());
+        let (subscription, (after, _upstream)) =
+            within(async { tokio::join!(subscribing, answering) }).await;
+        let _subscription = subscription.unwrap();
+        assert!(after >= Duration::from_millis(400), "{after:?}");
+
+        for never in [0, 60_001] {
+            let answering = async {
+                let request = next_request(&publisher).await;
+                request.reject(busy(never)).await.unwrap();
+            };
+            let subscribing = subscriber.subscribe(device(1), b"late".to_vec(), waiting());
+            let (refused, ()) = within(async { tokio::join!(subscribing, answering) }).await;
+            let Err(Error::Refused(error)) = refused else {
+                panic!("not refused");
+            };
+            assert_eq!(error, busy(never));
+        }
+    })
+    .await
+}
+
+/// What a watch asks for its subscriptions stands in each PUBLISH made for
+/// it, and nothing else of it does (3.6.2).
+#[tokio::test]
+async fn an_offer_carries_what_the_watch_asked() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let server = fixture.client().await;
+        let asked = Parameters {
+            object_delivery_timeout: Some(120),
+            authorization_tokens: vec![vec![3, 0x10, 1]],
+            subscriber_priority: Some(3),
+            location_filter: Some(Filter::NextObject),
+            include_properties: Some(false),
+            track_name: Some(b"out".to_vec()),
+            ..none()
+        };
+        let _watch = within(server.subscribe_tracks(device(1), asked))
+            .await
+            .unwrap();
+        let publishing = publish(&device_session, device(1), b"out", 1);
+        let taking = async {
+            let request = next_request(&server).await;
+            let Message::Publish {
+                parameters,
+                properties,
+                ..
+            } = request.message.clone()
+            else {
+                panic!("not a PUBLISH: {:?}", request.message)
+            };
+            let _taken = request.accept_publish().await.unwrap();
+            (parameters, properties)
+        };
+        let (_, (parameters, properties)) =
+            within(async { tokio::join!(publishing, taking) }).await;
+        assert_eq!(
+            parameters,
+            Parameters {
+                object_delivery_timeout: Some(120),
+                subscriber_priority: Some(3),
+                location_filter: Some(Filter::NextObject),
+                subscribe_tracks_id: Some(0),
+                ..none()
+            }
+        );
+        assert_eq!(properties, []);
+    })
+    .await
+}
+
+/// A track with properties a relay must understand is refused, and every
+/// one it does not know is named (3.7, 9.4.2.2).
+#[tokio::test]
+async fn a_track_the_relay_does_not_understand_is_refused() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let subscriber = fixture.client().await;
+        let _watch = within(subscriber.subscribe_tracks(device(1), none()))
+            .await
+            .unwrap();
+        let properties = vec![
+            KeyValue::Int(0x3800, 7),
+            KeyValue::Int(0x4000, 1),
+            KeyValue::Bytes(0x7FFF, vec![2]),
+        ];
+        let detail = moqt::message::UNSUPPORTED_PROPERTY_DETAIL;
+        let named = [KeyValue::Int(detail, 0x4000), KeyValue::Int(detail, 0x7FFF)];
+        let check = |refused: Option<Error>| {
+            let Some(Error::Refused(error)) = refused else {
+                panic!("not refused: {refused:?}")
+            };
+            assert_eq!(error.code, request_error::UNSUPPORTED_EXTENSION);
+            assert_eq!(error.details, named);
+        };
+        let offered = publisher.publish(device(1), b"out".to_vec(), 1, none(), properties.clone());
+        check(within(offered).await.err());
+
+        // The same for a track asked for: its subscriber is told.
+        let _announced = within(publisher.publish_namespace(device(1), none()))
+            .await
+            .unwrap();
+        let subscribing = subscriber.subscribe(device(1), b"audio".to_vec(), none());
+        let accepting = async {
+            let request = next_request(&publisher).await;
+            let accepted = Message::SubscribeOk {
+                track_alias: 2,
+                parameters: none(),
+                properties: properties.clone(),
+            };
+            request.accept(accepted).await.unwrap()
+        };
+        let (refused, _responder) = within(async { tokio::join!(subscribing, accepting) }).await;
+        check(refused.err());
+        until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
 #[tokio::test]
 async fn tracks_that_exist_are_offered_to_a_new_tracks_subscription() {
     run(async {
@@ -1416,7 +1719,7 @@ async fn tracks_that_exist_are_offered_to_a_new_tracks_subscription() {
         let publishing = publish(&device_session, device(1), b"out", 3);
         let taking = async {
             let request = next_request(&first).await;
-            request.accept_publish(Parameters::default()).await.unwrap()
+            request.accept_publish().await.unwrap()
         };
         let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
         let _publication = publication.unwrap();
@@ -1424,7 +1727,7 @@ async fn tracks_that_exist_are_offered_to_a_new_tracks_subscription() {
         // A second session asks later, and wants no objects yet.
         let second = fixture.client().await;
         let quiet = Parameters {
-            forward: Some(false),
+            paused: Some(true),
             ..Parameters::default()
         };
         let _later = within(second.subscribe_tracks(Namespace::new(["rs"]), quiet))
@@ -1441,8 +1744,8 @@ async fn tracks_that_exist_are_offered_to_a_new_tracks_subscription() {
             panic!("not a PUBLISH: {:?}", request.message)
         };
         assert_eq!((namespace, name.as_slice()), (&device(1), &b"out"[..]));
-        assert_eq!(parameters.forward, Some(false));
-        let _held = request.accept_publish(Parameters::default()).await.unwrap();
+        assert_eq!(parameters.paused, Some(true));
+        let _held = request.accept_publish().await.unwrap();
 
         device_session.send_object(&voice(3, 0, b"voice")).unwrap();
         within(first.read_datagram()).await.unwrap();
@@ -1741,7 +2044,7 @@ async fn a_track_name_filter_offers_only_tracks_of_that_name() {
                 (namespace, name.as_slice()),
                 (&device(1), &b"cert-request"[..])
             );
-            request.accept_publish(Parameters::default()).await.unwrap()
+            request.accept_publish().await.unwrap()
         };
         let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
         assert!(publication.is_ok());

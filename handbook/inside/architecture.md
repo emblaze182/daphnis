@@ -7,7 +7,7 @@ For someone who reads or changes the code. Each crate's own documentation
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `moqt` | The MoQT wire format of draft 18, with no I/O: control messages, object datagrams, subgroup and fetch streams, the session's rules (request IDs, SETUP, GOAWAY), and our own extensions | nothing of ours |
+| `moqt` | The MoQT wire format of draft 23, with no I/O: control messages, object datagrams, subgroup and fetch streams, the session's rules (request IDs, SETUP, GOAWAY), and our own extensions | nothing of ours |
 | `moqt-quic` | A MoQT session over one QUIC connection, as requester and responder; the TLS and QUIC configurations, key exchanges and certificate swaps; the shared port for several cores; stateless resets; the NAT probe; options from the command line and TOML | `moqt`, `device-auth` |
 | `device-auth` | Who a peer is: names and roles from certificates, the network's name, scopes of relays below | |
 | `moqt-location` | The location service (the table, pushes, lookups, the `location-server` program); the SETUP options of devices and relays; enrollment and renewal for the requester's side | `moqt`, `moqt-quic`, `device-auth` |

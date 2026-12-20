@@ -3,20 +3,22 @@
 
 use moqt::message::setup_option;
 use moqt::session::{
-    is_reserved, is_unsupported_request, Admission, Close, ControlEvent, Goaway, MessageBuffer,
-    Reach, RequestKind, Role, State,
+    is_reserved, Admission, Close, ControlEvent, Goaway, MessageBuffer, Reach, RequestKind, Role,
+    State,
 };
-use moqt::{session_error, Error, KeyValue, Message, Namespace, Parameters, RequestError};
+use moqt::{
+    request_error, session_error, Error, KeyValue, Location, Message, Namespace, Parameters,
+    RequestError,
+};
 
 fn setup() -> Message {
     Message::Setup { options: vec![] }
 }
 
-fn goaway(uri: &[u8], request_id: Option<u64>) -> Message {
+fn goaway(uri: &[u8]) -> Message {
     Message::Goaway {
         uri: uri.to_vec(),
         timeout: 5000,
-        request_id,
     }
 }
 
@@ -74,16 +76,17 @@ fn thousands_of_requests_may_arrive_out_of_order() {
         assert_eq!(server.peer_request(id), Ok(Admission::Process));
     }
     assert_eq!(server.peer_request(0), Ok(Admission::Process));
-    assert_eq!(server.start_goaway(), Some(20_000));
+    for repeated in [0, 2, 19_998] {
+        assert!(server.peer_request(repeated).is_err());
+    }
 }
 
 #[test]
 fn after_our_goaway_new_requests_are_refused() {
     let mut server = State::new(Role::Server);
     server.peer_request(0).unwrap();
-    // The smallest request of the peer that we have not seen.
-    assert_eq!(server.start_goaway(), Some(2));
-    assert_eq!(server.start_goaway(), None);
+    assert!(server.start_goaway());
+    assert!(!server.start_goaway());
     assert_eq!(server.peer_request(2), Ok(Admission::GoingAway));
 }
 
@@ -91,8 +94,8 @@ fn after_our_goaway_new_requests_are_refused() {
 fn control_stream_starts_with_one_setup() {
     let mut state = State::new(Role::Server);
     assert_eq!(
-        state.control(goaway(b"", Some(1))).unwrap_err(),
-        Close::violation("control stream without SETUP")
+        state.control(goaway(b"")).unwrap_err().code,
+        session_error::UNEXPECTED_MESSAGE
     );
 
     let mut state = State::new(Role::Server);
@@ -108,7 +111,7 @@ fn control_stream_starts_with_one_setup() {
     );
     assert_eq!(
         state.control(setup()).unwrap_err().code,
-        session_error::PROTOCOL_VIOLATION
+        session_error::UNEXPECTED_MESSAGE
     );
 }
 
@@ -130,50 +133,31 @@ fn a_server_may_not_send_path_or_authority() {
 
 #[test]
 fn goaway_rules() {
-    // A client takes a URI and a request ID of its own parity.
+    // A client takes a URI, once.
     let mut client = State::new(Role::Client);
     client.control(setup()).unwrap();
     assert!(!client.going_away());
     assert_eq!(
-        client.control(goaway(b"moqt://relay2", Some(4))),
+        client.control(goaway(b"moqt://relay2")),
         Ok(ControlEvent::Goaway(Goaway {
             uri: b"moqt://relay2".to_vec(),
             timeout: 5000,
-            request_id: 4,
         }))
     );
     assert!(client.going_away());
     assert_eq!(
-        client.control(goaway(b"", Some(4))).unwrap_err(),
-        Close::violation("second GOAWAY")
+        client.control(goaway(b"")).unwrap_err().code,
+        session_error::UNEXPECTED_MESSAGE
     );
 
-    // Wrong parity for the receiver.
-    let mut client = State::new(Role::Client);
-    client.control(setup()).unwrap();
-    assert_eq!(
-        client.control(goaway(b"", Some(3))).unwrap_err().code,
-        session_error::INVALID_REQUEST_ID
-    );
-
-    // A client cannot send a server elsewhere.
+    // A client cannot send a server elsewhere, only say that it goes.
     let mut server = State::new(Role::Server);
     server.control(setup()).unwrap();
     assert_eq!(
-        server
-            .control(goaway(b"moqt://x", Some(1)))
-            .unwrap_err()
-            .code,
-        session_error::PROTOCOL_VIOLATION
+        server.control(goaway(b"moqt://x")).unwrap_err().code,
+        session_error::ROLE_VIOLATION
     );
-
-    // On the control stream the request ID is required.
-    let mut server = State::new(Role::Server);
-    server.control(setup()).unwrap();
-    assert_eq!(
-        server.control(goaway(b"", None)).unwrap_err().code,
-        session_error::PROTOCOL_VIOLATION
-    );
+    assert!(server.control(goaway(b"")).is_ok());
 }
 
 #[test]
@@ -188,7 +172,7 @@ fn only_setup_and_goaway_belong_on_a_control_stream() {
             parameters: Parameters::default(),
         })
         .unwrap_err();
-    assert_eq!(error.code, session_error::PROTOCOL_VIOLATION);
+    assert_eq!(error.code, session_error::UNEXPECTED_MESSAGE);
 }
 
 #[test]
@@ -202,6 +186,44 @@ fn a_track_alias_names_one_track() {
     );
     state.alias_remove(7);
     state.alias_add(7).unwrap();
+}
+
+fn refused(code: u64, details: Vec<KeyValue>) -> Message {
+    Message::RequestError(RequestError {
+        code,
+        retry_interval: 0,
+        reason: String::new(),
+        details,
+    })
+}
+
+#[test]
+fn a_redirect_fits_the_request_and_the_side_that_asked() {
+    let to = |detail: &[u8]| {
+        let detail = KeyValue::Bytes(moqt::message::REDIRECT_DETAIL, detail.to_vec());
+        refused(request_error::REDIRECT, vec![detail])
+    };
+    // To namespace "a" at "u": a track there, or the namespace alone.
+    let track = to(&[1, b'u', 1, 1, b'a', 1, b't']);
+    let namespace = to(&[1, b'u', 1, 1, b'a', 0]);
+    let here = to(&[0, 1, 1, b'a', 1, b't']);
+    let code = |kind: RequestKind, message, role| {
+        let result = kind.check_first_response(message, role);
+        result.err().map(|close| close.code)
+    };
+    use RequestKind::*;
+    assert_eq!(code(Subscribe, &track, Role::Client), None);
+    assert_eq!(code(SubscribeNamespace, &namespace, Role::Client), None);
+    assert_eq!(
+        code(SubscribeNamespace, &track, Role::Client),
+        Some(session_error::INVALID_FIELD)
+    );
+    // A server makes no connection to a place its client names.
+    assert_eq!(
+        code(Subscribe, &track, Role::Server),
+        Some(session_error::ROLE_VIOLATION)
+    );
+    assert_eq!(code(Subscribe, &here, Role::Server), None);
 }
 
 #[test]
@@ -219,12 +241,14 @@ fn responses_are_checked_by_request_kind() {
         parameters: Parameters::default(),
         properties: vec![KeyValue::Int(0x3800, 1)],
     };
-    let error = Message::RequestError(RequestError {
-        code: 0x10,
-        retry_interval: 0,
-        reason: String::new(),
-        redirect: vec![],
-    });
+    let with_largest = Message::RequestOk {
+        parameters: Parameters {
+            largest_object: Some(Location::default()),
+            ..Parameters::default()
+        },
+        properties: vec![],
+    };
+    let error = refused(request_error::DOES_NOT_EXIST, vec![]);
     let done = Message::PublishDone {
         status: 2,
         stream_count: 0,
@@ -236,27 +260,37 @@ fn responses_are_checked_by_request_kind() {
     let namespace_done = Message::NamespaceDone {
         suffix: Namespace::new(["dev1"]),
     };
-    let stream_goaway = goaway(b"", None);
-    let control_goaway = goaway(b"", Some(0));
 
     use RequestKind::*;
-    for kind in [Subscribe, PublishNamespace, SubscribeNamespace] {
-        assert!(kind.check_first_response(&error).is_ok());
-        assert!(kind.check_first_response(&done).is_err());
-        assert!(kind.check_first_response(&stream_goaway).is_err());
-        assert!(kind.check_later_response(&stream_goaway).is_ok());
-        assert!(kind.check_later_response(&control_goaway).is_err());
+    let first =
+        |kind: RequestKind, message: &Message| kind.check_first_response(message, Role::Client);
+    for kind in [Subscribe, PublishNamespace, SubscribeNamespace, Fetch] {
+        assert!(first(kind, &error).is_ok());
+        assert!(first(kind, &done).is_err());
+        assert!(first(kind, &goaway(b"")).is_err());
+        assert!(kind.check_later_response(&goaway(b"")).is_err());
         assert!(kind.check_later_response(&error).is_err());
     }
-    assert!(Subscribe.check_first_response(&subscribe_ok).is_ok());
-    assert!(Subscribe.check_first_response(&request_ok).is_err());
+    assert!(first(Subscribe, &subscribe_ok).is_ok());
+    assert!(first(Subscribe, &request_ok).is_err());
     assert!(Subscribe.check_later_response(&done).is_ok());
     assert!(Subscribe.check_later_response(&namespace).is_err());
 
-    for kind in [PublishNamespace, SubscribeNamespace] {
-        assert!(kind.check_first_response(&request_ok).is_ok());
-        assert!(kind.check_first_response(&with_properties).is_err());
-        assert!(kind.check_first_response(&subscribe_ok).is_err());
+    // Only a FETCH hears the track's properties and its largest object.
+    for ok in [&request_ok, &with_properties, &with_largest] {
+        assert!(first(Fetch, ok).is_ok());
+    }
+    for kind in [
+        Publish,
+        PublishNamespace,
+        SubscribeNamespace,
+        SubscribeTracks,
+    ] {
+        assert!(first(kind, &request_ok).is_ok());
+        let code = |message| first(kind, message).unwrap_err().code;
+        assert_eq!(code(&with_properties), session_error::INVALID_FIELD);
+        assert_eq!(code(&with_largest), session_error::INVALID_PARAMETER);
+        assert_eq!(code(&subscribe_ok), session_error::UNEXPECTED_MESSAGE);
         assert!(kind.check_later_response(&done).is_err());
     }
     assert!(SubscribeNamespace.check_later_response(&namespace).is_ok());
@@ -288,7 +322,7 @@ fn reserved_namespaces_start_with_a_period() {
 fn message_buffer_gives_whole_messages_across_any_split() {
     let messages = [
         setup(),
-        goaway(b"moqt://relay2.example", Some(2)),
+        goaway(b"moqt://relay2.example"),
         Message::PublishDone {
             status: 2,
             stream_count: 9,
@@ -317,18 +351,15 @@ fn message_buffer_gives_whole_messages_across_any_split() {
 fn message_buffer_peeks_the_type_and_skips_a_request_it_cannot_read() {
     // A TRACK_STATUS (0x0D) with Request ID 6 and some payload, then a
     // SETUP.
-    let mut bytes = vec![0x0D, 0x00, 0x03, 0x06, 0xAA, 0xBB];
+    let mut bytes = vec![0x0D, 0x03, 0x06, 0xAA, 0xBB];
     setup().encode(&mut bytes).unwrap();
     let mut buffer = MessageBuffer::new();
     assert_eq!(buffer.peek_type(), None);
-    buffer.push(&bytes[..2]);
+    buffer.push(&bytes[..1]);
     assert_eq!(buffer.peek_type(), Some(0x0D));
     assert_eq!(buffer.pop(), Ok(None));
-    buffer.push(&bytes[2..]);
+    buffer.push(&bytes[1..]);
     assert_eq!(buffer.pop(), Err(Error::NotImplemented(0x0D)));
-    assert!(is_unsupported_request(0x0D));
-    assert!(!is_unsupported_request(0x16));
-    assert!(!is_unsupported_request(0x02));
     assert_eq!(buffer.skip(), Some(6));
     assert_eq!(buffer.pop(), Ok(Some(setup())));
     assert!(buffer.is_empty());
@@ -338,12 +369,11 @@ fn message_buffer_peeks_the_type_and_skips_a_request_it_cannot_read() {
 fn message_buffer_reports_broken_input() {
     let mut buffer = MessageBuffer::new();
     // Type 0x7A is not a message of the draft.
-    buffer.push(&[0x7A, 0x00, 0x00]);
-    assert_eq!(buffer.pop(), Err(Error::UnknownMessage(0x7A)));
-    let close = Close::from(Error::UnknownMessage(0x7A));
-    assert_eq!(close.code, session_error::PROTOCOL_VIOLATION);
-    let close = Close::from(Error::KeyValue("x"));
-    assert_eq!(close.code, session_error::KEY_VALUE_FORMATTING_ERROR);
+    buffer.push(&[0x7A, 0x00]);
+    let close = Close::from(buffer.pop().unwrap_err());
+    assert_eq!(close.code, session_error::UNEXPECTED_MESSAGE);
+    let close = Close::from(Error::Incomplete);
+    assert_eq!(close.code, session_error::MALFORMED_MESSAGE);
 
     // Bytes left over for a stream that is not a message stream.
     let mut buffer = MessageBuffer::new();
@@ -371,14 +401,14 @@ fn reach_comes_from_the_relay_above_any_number_of_times() {
     // Not before SETUP.
     let mut client = State::new(Role::Client);
     assert_eq!(
-        client.control(reach(false, 0)).unwrap_err(),
-        Close::violation("control stream without SETUP")
+        client.control(reach(false, 0)).unwrap_err().code,
+        session_error::UNEXPECTED_MESSAGE
     );
     // Never from a client: it has no session below it.
     let mut server = State::new(Role::Server);
     server.control(setup()).unwrap();
     assert_eq!(
-        server.control(reach(true, 0)).unwrap_err(),
-        Close::violation("REACH from a client")
+        server.control(reach(true, 0)).unwrap_err().code,
+        session_error::ROLE_VIOLATION
     );
 }

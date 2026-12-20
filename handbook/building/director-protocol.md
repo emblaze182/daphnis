@@ -73,7 +73,7 @@ refused before the handshake.
 A relay reports if it is given directors to report to (`--director` or
 `--directors`, with `--region` and `--announce`); one that takes its links up
 from the directors (`--upstream directors`) does not. Each core of it connects
-to every director with MoQT (`moqt-18`) on the director's port, with its
+to every director with MoQT (`moqt-23`) on the director's port, with its
 server certificate, and publishes two tracks. The director takes them only
 from certificates of the roles `core-relay` and `relay`, under the name in
 the certificate; anyone else is closed with code 1, "only relays and

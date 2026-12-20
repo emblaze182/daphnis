@@ -478,19 +478,8 @@ async fn a_relay_below_only_listens_to_what_it_hears() {
         until(|| c1.relay.stats().waiting == 1).await;
         // A fetch too: it reaches the track, of which there is none, and
         // is not refused for what the relay may do.
-        let fetch = moqt::FetchKind::Standalone {
-            namespace: ns("fw/model-a"),
-            name: b"other".to_vec(),
-            start: moqt::Location {
-                group: 0,
-                object: 0,
-            },
-            end: moqt::Location {
-                group: 1,
-                object: 0,
-            },
-        };
-        match within(l2.fetch(fetch, Parameters::default())).await {
+        let fetching = l2.fetch(ns("fw/model-a"), b"other".to_vec(), Parameters::default());
+        match within(fetching).await {
             Err(moqt_quic::Error::Refused(error)) => {
                 assert_ne!(error.code, moqt::request_error::UNAUTHORIZED)
             }

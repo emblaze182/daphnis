@@ -1446,9 +1446,7 @@ impl CallServer {
                                 .and_then(|number| number.parse::<usize>().ok()),
                             _ => None,
                         };
-                        let Ok(mut subscription) =
-                            request.accept_publish(Parameters::default()).await
-                        else {
+                        let Ok(mut subscription) = request.accept_publish().await else {
                             return;
                         };
                         let current = books.lock().ok().and_then(|book| book.clone());

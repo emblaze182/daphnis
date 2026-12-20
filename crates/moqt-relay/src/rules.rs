@@ -269,12 +269,8 @@ impl Want {
             }
             Message::SubscribeNamespace { prefix, .. }
             | Message::SubscribeTracks { prefix, .. } => Want::SubscribeUnder(prefix.clone()),
-            // A fetch reads a track, as a subscription does. A joining
-            // fetch names no track here and is refused anyway.
-            Message::Fetch {
-                kind: moqt::FetchKind::Standalone { namespace, .. },
-                ..
-            } => Want::Subscribe(namespace.clone()),
+            // A fetch reads a track, as a subscription does.
+            Message::Fetch { namespace, .. } => Want::Subscribe(namespace.clone()),
             _ => return None,
         })
     }
@@ -574,30 +570,17 @@ mod tests {
         };
         assert_eq!(Want::of(&tracks), Some(Want::SubscribeUnder(ns("a"))));
         // A fetch reads a track: allowed where a subscription to it is.
-        let fetch = |kind| Message::Fetch {
+        let fetch = Message::Fetch {
             request_id: 0,
-            kind,
-            parameters: Parameters::default(),
-        };
-        let standalone = fetch(moqt::FetchKind::Standalone {
             namespace: ns("fw/model-a"),
             name: b"2.4.1".to_vec(),
-            start: moqt::Location::default(),
-            end: moqt::Location::default(),
-        });
-        assert_eq!(
-            Want::of(&standalone),
-            Some(Want::Subscribe(ns("fw/model-a")))
-        );
-        let joining = fetch(moqt::FetchKind::RelativeJoining {
-            joining_request_id: 0,
-            start: 1,
-        });
-        assert_eq!(Want::of(&joining), None);
+            parameters: Parameters::default(),
+        };
+        assert_eq!(Want::of(&fetch), Some(Want::Subscribe(ns("fw/model-a"))));
         let device = grants("", "xx/acme/d1");
-        assert!(!device.allows(&Want::of(&standalone).unwrap()));
+        assert!(!device.allows(&Want::of(&fetch).unwrap()));
         let device = grants("xx/acme/* subscribe fw/**", "xx/acme/d1");
-        assert!(device.allows(&Want::of(&standalone).unwrap()));
+        assert!(device.allows(&Want::of(&fetch).unwrap()));
     }
 
     fn scope(serves: &[&str], relays: &[&str]) -> Serving {

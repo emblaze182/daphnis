@@ -52,7 +52,7 @@ device publishes, even before the device is online.
 - It is an open IETF draft, so devices and servers can be written by anyone.
 
 **Pinned to one draft, written from it.** The code follows
-`draft-ietf-moq-transport-18` for what it uses, and is the project's own; what
+`draft-ietf-moq-transport-23` for what it uses, and is the project's own; what
 it leaves out is
 [listed](../building/extensions.md#what-of-the-draft-is-not-handled). The wire
 format is one crate, with no I/O, so most of what a new draft changes is in one

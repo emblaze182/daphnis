@@ -31,7 +31,7 @@
 
 use moqt::session::Role;
 use moqt::{
-    FetchItem, FetchKind, FetchObject, Location, Message, Namespace, ObjectContent, ObjectDatagram,
+    FetchItem, FetchObject, Filter, Location, Message, Namespace, ObjectContent, ObjectDatagram,
     Parameters,
 };
 use moqt_quic::{client_config, server_config, transport, Request, Session};
@@ -183,35 +183,23 @@ fn chunks(options: Options) -> u64 {
 
 /// Answers one FETCH from the image in memory.
 async fn serve(request: Request, image: Arc<Vec<u8>>, chunk: usize) -> Result<(), Failure> {
-    let Message::Fetch {
-        kind: FetchKind::Standalone { start, end, .. },
-        ..
-    } = request.message.clone()
-    else {
+    let asked = request.message.request().expect("a request").1;
+    let Some(Filter::ToGroup(start, end)) = asked.location_filter else {
         return Ok(());
     };
-    let total = image.len().div_ceil(chunk) as u64;
-    let last = (if end.object == 0 {
-        end.group + 1
-    } else {
-        end.group
-    })
-    .min(total);
-    if last <= start.group {
+    let last = image.len().div_ceil(chunk) as u64 - 1;
+    if start.group > last {
         let past = moqt_quic::refusal(moqt::request_error::INVALID_RANGE, "past the end");
         request.reject(past).await?;
         return Ok(());
     }
-    // Through group `last - 1`, whole; the track ends there only if that
-    // is its last chunk.
-    let end = Location {
-        group: last - 1,
+    // The track ends with its last chunk, and the answer says so.
+    let largest = (end >= last).then_some(Location {
+        group: last,
         object: 0,
-    };
-    let mut writer = request
-        .accept_fetch(last == total, end, Parameters::default(), vec![])
-        .await?;
-    for group in start.group..last {
+    });
+    let mut writer = request.accept_fetch(largest, vec![]).await?;
+    for group in start.group..=end.min(last) {
         let from = group as usize * chunk;
         let payload = &image[from..(from + chunk).min(image.len())];
         let object = FetchItem::Object(FetchObject {
@@ -223,6 +211,9 @@ async fn serve(request: Request, image: Arc<Vec<u8>>, chunk: usize) -> Result<()
             payload,
         });
         writer.write(&object).await?;
+    }
+    if largest.is_some() {
+        writer.write(&FetchItem::EndOfTrack).await?;
     }
     writer.finish();
     Ok(())
@@ -320,6 +311,21 @@ async fn listener(number: usize, shared: Arc<Shared>, session: Session) -> Resul
     }
 }
 
+/// A FETCH of the whole image.
+async fn fetch_image(
+    session: &Session,
+    options: Options,
+) -> Result<moqt_quic::Fetch, moqt_quic::Error> {
+    let all = Filter::ToGroup(Location::default(), chunks(options) - 1);
+    let parameters = Parameters {
+        location_filter: Some(all),
+        ..Parameters::default()
+    };
+    session
+        .fetch(image_namespace(), b"2.4.1".to_vec(), parameters)
+        .await
+}
+
 /// How much earlier the stalled devices start their FETCH than the others.
 const STALLED_HEAD_START: Duration = Duration::from_millis(200);
 
@@ -329,16 +335,7 @@ async fn stalled_device(shared: Arc<Shared>, options: Options, session: Session)
     while shared.phase.load(Ordering::Relaxed) < UPDATE {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let kind = FetchKind::Standalone {
-        namespace: image_namespace(),
-        name: b"2.4.1".to_vec(),
-        start: Location::default(),
-        end: Location {
-            group: chunks(options) - 1,
-            object: 0,
-        },
-    };
-    let fetch = session.fetch(kind, Parameters::default()).await;
+    let fetch = fetch_image(&session, options).await;
     while shared.phase.load(Ordering::Relaxed) < DONE {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -355,17 +352,8 @@ async fn device(shared: Arc<Shared>, options: Options, session: Session) {
         tokio::time::sleep(STALLED_HEAD_START).await;
     }
     let started = Instant::now();
-    let kind = FetchKind::Standalone {
-        namespace: image_namespace(),
-        name: b"2.4.1".to_vec(),
-        start: Location::default(),
-        end: Location {
-            group: chunks(options) - 1,
-            object: 0,
-        },
-    };
     let whole = async {
-        let mut fetch = session.fetch(kind, Parameters::default()).await.ok()?;
+        let mut fetch = fetch_image(&session, options).await.ok()?;
         let mut bytes = 0;
         let mut reading_since = None;
         while let Some(item) = fetch.next().await.ok()? {

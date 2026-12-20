@@ -1,4 +1,4 @@
-//! MoQT variable-length integers, "vi64" (1.4.1).
+//! MoQT variable-length integers, "vi64" (8.1).
 //!
 //! Not the QUIC varint: the number of leading 1 bits in the first byte gives
 //! the length, 1 to 9 bytes, and all 64-bit values can be written.
@@ -35,7 +35,7 @@ pub fn put(out: &mut Vec<u8>, value: u64) {
 
 /// Reads one value from the start of `input`: the value and the bytes used,
 /// or `None` when `input` is too short. Longer than needed encodings are
-/// valid (1.4.1).
+/// valid (8.1).
 pub fn get(input: &[u8]) -> Option<(u64, usize)> {
     let first = *input.first()?;
     let length = first.leading_ones() as usize + 1;

@@ -1,12 +1,14 @@
-//! FETCH (10.12, 10.13, 11.4.4): fetching a range of a track, and serving
+//! FETCH (3.2, 9.11, 11.4): fetching a range of a track, and serving
 //! one. The objects come on a unidirectional stream of their own, matched
 //! to the request by its Request ID.
 
 use crate::request::{Next, Stream};
 use crate::stream::{write_error, MAX_OBJECT_BYTES};
 use crate::{code, Error, Shared, READ_CHUNK};
-use moqt::session::Close;
-use moqt::{reset, FetchHeader, FetchItem, FetchStream, KeyValue, Location, Parameters};
+use moqt::session::{Close, NOT_ON_THIS_REQUEST};
+use moqt::{
+    reset, session_error, FetchHeader, FetchItem, FetchStream, KeyValue, Location, Parameters,
+};
 use quinn::{RecvStream, SendStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +18,7 @@ use tokio::sync::oneshot;
 /// bytes already read past the header.
 pub(crate) type FetchData = (RecvStream, Vec<u8>);
 
-/// Whether a FETCH's parameters ask for groups counting down (10.2.8).
+/// Whether a FETCH's parameters ask for groups counting down (9.19.8).
 pub(crate) fn descending(parameters: &Parameters) -> bool {
     parameters.group_order == Some(2)
 }
@@ -24,14 +26,9 @@ pub(crate) fn descending(parameters: &Parameters) -> bool {
 /// A FETCH we sent and the publisher accepted. Dropping it cancels the
 /// fetch.
 pub struct Fetch {
-    /// All objects of the track have been published, and `end` is past
-    /// the last one.
-    pub end_of_track: bool,
-    /// Where the answer ends: the last object plus one, or object 0 for
-    /// the whole group (10.13).
-    pub end: Location,
-    /// The parameters of FETCH_OK.
-    pub parameters: Parameters,
+    /// The largest object there was when it is in the range asked for: the
+    /// answer ends there, and not at the end asked for (3.2).
+    pub largest: Option<Location>,
     pub properties: Vec<KeyValue>,
     pub(crate) request_id: u64,
     pub(crate) descending: bool,
@@ -72,10 +69,8 @@ impl Fetch {
                         // once it has answered; the objects still come.
                         Next::End => request_open = false,
                         Next::Reset => return Err(Error::Cancelled),
-                        Next::Message(_) | Next::Unsupported(_) => {
-                            return Err(self
-                                .shared
-                                .close(Close::violation("message not allowed on this request")))
+                        Next::Message(_) | Next::Unsupported => {
+                            return Err(self.shared.close(NOT_ON_THIS_REQUEST))
                         }
                     },
                 }
@@ -118,9 +113,10 @@ impl Fetch {
                     return Ok(None);
                 }
                 Ok(None) => {
-                    return Err(self
-                        .shared
-                        .close(Close::violation("fetch stream ended inside an object")))
+                    return Err(self.shared.close(Close::new(
+                        session_error::TRUNCATED_OBJECT,
+                        "fetch stream ended inside an object",
+                    )))
                 }
                 Err(quinn::ReadError::Reset(code)) => return Err(Error::Reset(code.into_inner())),
                 Err(_) => return Err(self.shared.lost()),

@@ -3,39 +3,26 @@
 use crate::{session_error, varint};
 use std::fmt;
 
-/// Why bytes could not be read.
+/// Why bytes could not be read, or a value not written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// More bytes are needed. On a stream, wait for them; inside a message
     /// whose length is known, this becomes a protocol violation.
     Incomplete,
-    /// The peer broke a rule of the draft: close the session with
-    /// PROTOCOL_VIOLATION.
-    Protocol(&'static str),
-    /// A key-value pair did not match its type (1.4.3).
-    KeyValue(&'static str),
-    /// A control message type the draft does not define (10): close.
-    UnknownMessage(u64),
-    /// A message the draft defines but this crate does not decode. A request
-    /// of this kind can be refused with NOT_SUPPORTED.
+    /// A rule of the draft is broken: whoever receives this closes the
+    /// session with this code (12.2).
+    Protocol(u64, &'static str),
+    /// A request the draft defines but this crate does not decode: refused
+    /// with NOT_SUPPORTED.
     NotImplemented(u64),
 }
 
 impl Error {
-    /// The session termination code to close with (3.5).
-    pub fn session_code(&self) -> u64 {
-        match self {
-            Error::KeyValue(_) => session_error::KEY_VALUE_FORMATTING_ERROR,
-            Error::NotImplemented(_) => session_error::INTERNAL_ERROR,
-            _ => session_error::PROTOCOL_VIOLATION,
-        }
-    }
-
     /// Inside a length-bounded field, running out of bytes is the peer's
-    /// error, not a reason to wait.
-    pub(crate) fn bounded(self) -> Error {
+    /// error, not a reason to wait: the session is closed with `code`.
+    pub(crate) fn bounded(self, code: u64) -> Error {
         match self {
-            Error::Incomplete => Error::Protocol("field runs past its length"),
+            Error::Incomplete => Error::Protocol(code, "field runs past its length"),
             other => other,
         }
     }
@@ -45,9 +32,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Incomplete => write!(f, "incomplete"),
-            Error::Protocol(why) => write!(f, "protocol violation: {why}"),
-            Error::KeyValue(why) => write!(f, "key-value formatting error: {why}"),
-            Error::UnknownMessage(kind) => write!(f, "unknown message type {kind:#x}"),
+            Error::Protocol(code, why) => write!(f, "protocol error {code:#x}: {why}"),
             Error::NotImplemented(kind) => write!(f, "message type {kind:#x} not supported"),
         }
     }
@@ -88,18 +73,14 @@ impl<'a> Reader<'a> {
 
     /// A vi64 that must fit a length in memory.
     pub fn length(&mut self) -> Result<usize, Error> {
-        usize::try_from(self.vi64()?).map_err(|_| Error::Protocol("length too large"))
+        usize::try_from(self.vi64()?)
+            .map_err(|_| Error::Protocol(session_error::FIELD_LENGTH_EXCEEDED, "length too large"))
     }
 
     pub fn u8(&mut self) -> Result<u8, Error> {
         let byte = *self.input.get(self.position).ok_or(Error::Incomplete)?;
         self.position += 1;
         Ok(byte)
-    }
-
-    pub fn u16(&mut self) -> Result<u16, Error> {
-        let bytes = self.bytes(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
     pub fn bytes(&mut self, count: usize) -> Result<&'a [u8], Error> {

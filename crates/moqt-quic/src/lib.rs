@@ -1,16 +1,17 @@
 //! MoQT session over QUIC: our own code on `quinn`, for
-//! `draft-ietf-moq-transport-18`.
+//! `draft-ietf-moq-transport-23`.
 //!
 //! The wire format and the rules that need no I/O are in the `moqt` crate.
 //! This crate carries them over one QUIC connection: the pair of control
-//! streams (3.3), one bidirectional stream per request (3.3, 10), objects on
-//! datagrams (11.3) and on subgroup streams (11.4).
+//! streams (6.3), one bidirectional stream per request (6.4.2), objects on
+//! datagrams (11.2) and on subgroup streams (11.3).
 //!
 //! What is here: SETUP, GOAWAY, SUBSCRIBE, PUBLISH, PUBLISH_NAMESPACE,
 //! SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS as requester and as responder,
-//! object delivery both ways, and FETCH both ways (10.12). TRACK_STATUS
-//! from a peer is refused with NOT_SUPPORTED, and a REQUEST_UPDATE is
-//! refused the same way. Priorities, delivery timeouts and authorization tokens are not
+//! object delivery both ways, and FETCH both ways (3.2). A TRACK_STATUS, a
+//! REQUEST_UPDATE and a request with a fill (3.4) are refused with
+//! NOT_SUPPORTED, one with range filters (3.3.2) with INVALID_FILTER.
+//! Priorities, delivery timeouts and authorization tokens are not
 //! handled.
 //!
 //! One small task per session reads the peer's control stream and sorts
@@ -50,8 +51,8 @@ pub use receive_buffer::{
     receive_buffer_advice, size_receive_buffer, ReceiveBuffer, RECEIVE_BUFFER,
 };
 pub use request::{
-    refusal, Announcement, Done, Incoming, NamespaceEvent, NamespaceWatch, Publication, Request,
-    RequestEnd, Responder, Subscription, TrackWatch,
+    refusal, Announcement, Done, Event, Incoming, NamespaceEvent, NamespaceWatch, Publication,
+    Request, RequestEnd, Responder, Subscription, TrackWatch,
 };
 pub use stream::{Received, SubgroupStream, SubgroupWriter, MAX_OBJECT_BYTES};
 
@@ -60,8 +61,8 @@ use moqt::session::{
     self as rules, Close, ControlEvent, Goaway, MessageBuffer, Reach, Role, State,
 };
 use moqt::{
-    reset, session_error, varint, FetchHeader, FetchKind, KeyValue, Message, Namespace,
-    ObjectDatagram, Parameters, RequestError, SetupOption, SubgroupHeader,
+    reset, session_error, varint, FetchHeader, KeyValue, Message, Namespace, ObjectDatagram,
+    Parameters, RequestError, SetupOption, SubgroupHeader,
 };
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use std::collections::HashMap;
@@ -201,7 +202,7 @@ pub struct Session {
 
 struct Inner {
     shared: Arc<Shared>,
-    /// Our control stream. Closing it would end the session (3.3).
+    /// Our control stream. Closing it would end the session (6.3).
     control: tokio::sync::Mutex<SendStream>,
     subgroups: tokio::sync::Mutex<mpsc::Receiver<Waiting>>,
     peer_setup: Vec<SetupOption>,
@@ -217,7 +218,7 @@ impl Drop for Inner {
 
 impl Session {
     /// Starts the session on an established connection: sends our SETUP and
-    /// waits for the peer's (3.3). The connection must have been made with
+    /// waits for the peer's (6.3). The connection must have been made with
     /// the MoQT ALPN, as [`client_config`] and [`server_config`] do.
     pub async fn start(
         connection: Connection,
@@ -284,7 +285,7 @@ impl Session {
         &self.shared().connection
     }
 
-    /// Ends the session with a termination code (3.5).
+    /// Ends the session with a termination code (12.2).
     pub fn close(&self, error_code: u64, reason: &str) {
         self.shared()
             .connection
@@ -296,19 +297,18 @@ impl Session {
         self.shared().connection.closed().await.to_string()
     }
 
-    /// Tells the peer we intend to close soon (10.4). A client must leave
+    /// Tells the peer we intend to close soon (9.2). A client must leave
     /// `uri` empty. Requests the peer opens afterwards are refused with
     /// GOING_AWAY.
     pub async fn send_goaway(&self, uri: &[u8], timeout_ms: u64) -> Result<(), Error> {
         let shared = self.shared();
-        let Some(request_id) = shared.state().start_goaway() else {
+        if !shared.state().start_goaway() {
             return Ok(());
-        };
+        }
         let mut bytes = Vec::new();
         Message::Goaway {
             uri: uri.to_vec(),
             timeout: timeout_ms,
-            request_id: Some(request_id),
         }
         .encode(&mut bytes)
         .map_err(Error::Wire)?;
@@ -354,7 +354,7 @@ impl Session {
         }
     }
 
-    /// Subscribes to a track (10.7). Returns once the publisher accepts.
+    /// Subscribes to a track (9.6). Returns once the publisher accepts.
     pub async fn subscribe(
         &self,
         namespace: Namespace,
@@ -364,7 +364,7 @@ impl Session {
         request::subscribe(self.shared(), namespace, name, parameters).await
     }
 
-    /// Starts a subscription as its publisher (10.10): the peer is asked to
+    /// Starts a subscription as its publisher (9.8): the peer is asked to
     /// take the track, under the alias we choose. Returns once it accepts.
     /// `Error::Refused` with UNINTERESTED means it does not want the track.
     pub async fn publish(
@@ -380,7 +380,7 @@ impl Session {
     }
 
     /// Asks for a PUBLISH for every track under a prefix, now and as they
-    /// appear (10.19). The tracks arrive through
+    /// appear (9.17). The tracks arrive through
     /// [`Session::accept_request`].
     pub async fn subscribe_tracks(
         &self,
@@ -390,7 +390,7 @@ impl Session {
         request::subscribe_tracks(self.shared(), prefix, parameters).await
     }
 
-    /// Announces that we publish tracks in a namespace (10.15). The
+    /// Announces that we publish tracks in a namespace (9.13). The
     /// announcement stands until the returned value is dropped.
     pub async fn publish_namespace(
         &self,
@@ -401,7 +401,7 @@ impl Session {
     }
 
     /// Asks for the namespaces published under a prefix, now and as they
-    /// change (10.18). In this draft that announces namespaces only; it
+    /// change (9.14). In this draft that announces namespaces only; it
     /// delivers no objects.
     pub async fn subscribe_namespace(
         &self,
@@ -411,10 +411,16 @@ impl Session {
         request::subscribe_namespace(self.shared(), prefix, parameters).await
     }
 
-    /// Fetches a range of a track (10.12). Returns once the publisher
+    /// Fetches the range of a track its location filter names (9.11), all of
+    /// it without one. Returns once the publisher
     /// accepts with FETCH_OK; the objects then come from [`Fetch::next`].
-    pub async fn fetch(&self, kind: FetchKind, parameters: Parameters) -> Result<Fetch, Error> {
-        request::fetch(self.shared(), kind, parameters).await
+    pub async fn fetch(
+        &self,
+        namespace: Namespace,
+        name: Vec<u8>,
+        parameters: Parameters,
+    ) -> Result<Fetch, Error> {
+        request::fetch(self.shared(), namespace, name, parameters).await
     }
 
     /// Waits for the next request stream the peer opens. Cancel-safe; read
@@ -430,7 +436,7 @@ impl Session {
         Ok(Incoming::new(shared.clone(), send, recv))
     }
 
-    /// Sends one object as a datagram (11.3.1).
+    /// Sends one object as a datagram (11.2).
     pub fn send_object(&self, object: &ObjectDatagram<'_>) -> Result<(), Error> {
         let mut bytes = Vec::with_capacity(32 + payload_len(object));
         object.encode(&mut bytes).map_err(Error::Wire)?;
@@ -438,7 +444,7 @@ impl Session {
     }
 
     /// Sends an object datagram that is already encoded. Never waits: a
-    /// datagram that does not fit is dropped, as the draft says (11.3), and
+    /// datagram that does not fit is dropped, as the draft says (11.2), and
     /// so is one that could not be sent until `drop_after`, as on a path
     /// gone dark (8).
     pub fn send_datagram(
@@ -452,9 +458,10 @@ impl Session {
             Ok(()) => Ok(()),
             Err(TooLarge) => Err(Error::TooLarge),
             Err(ConnectionLost(error)) => Err(Error::Closed(error.to_string())),
-            Err(UnsupportedByPeer | Disabled) => Err(self
-                .shared()
-                .close(Close::violation("QUIC datagrams not negotiated"))),
+            Err(UnsupportedByPeer | Disabled) => Err(self.shared().close(Close::new(
+                session_error::PROTOCOL_VIOLATION,
+                "QUIC datagrams not negotiated",
+            ))),
         }
     }
 
@@ -481,7 +488,7 @@ impl Session {
         }
     }
 
-    /// Opens a subgroup stream (11.4.2), waiting for a free stream.
+    /// Opens a subgroup stream (11.3.1), waiting for a free stream.
     pub async fn open_subgroup(&self, header: SubgroupHeader) -> Result<SubgroupWriter, Error> {
         let shared = self.shared();
         let send = shared
@@ -566,7 +573,7 @@ async fn read_start(
     }
 }
 
-/// Finds what a unidirectional stream is by its type (3.4) and handles it.
+/// Finds what a unidirectional stream is by its type (6.4.1) and handles it.
 async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::Sender<Waiting>) {
     let mut buffer = MessageBuffer::new();
     let kind = loop {
@@ -577,7 +584,10 @@ async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::
             Ok(true) => {}
             Ok(false) if buffer.is_empty() => return,
             Ok(false) => {
-                shared.close(Close::violation("stream ended inside its type"));
+                shared.close(Close::new(
+                    session_error::INVALID_STREAM_HEADER,
+                    "stream ended inside its type",
+                ));
                 return;
             }
             Err(()) => return,
@@ -605,7 +615,10 @@ async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::
             match read_start(&shared, &mut recv, &mut buffer).await {
                 Ok(true) => bytes.extend_from_slice(&buffer.take()),
                 Ok(false) => {
-                    shared.close(Close::violation("stream ended inside its header"));
+                    shared.close(Close::new(
+                        session_error::INVALID_STREAM_HEADER,
+                        "stream ended inside its header",
+                    ));
                     return;
                 }
                 Err(()) => return,
@@ -631,7 +644,10 @@ async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::
             match read_start(&shared, &mut recv, &mut buffer).await {
                 Ok(true) => bytes.extend_from_slice(&buffer.take()),
                 Ok(false) => {
-                    shared.close(Close::violation("stream ended inside its header"));
+                    shared.close(Close::new(
+                        session_error::INVALID_STREAM_HEADER,
+                        "stream ended inside its header",
+                    ));
                     return;
                 }
                 Err(()) => return,
@@ -650,7 +666,10 @@ async fn uni_stream(shared: Arc<Shared>, mut recv: RecvStream, subgroups: mpsc::
             }
         }
     } else {
-        shared.close(Close::violation("unknown stream type"));
+        shared.close(Close::new(
+            session_error::INVALID_STREAM_HEADER,
+            "unknown stream type",
+        ));
     }
 }
 
@@ -692,9 +711,12 @@ async fn control_stream(shared: Arc<Shared>, mut recv: RecvStream, mut buffer: M
         }
         match recv.read_chunk(READ_CHUNK, true).await {
             Ok(Some(chunk)) => buffer.push(&chunk.bytes),
-            // A control stream must stay open for the whole session (3.3).
+            // A control stream must stay open for the whole session (6.3).
             Ok(None) | Err(quinn::ReadError::Reset(_)) => {
-                shared.close(Close::violation("control stream closed"));
+                shared.close(Close::new(
+                    session_error::CLOSED_CONTROL_STREAM,
+                    "control stream closed",
+                ));
                 return;
             }
             Err(_) => return,
@@ -702,7 +724,7 @@ async fn control_stream(shared: Arc<Shared>, mut recv: RecvStream, mut buffer: M
     }
 }
 
-/// The MOQT_IMPLEMENTATION setup option for this code (10.3.1.5).
+/// The MOQT_IMPLEMENTATION setup option for this code (9.1.5).
 pub fn implementation_option() -> SetupOption {
     KeyValue::Bytes(
         moqt::message::setup_option::MOQT_IMPLEMENTATION,

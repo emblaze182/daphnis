@@ -445,7 +445,7 @@ async fn a_degraded_link_hops_make_before_break_and_calls_lose_nothing() {
             let incoming = within(server.accept_request()).await.unwrap();
             let request = within(incoming.request()).await.unwrap().unwrap();
             assert!(matches!(request.message, Message::Publish { .. }));
-            request.accept_publish(Parameters::default()).await.unwrap()
+            request.accept_publish().await.unwrap()
         };
         let (up, _up_taken) = within(async { tokio::join!(publishing, taking) }).await;
         let _up = up.unwrap();

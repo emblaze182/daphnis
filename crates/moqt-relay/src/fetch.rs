@@ -16,11 +16,11 @@
 //! that takes nothing for `Limits::fetch_patience` is reset.
 
 use crate::rules::Pattern;
-use crate::{add, going_away, Guard, Hub, Relay, TrackName};
+use crate::{add, going_away, not_understood, Guard, Hub, Relay, TrackName};
 use bytes::Bytes;
 use moqt::session::is_reserved;
 use moqt::{
-    request_error, FetchItem, FetchKind, FetchObject, KeyValue, Location, Message, Namespace,
+    request_error, FetchItem, FetchObject, Filter, KeyValue, Location, Message, Missing, Namespace,
     Parameters,
 };
 use moqt_quic::{refusal, Error, FetchWriter, Request, Session};
@@ -85,16 +85,23 @@ struct Stored {
     priority: u8,
     properties: Option<Bytes>,
     payload: Bytes,
+    /// Its publisher said that it is the last of its group.
+    ends_group: bool,
+}
+
+impl Stored {
+    fn bytes(&self) -> usize {
+        self.payload.len() + self.properties.as_ref().map_or(0, Bytes::len)
+    }
 }
 
 /// One cached track: the objects of the ranges fetched so far, and which
-/// ranges those are, as [start, end) with the end exclusive.
+/// ranges those are, first and last location.
 #[derive(Default)]
 struct Cached {
     objects: BTreeMap<Location, Stored>,
     covered: Vec<(Location, Location)>,
-    /// Where the track ends, exclusive, once its publisher said so: no
-    /// object exists from there on.
+    /// The track's last object, once its publisher said so.
     end_of_track: Option<Location>,
     properties: Vec<KeyValue>,
     /// Told when the fill under way ends.
@@ -106,25 +113,25 @@ struct Cached {
 }
 
 impl Cached {
-    fn covers(&self, start: Location, end: Location) -> bool {
+    /// Whether all of a range is here, as far as the track goes.
+    fn covers(&self, (start, end): Range) -> bool {
         let end = match self.end_of_track {
-            Some(track_end) => end.min(track_end).max(start),
+            Some(last) if last < start => return true,
+            Some(last) => end.min(last),
             None => end,
         };
-        start == end
-            || self
-                .covered
-                .iter()
-                .any(|(from, to)| *from <= start && end <= *to)
+        self.covered
+            .iter()
+            .any(|(from, to)| *from <= start && end <= *to)
     }
 
-    fn cover(&mut self, start: Location, end: Location) {
-        self.covered.push((start, end));
+    fn cover(&mut self, range: Range) {
+        self.covered.push(range);
         self.covered.sort();
-        let mut merged: Vec<(Location, Location)> = Vec::with_capacity(self.covered.len());
+        let mut merged: Vec<Range> = Vec::with_capacity(self.covered.len());
         for (from, to) in self.covered.drain(..) {
             match merged.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                Some(last) if from <= after(last.1) => last.1 = last.1.max(to),
                 _ => merged.push((from, to)),
             }
         }
@@ -193,60 +200,90 @@ impl Hub {
     }
 }
 
-/// The end of a range as FETCH and FETCH_OK give it (the last object plus
-/// one, or object 0 for the whole group), as an exclusive location.
-fn exclusive(end: Location) -> Location {
-    if end.object == 0 {
-        Location {
-            group: end.group.saturating_add(1),
-            object: 0,
-        }
-    } else {
-        end
-    }
+/// First and last location of a range.
+type Range = (Location, Location);
+
+/// No object lies behind it: the end of a range that is open.
+const LAST: Location = Location {
+    group: u64::MAX,
+    object: u64::MAX,
+};
+
+/// The location next to this one; the last one stays.
+fn after(at: Location) -> Location {
+    let (group, object) = match at.object.checked_add(1) {
+        Some(object) => (at.group, object),
+        None => match at.group.checked_add(1) {
+            Some(group) => (group, 0),
+            None => return at,
+        },
+    };
+    Location { group, object }
 }
 
-/// An exclusive end as FETCH and FETCH_OK give it.
-fn on_the_wire(end: Location) -> Location {
-    if end.object == 0 && end.group > 0 {
+/// The range a FETCH's location filter names (3.2). `None` for one a FETCH
+/// cannot ask for: relative to the largest object, or ending before it
+/// starts.
+fn asked_range(filter: Option<Filter>) -> Option<Range> {
+    let (start, end) = match filter {
+        None | Some(Filter::None) => (Location::default(), LAST),
+        Some(Filter::From(start)) => (start, LAST),
+        Some(Filter::ToGroup(start, group)) => (
+            start,
+            Location {
+                group,
+                object: u64::MAX,
+            },
+        ),
+        Some(Filter::To(start, end)) => (start, end),
+        Some(Filter::Groups(_) | Filter::NextObject) => return None,
+    };
+    (start <= end).then_some((start, end))
+}
+
+/// The parameters of our own FETCH for a range.
+fn asking((start, end): Range) -> Parameters {
+    let filter = match end {
+        LAST => Filter::From(start),
         Location {
-            group: end.group - 1,
-            object: 0,
-        }
-    } else {
-        end
+            group,
+            object: u64::MAX,
+        } => Filter::ToGroup(start, group),
+        end => Filter::To(start, end),
+    };
+    Parameters {
+        location_filter: Some(filter),
+        ..Parameters::default()
     }
 }
 
 /// A FETCH, for as long as it is served.
 pub(crate) async fn fetch(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard: Guard) {
     let Message::Fetch {
-        kind, parameters, ..
+        namespace,
+        name,
+        parameters,
+        ..
     } = &request.message
     else {
         return;
     };
-    let FetchKind::Standalone {
-        namespace,
-        name,
-        start,
-        end,
-    } = kind.clone()
-    else {
-        let unsupported = refusal(request_error::NOT_SUPPORTED, "only standalone fetch");
-        let _ = request.reject(unsupported).await;
-        return;
-    };
-    if is_reserved(&namespace) {
+    if is_reserved(namespace) {
         let reserved = refusal(request_error::DOES_NOT_EXIST, "reserved namespace");
         let _ = request.reject(reserved).await;
         return;
     }
+    let Some(range) = asked_range(parameters.location_filter) else {
+        let invalid = refusal(request_error::INVALID_RANGE, "not a range to fetch");
+        let _ = request.reject(invalid).await;
+        return;
+    };
     if parameters.group_order == Some(2) {
         let unsupported = refusal(request_error::NOT_SUPPORTED, "groups counting down");
         let _ = request.reject(unsupported).await;
         return;
     }
+    let track = (namespace.clone(), name.clone());
     // Wait for a turn.
     let turns = hub.fetch_turns().clone();
     let held = tokio::select! {
@@ -267,8 +304,6 @@ pub(crate) async fn fetch(hub: Rc<Hub>, session_id: u64, mut request: Request, m
         turns,
         held: Some(held),
     };
-    let track = (namespace, name);
-    let range = (start, exclusive(end));
     let cached_here = hub.cache.borrow().wants(&track.0);
     if cached_here {
         cached(hub, session_id, request, track, range, turn).await;
@@ -298,22 +333,13 @@ fn no_source(hub: &Hub) -> moqt::RequestError {
     refusal(request_error::DOES_NOT_EXIST, reason)
 }
 
-fn standalone(track: &TrackName, range: (Location, Location)) -> FetchKind {
-    FetchKind::Standalone {
-        namespace: track.0.clone(),
-        name: track.1.clone(),
-        start: range.0,
-        end: on_the_wire(range.1),
-    }
-}
-
 /// Forwards a FETCH and passes the answer on, object by object.
 async fn forward(
     hub: &Hub,
     session_id: u64,
     mut request: Request,
     track: &TrackName,
-    range: (Location, Location),
+    range: Range,
     mut turn: Turn,
 ) {
     let Some((_, source)) = source(hub, &track.0, session_id) else {
@@ -322,7 +348,7 @@ async fn forward(
     };
     add(&hub.fetches_forwarded, 1);
     let asked = tokio::select! {
-        asked = source.fetch(standalone(track, range), Parameters::default()) => asked,
+        asked = source.fetch(track.0.clone(), track.1.clone(), asking(range)) => asked,
         _ = request.cancelled() => return,
     };
     let mut upstream = match asked {
@@ -336,13 +362,14 @@ async fn forward(
             return;
         }
     };
+    if let Some(unknown) = not_understood(&upstream.properties) {
+        let _ = request.reject(unknown).await;
+        return;
+    }
     let properties = upstream.properties.clone();
-    let answer = request.accept_fetch(
-        upstream.end_of_track,
-        upstream.end,
-        Parameters::default(),
-        properties,
-    );
+    // Only one in the range says where the answer ends (3.2).
+    let largest = upstream.largest.filter(|largest| *largest <= range.1);
+    let answer = request.accept_fetch(largest, properties);
     let Ok(mut writer) = answer.await else {
         return;
     };
@@ -369,7 +396,7 @@ async fn cached(
     session_id: u64,
     mut request: Request,
     track: TrackName,
-    range: (Location, Location),
+    range: Range,
     turn: Turn,
 ) {
     let mut filled_once = false;
@@ -377,7 +404,7 @@ async fn cached(
         let cached = hub.cache.borrow_mut().track(&track);
         let (covered, filling, too_big) = {
             let cached = cached.borrow();
-            let covered = cached.covers(range.0, range.1);
+            let covered = cached.covers(range);
             (covered, cached.filling.clone(), cached.too_big)
         };
         if covered {
@@ -410,94 +437,136 @@ async fn cached(
     }
 }
 
-/// What a fill brought: End Of Track, the exclusive end, the track's
-/// properties, the objects and their bytes.
-type Filled = (
-    bool,
-    Location,
-    Vec<KeyValue>,
-    Vec<(Location, Stored)>,
-    usize,
-);
+/// What a fill brought.
+struct Filled {
+    /// Up to where: the end asked for, or the largest object there was.
+    end: Location,
+    end_of_track: Option<Location>,
+    properties: Vec<KeyValue>,
+    objects: Vec<(Location, Stored)>,
+}
+
+/// Why a fill keeps nothing.
+enum NotFilled {
+    /// Larger than the whole cache.
+    TooBig,
+    /// No answer, or one cut short or with objects missing that may exist.
+    Broken,
+}
 
 /// Fetches a range from upstream into the cache. The objects are kept only
 /// once the whole answer came.
 async fn fill(
     hub: Rc<Hub>,
     track: TrackName,
-    range: (Location, Location),
+    range: Range,
     source: Session,
     tell: watch::Sender<bool>,
 ) {
     let max = usize::try_from(hub.limits.cache_bytes).unwrap_or(usize::MAX);
-    // `Err(true)`: larger than the whole cache.
-    let fetched: Result<Result<Filled, bool>, _> = tokio::time::timeout(FILL_MAX, async {
-        let mut upstream = source
-            .fetch(standalone(&track, range), Parameters::default())
-            .await
-            .map_err(|_| false)?;
-        let mut objects = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(item) = upstream.next().await.map_err(|_| false)? {
-            let FetchItem::Object(object) = item else {
-                continue;
-            };
-            bytes += object.payload.len() + object.properties.map_or(0, <[u8]>::len);
-            if bytes > max {
-                return Err(true);
-            }
-            let at = Location {
-                group: object.group,
-                object: object.object,
-            };
-            objects.push((
-                at,
-                Stored {
-                    subgroup: object.subgroup,
-                    priority: object.priority,
-                    properties: object.properties.map(Bytes::copy_from_slice),
-                    payload: Bytes::copy_from_slice(object.payload),
-                },
-            ));
-        }
-        let end = exclusive(upstream.end);
-        Ok((
-            upstream.end_of_track,
-            end,
-            upstream.properties.clone(),
-            objects,
-            bytes,
-        ))
-    })
-    .await;
+    let fetched = tokio::time::timeout(FILL_MAX, fetch_all(&source, &track, range, max)).await;
     let mut cache = hub.cache.borrow_mut();
     let cached = cache.track(&track);
     let mut added = 0;
+    let mut replaced = 0;
     {
         let mut cached = cached.borrow_mut();
         cached.filling = None;
         match fetched {
-            Ok(Ok((end_of_track, end, properties, objects, bytes))) => {
-                for (at, stored) in objects {
-                    cached.objects.insert(at, stored);
+            Ok(Ok(filled)) => {
+                for (at, stored) in filled.objects {
+                    added += stored.bytes();
+                    // Some of it may have been here from another range.
+                    if let Some(old) = cached.objects.insert(at, stored) {
+                        replaced += old.bytes();
+                    }
                 }
-                if end_of_track {
-                    cached.end_of_track = Some(end);
+                if filled.end_of_track.is_some() {
+                    cached.end_of_track = filled.end_of_track;
                 }
-                cached.cover(range.0, end.min(range.1).max(range.0));
-                cached.properties = properties;
-                cached.bytes += bytes;
-                added = bytes;
+                cached.cover((range.0, filled.end));
+                cached.properties = filled.properties;
+                cached.bytes = cached.bytes + added - replaced;
             }
-            Ok(Err(true)) => cached.too_big = true,
-            Ok(Err(false)) | Err(_) => {}
+            Ok(Err(NotFilled::TooBig)) => cached.too_big = true,
+            Ok(Err(NotFilled::Broken)) | Err(_) => {}
         }
     }
-    cache.bytes += added;
+    cache.bytes = cache.bytes + added - replaced;
     cache.evict(max, &track);
     hub.fetch_cache_bytes.set(cache.bytes as u64);
     drop(cache);
     let _ = tell.send(true);
+}
+
+/// Fetches a range of a track, all of it or nothing, if it is no larger
+/// than `max` bytes.
+async fn fetch_all(
+    source: &Session,
+    track: &TrackName,
+    range: Range,
+    max: usize,
+) -> Result<Filled, NotFilled> {
+    let broken = |_: Error| NotFilled::Broken;
+    let mut upstream = source
+        .fetch(track.0.clone(), track.1.clone(), asking(range))
+        .await
+        .map_err(broken)?;
+    if not_understood(&upstream.properties).is_some() {
+        return Err(NotFilled::Broken);
+    }
+    let mut objects: Vec<(Location, Stored)> = Vec::new();
+    let mut end_of_track = None;
+    let mut last = range.0;
+    let mut bytes = 0usize;
+    while let Some(item) = upstream.next().await.map_err(broken)? {
+        match item {
+            FetchItem::Object(object) => {
+                last = Location {
+                    group: object.group,
+                    object: object.object,
+                };
+                let stored = Stored {
+                    subgroup: object.subgroup,
+                    priority: object.priority,
+                    properties: object.properties.map(Bytes::copy_from_slice),
+                    payload: Bytes::copy_from_slice(object.payload),
+                    ends_group: false,
+                };
+                bytes += stored.bytes();
+                if bytes > max {
+                    return Err(NotFilled::TooBig);
+                }
+                objects.push((last, stored));
+            }
+            // As a gap that is not marked.
+            FetchItem::EndOfRange {
+                group,
+                object,
+                missing: Missing::NonExistent,
+            } => last = Location { group, object },
+            FetchItem::EndOfRange { .. } => return Err(NotFilled::Broken),
+            FetchItem::EndOfGroup => {
+                if let Some((_, stored)) = objects.last_mut().filter(|(at, _)| *at == last) {
+                    stored.ends_group = true;
+                }
+            }
+            FetchItem::EndOfTrack => end_of_track = Some(last),
+        }
+    }
+    let end = match upstream.largest {
+        Some(largest) => largest.min(range.1),
+        // It had to say how far the track goes (3.2): whole as far as it
+        // went.
+        None if range.1 == LAST => last,
+        None => range.1,
+    };
+    Ok(Filled {
+        end,
+        end_of_track,
+        properties: std::mem::take(&mut upstream.properties),
+        objects,
+    })
 }
 
 /// Answers a FETCH from the cache.
@@ -505,41 +574,28 @@ async fn serve(
     hub: &Hub,
     request: Request,
     cached: &Rc<RefCell<Cached>>,
-    range: (Location, Location),
+    range: Range,
     mut turn: Turn,
 ) {
-    let (objects, end, end_of_track, properties) = {
+    let (objects, largest, properties) = {
         let cached = cached.borrow();
-        let (end, end_of_track) = match cached.end_of_track {
-            Some(track_end) if track_end <= range.1 => (track_end, true),
-            _ => (range.1, false),
-        };
-        // Nothing to send past the end of the track; checked before the
-        // range is taken, which must not run backwards.
-        let objects: Vec<(Location, Stored)> = if end <= range.0 {
-            Vec::new()
-        } else {
-            cached
-                .objects
-                .range(range.0..end)
-                .map(|(at, stored)| (*at, stored.clone()))
-                .collect()
-        };
-        (objects, end, end_of_track, cached.properties.clone())
+        let largest = cached.end_of_track.filter(|last| *last <= range.1);
+        let end = largest.unwrap_or(range.1);
+        // Nothing past the end of the track; checked before the range is
+        // taken, which must not run backwards.
+        let objects: Option<Vec<(Location, Stored)>> = (range.0 <= end).then(|| {
+            let here = cached.objects.range(range.0..=end);
+            here.map(|(at, stored)| (*at, stored.clone())).collect()
+        });
+        (objects, largest, cached.properties.clone())
     };
-    if end <= range.0 {
+    let Some(objects) = objects else {
         let invalid = refusal(request_error::INVALID_RANGE, "past the end of the track");
         let _ = request.reject(invalid).await;
         return;
-    }
+    };
     add(&hub.fetch_cache_hits, 1);
-    let answer = request.accept_fetch(
-        end_of_track,
-        on_the_wire(end),
-        Parameters::default(),
-        properties,
-    );
-    let Ok(mut writer) = answer.await else {
+    let Ok(mut writer) = request.accept_fetch(largest, properties).await else {
         return;
     };
     writer.set_patience(hub.limits.fetch_patience);
@@ -553,6 +609,16 @@ async fn serve(
             payload: &stored.payload,
         });
         if !turn.write(hub, &mut writer, &object).await {
+            return;
+        }
+    }
+    let ending = match objects.last() {
+        Some((at, _)) if largest == Some(*at) => Some(FetchItem::EndOfTrack),
+        Some((_, stored)) if stored.ends_group => Some(FetchItem::EndOfGroup),
+        _ => None,
+    };
+    if let Some(ending) = ending {
+        if !turn.write(hub, &mut writer, &ending).await {
             return;
         }
     }

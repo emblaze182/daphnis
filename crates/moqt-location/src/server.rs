@@ -22,7 +22,7 @@ use crate::records::Record;
 use crate::TRACK_NAME;
 use crate::{read_payload, Applied, Change, Directory, DirectoryStats, Found, Kind};
 use moqt::session::Role;
-use moqt::{request_error, reset, Message, ObjectContent, Parameters};
+use moqt::{request_error, reset, Message, ObjectContent};
 use moqt_quic::{implementation_option, refusal, Request, Session};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -524,7 +524,7 @@ impl LocationServer {
         let addresses = Arc::new(addresses_of(session.peer_setup(), seen));
         let relay = self.inner.directory.borrow_mut().relay_core(&name, core);
         self.inner.current.borrow_mut().insert(relay, id);
-        let subscription = match request.accept_publish(Parameters::default()).await {
+        let subscription = match request.accept_publish().await {
             Ok(subscription) => subscription,
             Err(_) => {
                 self.lost(relay, id);

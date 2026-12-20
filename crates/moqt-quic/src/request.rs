@@ -1,11 +1,11 @@
-//! Requests: one bidirectional stream each (3.3), as requester and as
+//! Requests: one bidirectional stream each (6.4.2), as requester and as
 //! responder.
 
 use crate::fetch::{self, Data, Fetch, FetchWriter};
 use crate::{code, Error, Shared, READ_CHUNK, STREAM_TIMEOUT};
-use moqt::session::{self as rules, Admission, Close, MessageBuffer, RequestKind};
+use moqt::session::{Admission, Close, MessageBuffer, RequestKind, Role, NOT_ON_THIS_REQUEST};
 use moqt::{
-    request_error, reset, session_error, FetchKind, KeyValue, Location, Message, Namespace,
+    request_error, reset, session_error, Filter, KeyValue, Location, Message, Namespace,
     Parameters, RequestError,
 };
 use quinn::{RecvStream, SendStream};
@@ -13,13 +13,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// A REQUEST_ERROR with no retry and no redirect.
+/// A REQUEST_ERROR with no retry and no details.
 pub fn refusal(error_code: u64, reason: &str) -> RequestError {
     RequestError {
         code: error_code,
         retry_interval: 0,
         reason: reason.to_string(),
-        redirect: Vec::new(),
+        details: Vec::new(),
     }
 }
 
@@ -28,8 +28,8 @@ pub fn refusal(error_code: u64, reason: &str) -> RequestError {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Next {
     Message(Message),
-    /// A message the wire crate does not decode, still in the buffer.
-    Unsupported(u64),
+    /// A request the wire crate does not decode, still in the buffer.
+    Unsupported,
     /// The peer finished its side.
     End,
     /// The peer reset its side.
@@ -37,19 +37,33 @@ pub(crate) enum Next {
 }
 
 /// One request stream. Dropping it before it finished cancels the request
-/// in both directions (3.3.2); `quinn` alone would end it cleanly instead.
+/// in both directions (6.4.2.3); `quinn` alone would end it cleanly instead.
 pub(crate) struct Stream {
     shared: Arc<Shared>,
+    /// Who may send GOAWAY for this request alone (9.2).
+    goaway: Goaway,
     send: SendStream,
     recv: RecvStream,
     buffer: MessageBuffer,
     finished: bool,
 }
 
+/// Whether the peer may send GOAWAY on a request stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goaway {
+    /// Never: it made the request.
+    Never,
+    /// We made it: once, after its answer.
+    Once,
+    /// Not yet answered, or sent already.
+    NotNow,
+}
+
 impl Stream {
-    fn new(shared: Arc<Shared>, send: SendStream, recv: RecvStream) -> Stream {
+    fn new(shared: Arc<Shared>, send: SendStream, recv: RecvStream, goaway: Goaway) -> Stream {
         Stream {
             shared,
+            goaway,
             send,
             recv,
             buffer: MessageBuffer::new(),
@@ -62,18 +76,34 @@ impl Stream {
     pub(crate) async fn next(&mut self) -> Result<Next, Error> {
         loop {
             match self.buffer.pop() {
+                Ok(Some(Message::Goaway { .. })) => match self.goaway {
+                    // It wants this request somewhere else: nothing moves
+                    // yet.
+                    Goaway::Once => {
+                        self.goaway = Goaway::NotNow;
+                        continue;
+                    }
+                    Goaway::NotNow => return Err(self.shared.close(NOT_ON_THIS_REQUEST)),
+                    Goaway::Never => {
+                        return Err(self.shared.close(Close::new(
+                            session_error::PROTOCOL_VIOLATION,
+                            "GOAWAY from the side that made the request",
+                        )))
+                    }
+                },
                 Ok(Some(message)) => return Ok(Next::Message(message)),
                 Ok(None) => {}
-                Err(moqt::Error::NotImplemented(kind)) => return Ok(Next::Unsupported(kind)),
+                Err(moqt::Error::NotImplemented(_)) => return Ok(Next::Unsupported),
                 Err(error) => return Err(self.shared.close(error.into())),
             }
             match self.recv.read_chunk(READ_CHUNK, true).await {
                 Ok(Some(chunk)) => self.buffer.push(&chunk.bytes),
                 Ok(None) if self.buffer.is_empty() => return Ok(Next::End),
                 Ok(None) => {
-                    return Err(self
-                        .shared
-                        .close(Close::violation("stream ended inside a message")))
+                    return Err(self.shared.close(Close::new(
+                        session_error::MALFORMED_MESSAGE,
+                        "stream ended inside a message",
+                    )))
                 }
                 Err(quinn::ReadError::Reset(_)) => return Ok(Next::Reset),
                 Err(_) => return Err(self.shared.lost()),
@@ -127,60 +157,65 @@ pub struct Incoming {
 impl Incoming {
     pub(crate) fn new(shared: Arc<Shared>, send: SendStream, recv: RecvStream) -> Incoming {
         Incoming {
-            stream: Stream::new(shared, send, recv),
+            stream: Stream::new(shared, send, recv, Goaway::Never),
         }
     }
 
     /// Reads the request. `None` means there is nothing to answer: the peer
     /// gave the stream up, or the request was one this code refuses by
-    /// itself (not supported, or we are going away).
+    /// itself (one it does not know, with range filters or a fill, or any
+    /// while we are going away).
     pub async fn request(mut self) -> Result<Option<Request>, Error> {
         let stream = &mut self.stream;
         let next = match tokio::time::timeout(STREAM_TIMEOUT, stream.next()).await {
             Ok(next) => next?,
             Err(_) => {
-                return Err(stream.shared.close(Close {
-                    code: session_error::CONTROL_MESSAGE_TIMEOUT,
-                    reason: "request stream without a request",
-                }))
+                return Err(stream.shared.close(Close::new(
+                    session_error::CONTROL_MESSAGE_TIMEOUT,
+                    "request stream without a request",
+                )))
             }
         };
-        let wrong_start = Close::violation("request stream starts with another message");
-        match next {
-            Next::End | Next::Reset => Ok(None),
-            Next::Unsupported(kind) if rules::is_unsupported_request(kind) => {
+        let refused = match next {
+            Next::End | Next::Reset => return Ok(None),
+            Next::Unsupported => {
                 let Some(id) = stream.buffer.skip() else {
-                    return Err(stream
-                        .shared
-                        .close(Close::violation("request without an ID")));
+                    return Err(stream.shared.close(Close::new(
+                        session_error::MALFORMED_MESSAGE,
+                        "request without an ID",
+                    )));
                 };
                 stream.admit(id)?;
-                let refused = refusal(request_error::NOT_SUPPORTED, "request not supported");
-                stream.write(&Message::RequestError(refused)).await?;
-                stream.finish();
-                Ok(None)
+                refusal(request_error::NOT_SUPPORTED, "request not supported")
             }
-            Next::Unsupported(_) => Err(stream.shared.close(wrong_start)),
             Next::Message(message) => {
-                let (Some(kind), Some(id)) = (RequestKind::of(&message), message.request_id())
+                let (Some(kind), Some((id, asked))) =
+                    (RequestKind::of(&message), message.request())
                 else {
-                    return Err(stream.shared.close(wrong_start));
+                    return Err(stream.shared.close(Close::new(
+                        session_error::UNEXPECTED_MESSAGE,
+                        "request stream starts with another message",
+                    )));
                 };
-                match stream.admit(id)? {
-                    Admission::Process => Ok(Some(Request {
+                if stream.admit(id)? == Admission::GoingAway {
+                    refusal(request_error::GOING_AWAY, "going away")
+                } else if asked.range_filters {
+                    // We allow none in SETUP (9.1.6).
+                    refusal(request_error::INVALID_FILTER, "no range filters here")
+                } else if asked.fill.is_some() {
+                    refusal(request_error::NOT_SUPPORTED, "fill not supported")
+                } else {
+                    return Ok(Some(Request {
                         message,
                         kind,
                         stream: self.stream,
-                    })),
-                    Admission::GoingAway => {
-                        let refused = refusal(request_error::GOING_AWAY, "going away");
-                        stream.write(&Message::RequestError(refused)).await?;
-                        stream.finish();
-                        Ok(None)
-                    }
+                    }));
                 }
             }
-        }
+        };
+        stream.write(&Message::RequestError(refused)).await?;
+        stream.finish();
+        Ok(None)
     }
 }
 
@@ -201,7 +236,7 @@ impl Request {
 
     /// Waits until the requester gives the request up before it is
     /// answered, or the session is over. For a request that is held for a
-    /// while, such as a SUBSCRIBE waiting for a publisher (10.2.6).
+    /// while, such as a SUBSCRIBE waiting for a publisher (9.19.6).
     pub async fn cancelled(&mut self) {
         let stopped = self.stream.send.stopped();
         let next = tokio::select! {
@@ -216,10 +251,11 @@ impl Request {
             }
             Ok(Next::Reset) | Err(_) => {}
             // Nothing may follow a request that has no answer yet.
-            Ok(Next::Message(_) | Next::Unsupported(_)) => {
-                self.stream
-                    .shared
-                    .close(Close::violation("message before the request was answered"));
+            Ok(Next::Message(_) | Next::Unsupported) => {
+                self.stream.shared.close(Close::new(
+                    session_error::UNEXPECTED_MESSAGE,
+                    "message before the request was answered",
+                ));
             }
         }
     }
@@ -227,15 +263,17 @@ impl Request {
     /// Accepts the request: `response` is SUBSCRIBE_OK for a SUBSCRIBE and
     /// REQUEST_OK for the others. A PUBLISH is accepted with
     /// [`Request::accept_publish`] instead.
-    pub async fn accept(mut self, response: Message) -> Result<Responder, Error> {
+    pub async fn accept(mut self, mut response: Message) -> Result<Responder, Error> {
+        let role = self.stream.shared.state().role();
         let fits = !matches!(response, Message::RequestError(_))
             && self.kind != RequestKind::Publish
             && self.kind != RequestKind::Fetch
-            && self.kind.check_first_response(&response).is_ok();
+            && self.kind.check_first_response(&response, role).is_ok();
         if !fits {
-            return Err(Error::Wire(moqt::Error::Protocol(
-                "wrong response for this request",
-            )));
+            return Err(misuse("wrong response for this request"));
+        }
+        if let Message::SubscribeOk { properties, .. } = &mut response {
+            self.trim(properties);
         }
         self.stream.write(&response).await?;
         Ok(Responder {
@@ -244,9 +282,19 @@ impl Request {
         })
     }
 
-    /// Accepts a PUBLISH with PUBLISH_OK (5.1): we are now subscribed to
-    /// the track, under the alias the publisher chose.
-    pub async fn accept_publish(self, parameters: Parameters) -> Result<Subscription, Error> {
+    /// Leaves the track's properties out for a requester that does not
+    /// want them (9.19.22).
+    fn trim(&self, properties: &mut Vec<KeyValue>) {
+        let asked = self.message.request();
+        if asked.is_some_and(|(_, asked)| asked.include_properties == Some(false)) {
+            properties.clear();
+        }
+    }
+
+    /// Accepts a PUBLISH with PUBLISH_OK (3.1): we are now subscribed to
+    /// the track, under the alias the publisher chose. A publisher that
+    /// paused it is told to go on (3.1.1).
+    pub async fn accept_publish(self) -> Result<Subscription, Error> {
         let Message::Publish {
             track_alias,
             parameters: offered,
@@ -254,50 +302,64 @@ impl Request {
             ..
         } = self.message
         else {
-            return Err(Error::Wire(moqt::Error::Protocol("not a PUBLISH")));
+            return Err(misuse("not a PUBLISH"));
         };
         let added = self.stream.shared.state().alias_add(track_alias);
         if let Err(close) = added {
             return Err(self.stream.shared.close(close));
         }
         // From here on the alias is released when the subscription drops.
+        let paused = offered.paused == Some(true);
         let mut subscription = Subscription {
             track_alias,
             parameters: offered,
             properties,
             stream: self.stream,
+            resuming: false,
         };
         let accepted = Message::RequestOk {
-            parameters,
+            parameters: Parameters::default(),
             properties: Vec::new(),
         };
         subscription.stream.write(&accepted).await?;
+        if paused {
+            let request_id = subscription.stream.shared.state().next_request_id();
+            let resume = Message::RequestUpdate {
+                request_id,
+                parameters: Parameters {
+                    paused: Some(false),
+                    ..Parameters::default()
+                },
+            };
+            subscription.stream.write(&resume).await?;
+            subscription.resuming = true;
+        }
         Ok(subscription)
     }
 
-    /// Accepts a FETCH with FETCH_OK (10.13) and opens its data stream, on
-    /// which the objects follow. `end` is where the answer ends, as FETCH_OK
-    /// says it: the last object plus one, or object 0 for the whole group.
+    /// Accepts a FETCH with FETCH_OK (3.2) and opens its data stream, on
+    /// which the objects follow. `largest` is the track's largest object
+    /// when it is in the range asked for: the answer ends there.
     pub async fn accept_fetch(
         mut self,
-        end_of_track: bool,
-        end: Location,
-        parameters: Parameters,
-        properties: Vec<KeyValue>,
+        largest: Option<Location>,
+        mut properties: Vec<KeyValue>,
     ) -> Result<FetchWriter, Error> {
+        self.trim(&mut properties);
         let Message::Fetch {
             request_id,
             parameters: asked,
             ..
         } = &self.message
         else {
-            return Err(Error::Wire(moqt::Error::Protocol("not a FETCH")));
+            return Err(misuse("not a FETCH"));
         };
         let (request_id, descending) = (*request_id, fetch::descending(asked));
-        let accepted = Message::FetchOk {
-            end_of_track,
-            end,
-            parameters,
+        let accepted = Message::RequestOk {
+            parameters: Parameters {
+                largest_object: largest,
+                ..Parameters::default()
+            },
             properties,
         };
         self.stream.write(&accepted).await?;
@@ -305,8 +367,14 @@ impl Request {
         FetchWriter::open(&shared, request_id, descending, self.stream).await
     }
 
-    /// Refuses the request with REQUEST_ERROR and ends the stream (3.3.2).
-    pub async fn reject(mut self, error: RequestError) -> Result<(), Error> {
+    /// Refuses the request with REQUEST_ERROR and ends the stream
+    /// (6.4.2.3). A server may not be sent to another URI (9.4.2.1), so one
+    /// passed on from elsewhere becomes DOES_NOT_EXIST.
+    pub async fn reject(mut self, mut error: RequestError) -> Result<(), Error> {
+        let elsewhere = matches!(error.redirect(), Ok(Some(to)) if !to.uri.is_empty());
+        if elsewhere && self.stream.shared.state().role() == Role::Client {
+            error = refusal(request_error::DOES_NOT_EXIST, "to be asked elsewhere");
+        }
         self.stream.write(&Message::RequestError(error)).await?;
         self.stream.finish();
         Ok(())
@@ -320,7 +388,7 @@ pub enum RequestEnd {
     Cancelled,
     /// The requester sent REQUEST_UPDATE, which was refused. The request
     /// must now be ended: PUBLISH_DONE with UPDATE_FAILED for a
-    /// subscription, closing the stream for the others (10.9.1).
+    /// subscription, closing the stream for the others (9.5.1).
     UpdateRefused,
 }
 
@@ -333,12 +401,11 @@ pub struct Responder {
 
 impl Responder {
     /// Sends a later message on the request: NAMESPACE or NAMESPACE_DONE on
-    /// a SUBSCRIBE_NAMESPACE, PUBLISH_BLOCKED on a SUBSCRIBE_TRACKS.
+    /// a SUBSCRIBE_NAMESPACE, PUBLISH_SKIPPED on a SUBSCRIBE_TRACKS,
+    /// PUBLISH_STATE_NOTIFY on a SUBSCRIBE.
     pub async fn send(&mut self, message: &Message) -> Result<(), Error> {
         if self.kind.check_later_response(message).is_err() {
-            return Err(Error::Wire(moqt::Error::Protocol(
-                "message not allowed on this request",
-            )));
+            return Err(misuse("message not allowed on this request"));
         }
         self.stream.write(message).await
     }
@@ -351,42 +418,41 @@ impl Responder {
             next = self.stream.next() => next,
         };
         match next {
-            Ok(Next::Unsupported(rules::REQUEST_UPDATE)) => {
-                let admitted = match self.stream.buffer.skip() {
-                    Some(id) => self.stream.admit(id).is_ok(),
-                    None => false,
-                };
-                if !admitted {
+            Ok(Next::Message(Message::RequestUpdate { request_id, .. })) => {
+                if self.stream.admit(request_id).is_err() {
                     return RequestEnd::Cancelled;
                 }
                 let refused = refusal(request_error::NOT_SUPPORTED, "update not supported");
                 let _ = self.stream.write(&Message::RequestError(refused)).await;
                 RequestEnd::UpdateRefused
             }
-            // A subscriber that only finishes its side has nothing more to
-            // ask; it cancels with STOP_SENDING (5.1). A namespace or
-            // tracks subscription is cancelled by finishing too (6.1).
-            Ok(Next::End)
-                if !matches!(
-                    self.kind,
-                    RequestKind::SubscribeNamespace | RequestKind::SubscribeTracks
-                ) =>
-            {
+            // A requester that only finishes its side has nothing more to
+            // ask; it cancels with STOP_SENDING (6.4.2.2).
+            Ok(Next::End) => {
                 let _ = self.stream.send.stopped().await;
                 RequestEnd::Cancelled
             }
-            Ok(Next::End | Next::Reset) | Err(_) => RequestEnd::Cancelled,
-            Ok(Next::Message(_) | Next::Unsupported(_)) => {
-                self.stream
-                    .shared
-                    .close(Close::violation("message not allowed on this request"));
+            Ok(Next::Reset) | Err(_) => RequestEnd::Cancelled,
+            Ok(Next::Message(message)) => {
+                let close = match (self.kind, message) {
+                    (RequestKind::Subscribe, Message::PublishStateNotify { .. }) => Close::new(
+                        session_error::ROLE_VIOLATION,
+                        "PUBLISH_STATE_NOTIFY to the publisher",
+                    ),
+                    _ => NOT_ON_THIS_REQUEST,
+                };
+                self.stream.shared.close(close);
+                RequestEnd::Cancelled
+            }
+            Ok(Next::Unsupported) => {
+                self.stream.shared.close(NOT_ON_THIS_REQUEST);
                 RequestEnd::Cancelled
             }
         }
     }
 
     /// Ends a subscription from the publisher's side: PUBLISH_DONE, then
-    /// the stream is finished (10.11). `stream_count` is the number of
+    /// the stream is finished (9.9). `stream_count` is the number of
     /// subgroup streams opened for it.
     pub async fn done(mut self, status: u64, stream_count: u64, reason: &str) -> Result<(), Error> {
         let done = Message::PublishDone {
@@ -405,6 +471,11 @@ impl Responder {
     }
 }
 
+/// Something asked of this code that the draft does not allow.
+fn misuse(why: &'static str) -> Error {
+    Error::Wire(moqt::Error::Protocol(session_error::INTERNAL_ERROR, why))
+}
+
 /// Opens a request stream, sends the request and reads its first response.
 async fn request(
     shared: &Arc<Shared>,
@@ -415,7 +486,7 @@ async fn request(
         .open_bi()
         .await
         .map_err(|_| shared.lost())?;
-    let mut stream = Stream::new(shared.clone(), send, recv);
+    let mut stream = Stream::new(shared.clone(), send, recv, Goaway::NotNow);
     // A request that cannot be written must not use up a Request ID, or the
     // peer would see a gap.
     let (kind, bytes) = {
@@ -427,36 +498,37 @@ async fn request(
         (RequestKind::of(&message), bytes)
     };
     let Some(kind) = kind else {
-        return Err(Error::Wire(moqt::Error::Protocol("not a request")));
+        return Err(misuse("not a request"));
     };
     stream.write_bytes(&bytes).await?;
     match stream.next().await? {
         Next::Message(response) => {
-            if let Err(close) = kind.check_first_response(&response) {
+            let role = shared.state().role();
+            if let Err(close) = kind.check_first_response(&response, role) {
                 return Err(shared.close(close));
             }
             if let Message::RequestError(error) = response {
                 stream.finish();
                 return Err(Error::Refused(error));
             }
+            stream.goaway = Goaway::Once;
             Ok((response, stream))
         }
-        Next::Unsupported(_) => {
-            Err(shared.close(Close::violation("wrong first response to a request")))
-        }
+        Next::Unsupported => Err(shared.close(NOT_ON_THIS_REQUEST)),
         Next::End | Next::Reset => Err(Error::Cancelled),
     }
 }
 
 pub(crate) async fn fetch(
     shared: &Arc<Shared>,
-    kind: FetchKind,
+    namespace: Namespace,
+    name: Vec<u8>,
     parameters: Parameters,
 ) -> Result<Fetch, Error> {
     let descending = fetch::descending(&parameters);
-    let start = match &kind {
-        FetchKind::Standalone { start, .. } => Some(*start),
-        _ => None,
+    let start = match parameters.location_filter {
+        Some(Filter::From(start) | Filter::ToGroup(start, _) | Filter::To(start, _)) => start,
+        _ => Location::default(),
     };
     let (data_tx, data_rx) = oneshot::channel();
     let mut asked = None;
@@ -467,7 +539,8 @@ pub(crate) async fn fetch(
         asked = Some(request_id);
         Message::Fetch {
             request_id,
-            kind,
+            namespace,
+            name,
             parameters,
         }
     })
@@ -480,35 +553,23 @@ pub(crate) async fn fetch(
             return Err(error);
         }
     };
-    let Message::FetchOk {
-        end_of_track,
-        end,
+    let Message::RequestOk {
         parameters,
         properties,
     } = response
     else {
-        shared.forget_fetch(request_id);
-        return Err(shared.close(Close::violation("wrong first response to a request")));
+        unreachable!("the first response was checked");
     };
-    let last = if end.object == 0 {
-        Location {
-            group: end.group,
-            object: u64::MAX,
-        }
-    } else {
-        Location {
-            group: end.group,
-            object: end.object - 1,
-        }
-    };
-    if start.is_some_and(|start| last < start) {
+    // Nothing that far: it had to refuse (3.2).
+    if parameters.largest_object.is_some_and(|last| last < start) {
         shared.forget_fetch(request_id);
-        return Err(shared.close(Close::violation("FETCH_OK ends before the fetch starts")));
+        return Err(shared.close(Close::new(
+            session_error::PROTOCOL_VIOLATION,
+            "FETCH_OK for a range past the largest object",
+        )));
     }
     Ok(Fetch {
-        end_of_track,
-        end,
-        parameters,
+        largest: parameters.largest_object,
         properties,
         request_id,
         descending,
@@ -518,7 +579,7 @@ pub(crate) async fn fetch(
     })
 }
 
-/// How a publisher ended a subscription (10.11).
+/// How a publisher ended a subscription (9.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Done {
     pub status: u64,
@@ -527,17 +588,29 @@ pub struct Done {
     pub reason: String,
 }
 
+/// What a publisher says on a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The largest object of the track, as the publisher knows it now
+    /// (9.10).
+    Largest(Location),
+    /// The subscription is over.
+    Done(Done),
+}
+
 /// A subscription we hold as subscriber, made by our SUBSCRIBE or by the
 /// publisher's PUBLISH. Dropping it cancels it.
 pub struct Subscription {
     /// The alias the publisher's datagrams and subgroup streams carry for
-    /// this track (11.1).
+    /// this track (3.1.3).
     pub track_alias: u64,
     /// The parameters of SUBSCRIBE_OK, or of the PUBLISH.
     pub parameters: Parameters,
     /// The track's properties.
     pub properties: Vec<KeyValue>,
     stream: Stream,
+    /// The publisher was told to go on and has not answered yet.
+    resuming: bool,
 }
 
 pub(crate) async fn subscribe(
@@ -559,7 +632,7 @@ pub(crate) async fn subscribe(
         properties,
     } = response
     else {
-        return Err(shared.close(Close::violation("wrong first response to a request")));
+        unreachable!("the first response was checked");
     };
     let added = shared.state().alias_add(track_alias);
     if let Err(close) = added {
@@ -570,6 +643,7 @@ pub(crate) async fn subscribe(
         parameters,
         properties,
         stream,
+        resuming: false,
     })
 }
 
@@ -578,6 +652,16 @@ impl Subscription {
     /// `Error::Cancelled` means it ended the stream without one.
     pub async fn done(&mut self) -> Result<Done, Error> {
         loop {
+            if let Event::Done(done) = self.next().await? {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// The next thing the publisher says. Nothing comes after
+    /// [`Event::Done`], or an error as for [`Subscription::done`].
+    pub async fn next(&mut self) -> Result<Event, Error> {
+        loop {
             match self.stream.next().await? {
                 Next::Message(Message::PublishDone {
                     status,
@@ -585,21 +669,33 @@ impl Subscription {
                     reason,
                 }) => {
                     self.stream.finish();
-                    return Ok(Done {
+                    return Ok(Event::Done(Done {
                         status,
                         stream_count,
                         reason,
-                    });
+                    }));
                 }
-                // A GOAWAY for this request alone: nothing moves yet.
-                Next::Message(Message::Goaway {
-                    request_id: None, ..
-                }) => {}
-                Next::Message(_) | Next::Unsupported(_) => {
-                    return Err(self
-                        .stream
-                        .shared
-                        .close(Close::violation("message not allowed on this request")))
+                // Whether it is paused and what it is filtered by we know:
+                // only we change that.
+                Next::Message(Message::PublishStateNotify { parameters }) => {
+                    if let Some(largest) = parameters.largest_object {
+                        return Ok(Event::Largest(largest));
+                    }
+                }
+                // Of its own PUBLISH (9.5); one it did not make is not
+                // changed by the publisher.
+                Next::Message(Message::RequestUpdate { request_id, .. })
+                    if self.stream.goaway == Goaway::Never =>
+                {
+                    self.stream.admit(request_id)?;
+                    let refused = refusal(request_error::NOT_SUPPORTED, "update not supported");
+                    self.stream.write(&Message::RequestError(refused)).await?;
+                }
+                // Refused, it ends the subscription next (9.5.1).
+                Next::Message(Message::RequestOk { .. } | Message::RequestError(_))
+                    if std::mem::take(&mut self.resuming) => {}
+                Next::Message(_) | Next::Unsupported => {
+                    return Err(self.stream.shared.close(NOT_ON_THIS_REQUEST))
                 }
                 Next::End | Next::Reset => return Err(Error::Cancelled),
             }
@@ -613,11 +709,9 @@ impl Drop for Subscription {
     }
 }
 
-/// A subscription we started as publisher, with PUBLISH (10.10). Dropping
+/// A subscription we started as publisher, with PUBLISH (9.8). Dropping
 /// it resets the stream; end it with [`Publication::done`].
 pub struct Publication {
-    /// The parameters of PUBLISH_OK.
-    pub parameters: Parameters,
     responder: Responder,
 }
 
@@ -629,7 +723,7 @@ pub(crate) async fn publish(
     parameters: Parameters,
     properties: Vec<KeyValue>,
 ) -> Result<Publication, Error> {
-    let (response, stream) = request(shared, |request_id| Message::Publish {
+    let (_, stream) = request(shared, |request_id| Message::Publish {
         request_id,
         namespace,
         name,
@@ -638,13 +732,9 @@ pub(crate) async fn publish(
         properties,
     })
     .await?;
-    let Message::RequestOk { parameters, .. } = response else {
-        return Err(shared.close(Close::violation("wrong first response to a request")));
-    };
     // From here on we are the publisher of a subscription, as after
     // answering a SUBSCRIBE.
     Ok(Publication {
-        parameters,
         responder: Responder {
             kind: RequestKind::Subscribe,
             stream,
@@ -653,30 +743,19 @@ pub(crate) async fn publish(
 }
 
 impl Publication {
-    /// What the subscriber asked for in its answer.
-    pub fn parameters(&self) -> &Parameters {
-        &self.parameters
-    }
-
-    /// The subscriber's Forward State: false means it wants no objects yet
-    /// (5.1).
-    pub fn forward(&self) -> bool {
-        self.parameters.forward.unwrap_or(true)
-    }
-
     /// Waits until the subscriber ends the subscription.
     pub async fn ended(&mut self) -> RequestEnd {
         self.responder.ended().await
     }
 
-    /// Ends the subscription with PUBLISH_DONE (10.11). `stream_count` is
+    /// Ends the subscription with PUBLISH_DONE (9.9). `stream_count` is
     /// the number of subgroup streams opened for it.
     pub async fn done(self, status: u64, stream_count: u64, reason: &str) -> Result<(), Error> {
         self.responder.done(status, stream_count, reason).await
     }
 }
 
-/// A SUBSCRIBE_TRACKS we hold (10.19). The tracks themselves arrive as
+/// A SUBSCRIBE_TRACKS we hold (9.17). The tracks themselves arrive as
 /// PUBLISH requests. Dropping it cancels it.
 pub struct TrackWatch {
     prefix: Namespace,
@@ -699,26 +778,18 @@ pub(crate) async fn subscribe_tracks(
 }
 
 impl TrackWatch {
-    /// The next track the publisher could not send a PUBLISH for, as
-    /// namespace and name: subscribe to it with SUBSCRIBE instead (6.1).
+    /// The next track the publisher sends no PUBLISH for, as
+    /// namespace and name: subscribe to it with SUBSCRIBE instead (3.6.3).
     /// `Error::Cancelled` means the publisher ended the request.
-    pub async fn blocked(&mut self) -> Result<(Namespace, Vec<u8>), Error> {
-        loop {
-            match self.stream.next().await? {
-                Next::Message(Message::PublishBlocked { suffix, name }) => {
-                    return Ok((Namespace::join(&self.prefix, &suffix), name));
-                }
-                Next::Message(Message::Goaway {
-                    request_id: None, ..
-                }) => {}
-                Next::Message(_) | Next::Unsupported(_) => {
-                    return Err(self
-                        .stream
-                        .shared
-                        .close(Close::violation("message not allowed on this request")))
-                }
-                Next::End | Next::Reset => return Err(Error::Cancelled),
+    pub async fn skipped(&mut self) -> Result<(Namespace, Vec<u8>), Error> {
+        match self.stream.next().await? {
+            Next::Message(Message::PublishSkipped { suffix, name }) => {
+                Ok((Namespace::join(&self.prefix, &suffix), name))
             }
+            Next::Message(_) | Next::Unsupported => {
+                Err(self.stream.shared.close(NOT_ON_THIS_REQUEST))
+            }
+            Next::End | Next::Reset => Err(Error::Cancelled),
         }
     }
 }
@@ -746,24 +817,12 @@ impl Announcement {
     /// Waits until the peer revokes its acceptance, or the session is over.
     pub async fn ended(&mut self) {
         let stopped = self.stream.send.stopped();
-        tokio::pin!(stopped);
-        loop {
-            let next = tokio::select! {
-                _ = &mut stopped => return,
-                next = self.stream.next() => next,
-            };
-            match next {
-                Ok(Next::Message(Message::Goaway {
-                    request_id: None, ..
-                })) => {}
-                Ok(Next::Message(_) | Next::Unsupported(_)) => {
-                    self.stream
-                        .shared
-                        .close(Close::violation("message not allowed on this request"));
-                    return;
-                }
-                Ok(Next::End | Next::Reset) | Err(_) => return,
-            }
+        let next = tokio::select! {
+            _ = stopped => return,
+            next = self.stream.next() => next,
+        };
+        if let Ok(Next::Message(_) | Next::Unsupported) = next {
+            self.stream.shared.close(NOT_ON_THIS_REQUEST);
         }
     }
 }
@@ -805,7 +864,7 @@ pub(crate) async fn subscribe_namespace(
 impl NamespaceWatch {
     /// The next change. `Error::Cancelled` means the publisher ended the
     /// stream: every namespace still in [`NamespaceWatch::active`] counts
-    /// as withdrawn (10.18).
+    /// as withdrawn (4.2.2).
     pub async fn next(&mut self) -> Result<NamespaceEvent, Error> {
         loop {
             match self.stream.next().await? {
@@ -818,22 +877,16 @@ impl NamespaceWatch {
                 }
                 Next::Message(Message::NamespaceDone { suffix }) => {
                     if !self.active.remove(&suffix) {
-                        return Err(self
-                            .stream
-                            .shared
-                            .close(Close::violation("NAMESPACE_DONE before its NAMESPACE")));
+                        return Err(self.stream.shared.close(Close::new(
+                            session_error::UNEXPECTED_MESSAGE,
+                            "NAMESPACE_DONE before its NAMESPACE",
+                        )));
                     }
                     let whole = Namespace::join(&self.prefix, &suffix);
                     return Ok(NamespaceEvent::Withdrawn(whole));
                 }
-                Next::Message(Message::Goaway {
-                    request_id: None, ..
-                }) => {}
-                Next::Message(_) | Next::Unsupported(_) => {
-                    return Err(self
-                        .stream
-                        .shared
-                        .close(Close::violation("message not allowed on this request")))
+                Next::Message(_) | Next::Unsupported => {
+                    return Err(self.stream.shared.close(NOT_ON_THIS_REQUEST))
                 }
                 Next::End | Next::Reset => return Err(Error::Cancelled),
             }
@@ -900,12 +953,7 @@ mod tests {
         tokio::spawn(async move {
             let incoming = serving.accept_request().await.unwrap();
             let mut request = incoming.request().await.unwrap().expect("a request");
-            let accepted = Message::FetchOk {
-                end_of_track: false,
-                end: Location {
-                    group: 10,
-                    object: 0,
-                },
+            let accepted = Message::RequestOk {
                 parameters: Parameters::default(),
                 properties: Vec::new(),
             };
@@ -916,19 +964,11 @@ mod tests {
             std::future::pending::<()>().await;
             drop(request);
         });
-        let kind = FetchKind::Standalone {
-            namespace: moqt::Namespace::new(["fw", "model-a"]),
-            name: b"2.4.1".to_vec(),
-            start: Location {
-                group: 0,
-                object: 0,
-            },
-            end: Location {
-                group: 10,
-                object: 0,
-            },
-        };
-        let mut fetch = client.fetch(kind, Parameters::default()).await.unwrap();
+        let namespace = Namespace::new(["fw", "model-a"]);
+        let mut fetch = client
+            .fetch(namespace, b"2.4.1".to_vec(), Parameters::default())
+            .await
+            .unwrap();
         answered_rx.await.unwrap();
         // Long enough for `next` to read the end of the request side.
         let closing = async {

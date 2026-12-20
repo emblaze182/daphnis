@@ -1,8 +1,8 @@
-//! Objects on subgroup streams (11.4.2): reading and writing.
+//! Objects on subgroup streams (11.3): reading and writing.
 
 use crate::{code, poll_once, Error, Shared, READ_CHUNK};
 use moqt::session::Close;
-use moqt::{reset, SubgroupHeader, SubgroupObject, SubgroupReader};
+use moqt::{reset, session_error, SubgroupHeader, SubgroupObject, SubgroupReader};
 use quinn::{RecvStream, SendStream};
 use std::sync::Arc;
 
@@ -77,9 +77,10 @@ impl SubgroupStream {
                 Ok(Some(chunk)) => self.buffer.extend_from_slice(&chunk.bytes),
                 Ok(None) if self.buffer.is_empty() => return Ok(None),
                 Ok(None) => {
-                    return Err(self
-                        .shared
-                        .close(Close::violation("stream ended inside an object")))
+                    return Err(self.shared.close(Close::new(
+                        session_error::TRUNCATED_OBJECT,
+                        "stream ended inside an object",
+                    )))
                 }
                 Err(quinn::ReadError::Reset(code)) => return Err(Error::Reset(code.into_inner())),
                 Err(_) => return Err(self.shared.lost()),
@@ -91,7 +92,7 @@ impl SubgroupStream {
         Ok(Some(Received { object, raw }))
     }
 
-    /// Tells the sender this subgroup is no longer wanted (11.4.3).
+    /// Tells the sender this subgroup is no longer wanted (11.3.2).
     pub fn stop(mut self, error_code: u32) {
         let _ = self.recv.stop(code(u64::from(error_code)));
     }
@@ -147,12 +148,12 @@ impl SubgroupWriter {
         }
     }
 
-    /// Ends the stream: every object of the subgroup was written (11.4.3).
+    /// Ends the stream: every object of the subgroup was written (11.3.2).
     pub fn finish(mut self) {
         let _ = self.send.finish();
     }
 
-    /// Gives the stream up before all objects were written (3.3.3).
+    /// Gives the stream up before all objects were written (11.3.2).
     pub fn reset(mut self, error_code: u64) {
         let _ = self.send.reset(code(error_code));
     }

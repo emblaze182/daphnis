@@ -1535,7 +1535,7 @@ async fn heard(device: &Session, name: &str, alias: u64, watcher: &Session) {
             panic!("not a PUBLISH: {:?}", request.message)
         };
         assert_eq!(*namespace, ns(name));
-        request.accept_publish(Parameters::default()).await.unwrap()
+        request.accept_publish().await.unwrap()
     };
     let (_publication, _subscription) = within(async { tokio::join!(offering, taking) }).await;
     let header = moqt::SubgroupHeader {

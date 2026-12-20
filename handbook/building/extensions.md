@@ -1,6 +1,6 @@
 # What daphnis adds to MoQT
 
-daphnis speaks `draft-ietf-moq-transport-18` (ALPN `moqt-18`) between every
+daphnis speaks `draft-ietf-moq-transport-23` (ALPN `moqt-23`) between every
 device, relay and server. Where the draft leaves room, it adds a few things of
 its own: SETUP options, one control message, one parameter, some namespaces
 and tracks, and a few protocols beside MoQT on the same port. This page lists
@@ -51,8 +51,10 @@ not from when it heard of it. A client that sends REACH breaks the protocol.
 ## TRACK_NAME (0x3F30)
 
 A parameter of our own on SUBSCRIBE_TRACKS, bytes, at most 4,096: only tracks
-of this name under the prefix. The issuer uses it to see only the
-`cert-request` tracks of every device and server below a prefix.
+of this name under the prefix. To a relay of another make it is an unknown
+parameter, which ends the session: send it only to a daphnis relay. The issuer
+uses it to see only the `cert-request` tracks of every device and server below
+a prefix.
 
 ## Namespaces and tracks
 
@@ -78,11 +80,11 @@ The same UDP port serves more than MoQT. TLS chooses by ALPN.
 
 | ALPN | Port | Who answers | What it is for |
 |---|---|---|---|
-| `moqt-18` | 17443 | relays; directors (for relays and other directors) | MoQT |
+| `moqt-23` | 17443 | relays; directors (for relays and other directors) | MoQT |
 | `nat-probe/1` | 17443 | relays | [NAT probes](probes-and-discovery.md#nat-probes): how long a device's NAT keeps a mapping |
 | `<network>-direct-1` | 17443 | directors | [Asking where to connect](director-protocol.md#asking-the-director) |
 | `<network>-enroll-1` | 17443 | the issuer's door | [First certificates and codes](certificate-protocols.md#the-door) |
-| `moqt-18` | 4460 | location servers | Location pushes from core relays; filling another location server; telling those of other regions |
+| `moqt-23` | 4460 | location servers | Location pushes from core relays; filling another location server; telling those of other regions |
 | `<network>-lookup-4` | 4461 | location servers | [Lookups](location-protocol.md#lookups) |
 | (plain UDP) | 17373 | relays with `--discovery` | [Local discovery](probes-and-discovery.md#local-discovery) |
 
@@ -141,13 +143,28 @@ that does not care leaves it random.
   the certificate.
 - TRACK_STATUS is refused with NOT_SUPPORTED. So is REQUEST_UPDATE, and the
   request it was sent on ends with it (PUBLISH_DONE UPDATE_FAILED for a
-  subscription): do not send one, ask anew.
+  subscription): do not send one, ask anew. So a subscription can start
+  paused, but not be paused or resumed later.
+- A session holds a track once. A second SUBSCRIBE for it is refused with
+  UNAVAILABLE and a time to ask again. A session may watch overlapping
+  prefixes with SUBSCRIBE_TRACKS, but a track under two of them is offered
+  for the one that was there first; the other hears its name in
+  PUBLISH_SKIPPED.
 - A track has one publisher: a second PUBLISH of it is refused with
   NOT_SUPPORTED.
 - A track with a property the relay would have to understand (0x4000 to
-  0x7FFF) is refused: it understands none.
-- FETCH is standalone and ascending only; a joining FETCH is refused.
-- A SUBSCRIBE with an AbsoluteRange filter is refused; every other filter
-  means "from now".
+  0x7FFF) is refused with UNSUPPORTED_EXTENSION, which names each: it
+  understands none.
+- FETCH is ascending only. Its FILL_TIMEOUT is not read: a relay waits up to
+  60 s for a file it does not have yet, also where 0 asks it not to wait.
+- A location filter on a SUBSCRIBE or SUBSCRIBE_TRACKS that has an end is
+  refused with NOT_SUPPORTED; every other one means "from now". Older
+  objects come by FETCH: a subscription with FILL_PARAMETERS is refused with
+  NOT_SUPPORTED.
+- Range filters (`0x25` to `0x29`) are refused with INVALID_FILTER: the relay
+  allows none in its SETUP.
+- A relay sends no PUBLISH_STATE_NOTIFY and passes none on. From one it
+  receives it takes the LARGEST_OBJECT, which it tells those who subscribe
+  later.
 - There is no MAX_REQUEST_ID: the QUIC stream limits bound how many requests
   a session holds.

@@ -17,7 +17,7 @@ devices for it.
 
 ## Connecting
 
-- ALPN `moqt-18`, the core relay's full name as the server name
+- ALPN `moqt-23`, the core relay's full name as the server name
   (`c1.core-relay.relay-net`), its own certificate as the client
   certificate.
 - A core relay's SETUP says how many cores it runs (`0x3F0C`). On a relay that
@@ -81,6 +81,11 @@ A FETCH goes to the session at its relay that announced the namespace with
 PUBLISH_NAMESPACE, or else to the relay above. A server that offers files,
 such as software images under `fw`, announces that namespace at the core
 relays and answers the FETCHes.
+
+A device asks for everything from an object on. Name the file's last object as
+LARGEST_OBJECT in the answer, and send End of Track after it: only then does a
+relay that keeps the file know that it has all of it. Without them the relay
+asks the server again for each device.
 
 ## Calls
 
