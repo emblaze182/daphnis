@@ -955,7 +955,7 @@ async fn sigterm_sends_a_call_still_running_away_when_the_drain_time_is_up() {
                 }
                 .encode(&mut out)
                 .unwrap();
-                if speaking.send_datagram(out.into()).is_err() {
+                if speaking.send_datagram(out.into(), None).is_err() {
                     return;
                 }
             }

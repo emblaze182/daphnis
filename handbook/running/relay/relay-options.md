@@ -291,16 +291,20 @@ there.
 | `--better-by MS` | `20` | With `--upstream directors`: how much shorter a relay's round-trip time must be for the relay to move there, or to have it stand by instead |
 | `--hop-sample MS` | `250` | How often each link's health is measured, in milliseconds |
 | `--hop-after N` | `3` | Samples in a row the active link must look degraded before the relay moves to a better one |
-| `--hop-hold-down SECONDS` | `30` | A link left is not taken again for this long |
+| `--hop-hold-down SECONDS` | `30` | A link left is not taken again for this long, unless the one taken instead falls silent |
 | `--standby-on-demand SECONDS` | off | For a relay where a second line costs: no standby while idle. One opens the moment a call runs or the active link degrades, and closes after this long without either |
 | `--cut-off-after SECONDS` | `5` | Tells the relays and devices below that it is cut off from the core once its path up has been broken this long and no other link reaches the core |
 | `--steady-for SECONDS` | `10` | It says it is connected again once its path has been good this long |
 
 The first link up carries everything; the others stand by, kept alive
 every second. A link that closes is replaced by a standby at once; one
-that goes silent within about 2 seconds, and voice sent meanwhile is
-lost. A move to a better link is made before the old one is left, so no
-call is cut. A link that is down is tried again after a random delay that
+that goes silent within about 2 seconds, if the standby goes on being
+heard, and voice sent meanwhile is lost. If they fall silent together,
+it is the line they share, and nothing moves: the calls go on when it is
+back. A move to a better link is made before the old one is left, so no
+call is cut. Where every link loses packets the relay tries another
+once, then after 30 s, and each time after twice as long, up to 5
+minutes. A link that is down is tried again after a random delay that
 doubles, up to 2 seconds.
 
 ### Links from the directors

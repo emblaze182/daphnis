@@ -272,12 +272,17 @@ s at most.
 
 **What happens.** A relay below can hold links to two relays above. It measures
 both all the time and moves to the better one before the one it is on fails,
-make before break. With `--standby-on-demand`, for a relay on a mobile line, it
-keeps no second link while idle, and opens one the moment a call starts. A relay
-below whose relay above has lost the core is told so, and moves.
+make before break. Links that fall silent together are the site's own line: then
+nothing moves, however often it breaks. With `--standby-on-demand`, for a relay
+on a mobile line, it keeps no second link while idle, and opens one the moment a
+call starts. A relay below whose relay above has lost the core is told so, and
+moves.
 
 **Shown by.** `a_degraded_link_hops_make_before_break_and_calls_lose_nothing`,
 `a_closed_active_link_fails_over_to_the_standby_at_once`,
+`a_line_that_breaks_again_and_again_moves_nothing_and_brings_no_old_voice`,
+`a_relay_below_whose_line_breaks_keeps_its_links`,
+`a_relay_below_keeps_its_standby_through_silence_and_after_a_move`,
 `a_mobile_relay_keeps_no_standby_while_idle_and_opens_one_for_a_call`,
 `a_relay_below_a_cut_off_concentrator_finds_its_way_and_its_devices_hear_nothing`.
 Measured: a hop with 500 voice tracks lost and doubled nothing; failing over to

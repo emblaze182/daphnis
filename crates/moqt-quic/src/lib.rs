@@ -31,7 +31,7 @@ pub mod panics;
 pub mod probe;
 mod receive_buffer;
 mod request;
-mod say;
+pub mod say;
 pub mod shared_port;
 pub mod stateless_reset;
 mod stream;
@@ -434,14 +434,21 @@ impl Session {
     pub fn send_object(&self, object: &ObjectDatagram<'_>) -> Result<(), Error> {
         let mut bytes = Vec::with_capacity(32 + payload_len(object));
         object.encode(&mut bytes).map_err(Error::Wire)?;
-        self.send_datagram(Bytes::from(bytes))
+        self.send_datagram(Bytes::from(bytes), None)
     }
 
     /// Sends an object datagram that is already encoded. Never waits: a
-    /// datagram that does not fit is dropped, as the draft says (11.3).
-    pub fn send_datagram(&self, datagram: Bytes) -> Result<(), Error> {
+    /// datagram that does not fit is dropped, as the draft says (11.3), and
+    /// so is one that could not be sent until `drop_after`, as on a path
+    /// gone dark (8).
+    pub fn send_datagram(
+        &self,
+        datagram: Bytes,
+        drop_after: Option<std::time::Instant>,
+    ) -> Result<(), Error> {
         use quinn::SendDatagramError::*;
-        match self.shared().connection.send_datagram(datagram) {
+        let connection = &self.shared().connection;
+        match connection.send_datagram_until(datagram, drop_after) {
             Ok(()) => Ok(()),
             Err(TooLarge) => Err(Error::TooLarge),
             Err(ConnectionLost(error)) => Err(Error::Closed(error.to_string())),

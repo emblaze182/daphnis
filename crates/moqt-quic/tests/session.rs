@@ -425,7 +425,7 @@ async fn padding_is_dropped() {
     let mut padding = Vec::new();
     varint::put(&mut padding, PADDING_DATAGRAM);
     padding.extend_from_slice(&[0; 40]);
-    server.send_datagram(padding.into()).unwrap();
+    server.send_datagram(padding.into(), None).unwrap();
     let mut stream = server.connection().open_uni().await.unwrap();
     let mut padding = Vec::new();
     varint::put(&mut padding, PADDING_STREAM);

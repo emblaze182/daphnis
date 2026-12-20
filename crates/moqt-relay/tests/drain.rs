@@ -176,7 +176,7 @@ fn speak(session: &Session, track_alias: u64, stop: Rc<Cell<bool>>) -> JoinHandl
             }
             .encode(&mut out)
             .unwrap();
-            if session.send_datagram(out.into()).is_ok() {
+            if session.send_datagram(out.into(), None).is_ok() {
                 sent += 1;
             }
         }

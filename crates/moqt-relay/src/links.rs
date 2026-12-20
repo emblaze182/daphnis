@@ -14,8 +14,16 @@
 //! `degraded_for` samples in a row, the relay hops to a standby that looks
 //! promising, if there is one: healthy itself, and not slower than the
 //! active link by more than `promising`. No hop happens while the active
-//! link does the job, however good another looks. A link left behind is
-//! not taken again for `hold_down`, so calls never flip back and forth.
+//! link does the job, however good another looks.
+//!
+//! Nothing here flips calls back and forth. Silence alone is no reason to
+//! hop: links of one site often cross one line, and fall silent and come
+//! back together. A silent link is left only for one that goes on being
+//! heard (`Health::outlives`). A link left behind is not taken again for
+//! `hold_down`, unless the one taken instead fell silent. And a link that
+//! works, but badly, is left once; if the next one is as bad, it is the
+//! line, and each such hop waits twice as long as the one before (`Worn`).
+//!
 //! A mobile relay keeps no standby while idle (`on_demand`): it opens one
 //! when calls run over the active link or the link starts to degrade, so
 //! a hop or failover then takes one round trip, and closes it again once
@@ -72,8 +80,13 @@ pub struct HopRules {
     /// A standby looks promising when it is healthy and its round-trip
     /// time is at most this many times the active link's.
     pub promising: f64,
-    /// A link left behind is not hopped to again for this long.
+    /// A link left behind is not hopped to again for this long, unless from
+    /// one that fell silent. Also the first wait between two hops away from
+    /// links that work, but badly; each wait is twice the last, up to
+    /// `worn_wait_max`.
     pub hold_down: Duration,
+    /// The longest wait between two such hops.
+    pub worn_wait_max: Duration,
     /// After the switch, how long objects still on their way over the old
     /// link are taken, before it is closed.
     pub drain: Duration,
@@ -120,6 +133,7 @@ impl Default for HopRules {
             degraded_for: 3,
             promising: 1.2,
             hold_down: Duration::from_secs(30),
+            worn_wait_max: Duration::from_secs(300),
             drain: Duration::from_millis(200),
             settle: Duration::from_secs(2),
             retry: Duration::from_secs(1),
@@ -139,9 +153,10 @@ pub struct Sample {
     pub sent_packets: u64,
     pub lost_packets: u64,
     pub congestion_events: u64,
-    /// UDP datagrams sent and received on the link.
-    pub datagrams_sent: u64,
+    /// UDP datagrams received on the link.
     pub datagrams_received: u64,
+    /// Whether something sent on it waits to be acknowledged.
+    pub awaits_answer: bool,
 }
 
 impl Sample {
@@ -154,8 +169,8 @@ impl Sample {
             sent_packets: path.sent_packets,
             lost_packets: path.lost_packets,
             congestion_events: path.congestion_events,
-            datagrams_sent: stats.udp_tx.datagrams,
             datagrams_received: stats.udp_rx.datagrams,
+            awaits_answer: connection.awaits_answer(),
         }
     }
 }
@@ -174,29 +189,34 @@ pub(crate) struct Health {
     pub(crate) degrading: bool,
     /// Whether the link sent and has heard nothing back for too long.
     pub(crate) silent: bool,
-    /// How long the link has heard nothing, counted in samples.
+    /// How long the link has heard nothing, counted in samples; and how
+    /// long of that it waited for an answer. One that has nothing to say
+    /// hears nothing either, and is not silent.
     unheard: Duration,
-    /// Whether it sent anything since it last heard something.
-    asked: bool,
+    unanswered: Duration,
+    /// How long it has answered since it last took too long to, the same
+    /// way.
+    steady: Duration,
+    /// Whether calls ran over it when it was last heard.
+    called: bool,
 }
 
 impl Health {
     /// Takes a new sample. Returns whether the link has now degraded for
     /// long enough to hop.
     pub(crate) fn judge(&mut self, sample: Sample, rules: &HopRules) -> bool {
-        let (sent, lost, congestion, out, back) = match self.last {
+        let (sent, lost, congestion, back) = match self.last {
             Some(last) => (
                 sample.sent_packets.saturating_sub(last.sent_packets),
                 sample.lost_packets.saturating_sub(last.lost_packets),
                 sample
                     .congestion_events
                     .saturating_sub(last.congestion_events),
-                sample.datagrams_sent.saturating_sub(last.datagrams_sent),
                 sample
                     .datagrams_received
                     .saturating_sub(last.datagrams_received),
             ),
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0),
         };
         let first = self.last.is_none();
         self.last = Some(sample);
@@ -211,18 +231,55 @@ impl Health {
             && sample.rtt.saturating_sub(sample.min_rtt) > rules.rtt_margin;
         // A path that went dark shows no loss for a while: losses are
         // declared late, and the round-trip time is not measured at all.
-        if back > 0 {
-            self.unheard = Duration::ZERO;
-            self.asked = false;
-        } else if !first {
-            self.unheard += rules.sample;
-        }
-        self.asked |= out > 0;
-        self.silent = self.asked && self.unheard >= rules.silence.max(sample.rtt * 4);
+        let heard = back > 0 || first;
+        let waited = |so_far: Duration, waits: bool| match waits && !heard {
+            true => so_far + rules.sample,
+            false => Duration::ZERO,
+        };
+        self.unheard = waited(self.unheard, true);
+        self.unanswered = waited(self.unanswered, sample.awaits_answer);
+        // An answer takes a round trip, with a packet lost a few.
+        let late = self.unanswered >= sample.rtt * 4 + rules.sample * 2;
+        self.steady = match late {
+            true => Duration::ZERO,
+            false => self.steady + rules.sample,
+        };
+        let was_silent = self.silent;
+        self.silent = late && self.unheard >= rules.silence.max(sample.rtt * 4);
         self.degrading =
             slow || self.silent || self.loss > rules.loss || congestion >= rules.congestion.max(1);
-        self.streak = if self.degrading { self.streak + 1 } else { 0 };
+        // The losses a link shows when it is back are those of its silence.
+        let just_back = was_silent && !self.silent;
+        self.streak = match self.degrading && !just_back {
+            true => self.streak + 1,
+            false => 0,
+        };
         self.streak >= rules.degraded_for.max(1)
+    }
+
+    /// Whether to ask the link if it is still there, told with each sample
+    /// whether calls run over it: once, when one that carried voice goes
+    /// quiet. One that only hears its voice has said nothing that waits for
+    /// an answer, and would not be found silent.
+    pub(crate) fn asks(&mut self, in_calls: bool, rules: &HopRules) -> bool {
+        if self.unheard.is_zero() {
+            self.called = in_calls;
+        }
+        self.unheard >= rules.sample * 2 && std::mem::take(&mut self.called)
+    }
+
+    /// Whether a silence ended so short a time ago that the round-trip time
+    /// may still show it.
+    pub(crate) fn just_back(&self) -> bool {
+        self.last.is_some() && self.steady < Duration::from_secs(2)
+    }
+
+    /// Whether this link goes on while `active` is silent: heard from a
+    /// `silence` after that one was last, and not just back itself. Where
+    /// one line carries both, they fall silent together and are back
+    /// together, one a little before the other.
+    fn outlives(&self, active: &Health, rules: &HopRules) -> bool {
+        self.unheard + rules.silence <= active.unheard && self.steady >= rules.silence * 3 / 2
     }
 
     /// How long the link has heard nothing back.
@@ -234,7 +291,35 @@ impl Health {
     pub(crate) fn promising(&self, active: &Health, rules: &HopRules) -> bool {
         self.last.is_some()
             && !self.degrading
-            && (active.silent || self.rtt <= active.rtt.mul_f64(rules.promising))
+            && match active.silent {
+                true => self.outlives(active, rules),
+                false => self.rtt <= active.rtt.mul_f64(rules.promising),
+            }
+    }
+}
+
+/// The hops away from links that work, but badly: the first is made at
+/// once, and if the link hopped to turns out as bad, it is the line they
+/// share, and each next one waits twice as long.
+#[derive(Debug, Default)]
+pub(crate) struct Worn {
+    last: Option<tokio::time::Instant>,
+    /// The wait after `last`.
+    wait: Duration,
+}
+
+impl Worn {
+    /// Whether such a hop may be made now; then it counts as made.
+    pub(crate) fn may_hop(&mut self, now: tokio::time::Instant, rules: &HopRules) -> bool {
+        let since = self.last.map(|last| now.duration_since(last));
+        self.wait = match since {
+            Some(since) if since < self.wait => return false,
+            Some(since) if since < self.wait * 2 => (self.wait * 2).min(rules.worn_wait_max),
+            // The first, or the line was good for long.
+            _ => rules.hold_down,
+        };
+        self.last = Some(now);
+        true
     }
 }
 
@@ -265,11 +350,14 @@ impl HopRules {
 }
 
 /// A relay above, in [`choose`]: whether it carries everything now or
-/// stands by now, and its round-trip time, if measured.
+/// stands by now, whether it was left so short a time ago that it is not to
+/// carry everything again, and its round-trip time, if measured: a silent
+/// link has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Above {
     pub active: bool,
     pub standby: bool,
+    pub left: bool,
     pub rtt: Option<Duration>,
 }
 
@@ -288,7 +376,8 @@ pub struct Chosen {
 /// stands by, as the race ran. Else the active one is kept unless another
 /// has a round-trip time shorter by more than `better_by`, and so is the
 /// standby: relays near each other in time are not swapped, and the link
-/// a move leaves may stand by. One never measured is not taken.
+/// a move leaves may stand by. One not measured is not taken, but goes on
+/// doing what it did until one that is takes its place.
 pub fn choose(aboves: &[Above], better_by: Duration) -> Chosen {
     let measured = |at: usize| aboves[at].rtt.is_some();
     let rtt = |at: usize| aboves[at].rtt.unwrap_or(Duration::MAX);
@@ -305,20 +394,23 @@ pub fn choose(aboves: &[Above], better_by: Duration) -> Chosen {
             standby: up.next(),
         };
     };
-    let active = match best_but(&[held]) {
+    let left: Vec<usize> = (0..aboves.len())
+        .filter(|at| *at == held || aboves[*at].left)
+        .collect();
+    let active = match best_but(&left) {
         Some(best) if shorter(best, held) => best,
         _ => held,
     };
     let standing = aboves
         .iter()
         .enumerate()
-        .position(|(at, above)| above.standby && at != active && measured(at));
+        .position(|(at, above)| above.standby && at != active);
     let standby = match standing {
         Some(standing) => match best_but(&[active, standing]) {
             Some(best) if shorter(best, standing) => Some(best),
             _ => Some(standing),
         },
-        None => best_but(&[active]),
+        None => best_but(&[active]).or((active != held).then_some(held)),
     };
     Chosen {
         active: Some(active),
@@ -356,8 +448,8 @@ mod tests {
             sent_packets: sent,
             lost_packets: lost,
             congestion_events: congestion,
-            datagrams_sent: sent,
             datagrams_received: sent,
+            awaits_answer: false,
         }
     }
 
@@ -408,10 +500,8 @@ mod tests {
         let mut reading = sample(20, 20, 100, 0, 0);
         health.judge(reading, &rules);
         // Sent, nothing back: silent once a second has passed.
-        reading.datagrams_sent += 5;
-        health.judge(reading, &rules);
-        assert!(!health.silent);
-        for _ in 1..3 {
+        reading.awaits_answer = true;
+        for _ in 0..3 {
             health.judge(reading, &rules);
         }
         assert!(!health.silent, "750 ms");
@@ -421,24 +511,144 @@ mod tests {
         reading.datagrams_received += 1;
         health.judge(reading, &rules);
         assert!(!health.silent);
+        // Nothing sent, nothing back: it has nothing to say. Once it has, an
+        // answer is given its time.
+        reading.awaits_answer = false;
+        for _ in 0..40 {
+            health.judge(reading, &rules);
+        }
+        assert!(!health.silent && !health.degrading);
+        reading.awaits_answer = true;
+        for _ in 0..2 {
+            health.judge(reading, &rules);
+        }
+        assert!(!health.silent, "asked 500 ms ago");
+        health.judge(reading, &rules);
+        assert!(health.silent);
         // A long path is given four round trips.
         let mut far = Health::default();
         let mut reading = sample(400, 400, 100, 0, 0);
         far.judge(reading, &rules);
-        reading.datagrams_sent += 1;
+        reading.awaits_answer = true;
         for _ in 0..6 {
             far.judge(reading, &rules);
         }
         assert!(!far.silent, "1.5 s of 1.6 s");
-        for _ in 0..2 {
+        for _ in 0..3 {
             far.judge(reading, &rules);
         }
         assert!(far.silent);
-        // A healthy standby is promising in place of a silent link,
-        // however its round-trip time compares.
-        let mut standby = Health::default();
-        standby.judge(sample(1000, 1000, 10, 0, 0), &rules);
-        assert!(standby.promising(&far, &rules));
+    }
+
+    /// Links that speak every 250 ms and every second, over one line or two.
+    /// `heard` says whether the standby is heard from, per sample after the
+    /// active link's line broke. Whether it is taken, and after how many.
+    fn taken_after(heard: impl Fn(u32) -> bool) -> Option<u32> {
+        // It speaks every second: from then on it waits for an answer.
+        let asks = |at: u32| at >= 4;
+        let rules = HopRules::default();
+        let (mut active, mut standby) = (Health::default(), Health::default());
+        let mut reading = sample(20, 20, 100, 0, 0);
+        let mut far = sample(200, 200, 0, 0, 0);
+        for at in 0..20 {
+            reading.datagrams_received += 1;
+            far.datagrams_received += u64::from(at % 4 == 0);
+            active.judge(reading, &rules);
+            standby.judge(far, &rules);
+        }
+        reading.awaits_answer = true;
+        (1..40).find(|at| {
+            far.datagrams_received += u64::from(heard(*at));
+            far.awaits_answer = asks(*at) && !heard(*at / 4 * 4);
+            let worn = active.judge(reading, &rules);
+            standby.judge(far, &rules);
+            worn && standby.promising(&active, &rules)
+        })
+    }
+
+    #[test]
+    fn a_silent_link_is_left_for_one_that_goes_on_being_heard() {
+        // However their round-trip times compare.
+        let taken = taken_after(|at| at % 4 == 0);
+        assert!(taken.is_some_and(|at| at <= 8), "{taken:?}");
+    }
+
+    #[test]
+    fn a_link_that_carried_voice_is_asked_once_when_it_goes_quiet() {
+        let rules = HopRules::default();
+        let mut reading = sample(20, 20, 100, 0, 0);
+        for in_calls in [true, false] {
+            let mut health = Health::default();
+            let mut asked = Vec::new();
+            for at in 0..20 {
+                reading.datagrams_received += u64::from(at < 10);
+                health.judge(reading, &rules);
+                if health.asks(in_calls, &rules) {
+                    asked.push(at);
+                }
+            }
+            let once: &[i32] = if in_calls { &[11] } else { &[] };
+            assert_eq!(asked, once);
+        }
+    }
+
+    #[test]
+    fn links_that_fall_silent_together_are_not_changed() {
+        assert_eq!(taken_after(|_| false), None);
+        // The standby's last word came a little after the active one's.
+        assert_eq!(taken_after(|at| at <= 2), None);
+        // It is back first, after 5 s: the other one is given the time.
+        let taken = taken_after(|at| at >= 20);
+        assert!(taken.is_some_and(|at| at >= 25), "{taken:?}");
+    }
+
+    #[test]
+    fn a_link_is_just_back_until_it_was_heard_for_a_while() {
+        let rules = HopRules::default();
+        let mut health = Health::default();
+        let mut reading = sample(20, 20, 100, 0, 0);
+        let mut judge = |health: &mut Health, back: bool, lost: u64| {
+            reading.datagrams_received += u64::from(back);
+            reading.awaits_answer = !back;
+            reading.sent_packets += 50;
+            reading.lost_packets += lost;
+            health.judge(reading, &rules)
+        };
+        for _ in 0..12 {
+            judge(&mut health, true, 0);
+        }
+        assert!(!health.just_back());
+        for _ in 0..8 {
+            judge(&mut health, false, 0);
+        }
+        assert!(health.silent);
+        // The packets of the silence are all found lost now: no reason to
+        // hop away from a link that is back.
+        assert!(!judge(&mut health, true, 40));
+        assert!(!health.silent && health.just_back());
+        assert!(!judge(&mut health, true, 0));
+        for _ in 0..8 {
+            judge(&mut health, true, 0);
+        }
+        assert!(!health.just_back());
+    }
+
+    #[test]
+    fn hops_away_from_worn_links_wait_twice_as_long_each_time() {
+        let rules = HopRules::default();
+        let begun = tokio::time::Instant::now();
+        let mut worn = Worn::default();
+        // Every link is bad: asked each second for an hour.
+        let hops: Vec<u64> = (0..3600)
+            .filter(|at| worn.may_hop(begun + Duration::from_secs(*at), &rules))
+            .collect();
+        assert_eq!(hops[..6], [0, 30, 90, 210, 450, 750]);
+        assert_eq!(hops.len(), 4 + (3600 - 450) / 300 + 1);
+        // Good for long, then bad: at once, and the waits start anew.
+        let later = begun + Duration::from_secs(10_000);
+        assert!(worn.may_hop(later, &rules));
+        assert!(!worn.may_hop(later + Duration::from_secs(29), &rules));
+        assert!(worn.may_hop(later + Duration::from_secs(30), &rules));
     }
 
     #[test]
@@ -456,6 +666,7 @@ mod tests {
         Above {
             active: false,
             standby: false,
+            left: false,
             rtt: Some(Duration::from_millis(rtt_ms)),
         }
     }
@@ -528,6 +739,46 @@ mod tests {
         // One never measured is no standby.
         let unknown = Above { rtt: None, ..up(0) };
         assert_eq!(choose(&[active(10), unknown], BETTER_BY).standby, None);
+    }
+
+    #[test]
+    fn a_silent_link_stays_what_it_is_until_another_is_heard() {
+        let silent = |above: Above| Above { rtt: None, ..above };
+        let (one, other) = (silent(active(10)), silent(standby(10)));
+        let chosen = |active, standby| Chosen {
+            active: Some(active),
+            standby: Some(standby),
+        };
+        assert_eq!(choose(&[one, other], BETTER_BY), chosen(0, 1));
+        assert_eq!(choose(&[active(10), other], BETTER_BY), chosen(0, 1));
+        assert_eq!(
+            choose(&[active(10), other, up(90)], BETTER_BY),
+            chosen(0, 2)
+        );
+        // The one that is heard carries; the silent one may be back.
+        assert_eq!(choose(&[one, standby(90)], BETTER_BY), chosen(1, 0));
+        assert_eq!(choose(&[one, other, up(90)], BETTER_BY), chosen(2, 1));
+    }
+
+    #[test]
+    fn a_link_just_left_may_stand_by_and_not_carry() {
+        let left = |above: Above| Above {
+            left: true,
+            ..above
+        };
+        let chosen = |active, standby| Chosen {
+            active: Some(active),
+            standby: Some(standby),
+        };
+        assert_eq!(
+            choose(&[active(90), left(standby(10))], BETTER_BY),
+            chosen(0, 1)
+        );
+        assert_eq!(choose(&[active(90), left(up(10))], BETTER_BY), chosen(0, 1));
+        assert_eq!(
+            choose(&[active(90), left(up(10)), up(50)], BETTER_BY),
+            chosen(2, 1)
+        );
     }
 
     #[test]

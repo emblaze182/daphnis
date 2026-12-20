@@ -496,7 +496,7 @@ fn speak(
             }
             .encode(&mut out)
             .unwrap();
-            if session.send_datagram(out.into()).is_ok() {
+            if session.send_datagram(out.into(), None).is_ok() {
                 sent += 1;
             }
         }
@@ -1238,9 +1238,14 @@ async fn a_track_whose_publisher_lets_go_of_it_has_not_ended() {
 
         let listener = server(&pki, &c1).await;
         let held = waiting_for(&listener, "xx/acme/d1", b"out");
+        until(|| c1.relay.stats().waiting == 1).await;
+        let mut offered = Some(within(offer()).await.expect("first"));
         let mut subscription = within(held).await.unwrap().unwrap();
         for said in ["first", "second"] {
-            let publication = within(offer()).await.expect(said);
+            let publication = match offered.take() {
+                Some(publication) => publication,
+                None => within(offer()).await.expect(said),
+            };
             signal(&device, 6, 1, said.as_bytes()).await;
             assert_eq!(received(&listener).await, said.as_bytes());
             drop(publication);
@@ -1884,7 +1889,7 @@ fn speak_via(
             }
             .encode(&mut out)
             .unwrap();
-            if session.send_datagram(out.into()).is_ok() {
+            if session.send_datagram(out.into(), None).is_ok() {
                 sent += 1;
             }
         }
@@ -2855,6 +2860,151 @@ struct CallAcross {
     _kept: Vec<Box<dyn std::any::Any>>,
 }
 
+/// A device below a relay that holds a link to c2, active, and one to c1.
+/// Its voice goes by c2 to a server at c3, until the line to c2 falls
+/// silent, and with `whole` that between c3 and c2 too: no link ends, as
+/// after a few seconds each could be back. The relay below hops to c1, the
+/// location service says so, and the voice is taken from there.
+async fn voice_goes_on_when_its_device_moved(whole: bool) {
+    let pki = Pki::new();
+    let locations = location_server(&pki);
+    let (c1, c2, c3) = (
+        relay(&pki, Some(&locations), "c1"),
+        relay(&pki, None, "c2"),
+        relay(&pki, Some(&locations), "c3"),
+    );
+    let (below, across) = (path(c2.address), path(c2.address));
+    let through = |path: &Path| Named {
+        relay: c2.relay.clone(),
+        address: path.address,
+    };
+    push(&pki, &locations, &through(&across));
+    for core in [&c1, &c2, &c3] {
+        locator(&pki, &locations, core);
+    }
+    let l = relay(&pki, None, "l");
+    l.relay.hold_links(
+        vec![
+            uplink(&pki, "to-c2", &through(&below)),
+            uplink(&pki, "to-c1", &c1),
+        ],
+        hop_rules(),
+    );
+    until(|| l.relay.links().iter().all(|link| link.up)).await;
+    if !l.relay.links()[0].active {
+        assert!(l.relay.hop_to("to-c2"));
+        until(|| l.relay.stats().hops == 1).await;
+        until(|| l.relay.links().iter().all(|link| link.up)).await;
+    }
+    let hops = l.relay.stats().hops;
+    let caller = device(&pki, &l, CALLER, moqt_location::next_connect_count(0)).await;
+    let placed = |top: &str| {
+        let located = locations.server.locate(CALLER.as_bytes());
+        located.is_some_and(|located| &*located.relay == top)
+    };
+    until(|| placed("c2")).await;
+    let server = server(&pki, &c3).await;
+    let held = waiting_for(&server, CALLER, b"to-a");
+    until(|| c2.relay.stats().waiting == 1).await;
+    offer_again(&caller, publish(&caller).await, CALLER, b"to-a");
+    let _subscription = within(held).await.unwrap().unwrap();
+    let heard = listen(&server);
+    let stop = Rc::new(Cell::new(false));
+    let speaking = speak(&caller, 6, stop.clone());
+    until(|| heard.borrow().len() > 20).await;
+
+    below.cut.set(true);
+    across.cut.set(whole);
+    let cut = tokio::time::Instant::now();
+    until(|| l.relay.stats().hops == hops + 1 || active_link_is(&l, "to-c1")).await;
+    until(|| placed("c1")).await;
+    let before = heard.borrow().len();
+    // Both links' idle time is 10 s.
+    until(|| heard.borrow().len() > before + 100).await;
+    assert!(
+        cut.elapsed() < Duration::from_secs(6),
+        "the voice was back {:?} after the cut",
+        cut.elapsed()
+    );
+    stop.set(true);
+    let _ = within(speaking).await;
+    let twice = twice(&heard);
+    assert!(twice.is_empty(), "heard twice: {twice:?}");
+}
+
+/// When its track, number 6, ends, a device offers it again a second later,
+/// and each second while it is refused.
+fn offer_again(
+    device: &Session,
+    mut publication: moqt_quic::Publication,
+    namespace: &str,
+    name: &[u8],
+) {
+    let (device, namespace, name) = (device.clone(), ns(namespace), name.to_vec());
+    spawn_local(async move {
+        loop {
+            publication.ended().await;
+            publication = loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let (namespace, name) = (namespace.clone(), name.clone());
+                let asked = Parameters::default();
+                let again = device.publish(namespace, name, 6, asked, properties());
+                if let Ok(again) = again.await {
+                    break again;
+                }
+            };
+        }
+    });
+}
+
+/// Whether the link `name` carries everything.
+fn active_link_is(relay: &Named, name: &str) -> bool {
+    let links = relay.relay.links();
+    links.iter().any(|link| link.active && link.name == name)
+}
+
+#[tokio::test]
+async fn voice_goes_on_when_its_device_moved_away_from_a_link_that_fell_silent() {
+    run(voice_goes_on_when_its_device_moved(false)).await;
+}
+
+#[tokio::test]
+async fn voice_goes_on_when_its_device_moved_away_from_a_relay_that_fell_silent() {
+    run(voice_goes_on_when_its_device_moved(true)).await;
+}
+
+/// A ring taken back before it is answered, as its caller gave up while the
+/// line to the device's relay was silent, makes way for the next one at
+/// once, not when the relay's own wait for the device ends.
+#[tokio::test]
+async fn a_ring_taken_back_makes_way_for_the_next() {
+    run(async {
+        let call = call_across(false).await;
+        // Longer than the link's idle time: kept, as nothing ends here.
+        call.to_c1.cut.set(true);
+        call.to_c2.cut.set(true);
+        let ring = |alias: u64| {
+            call.server.publish(
+                ns(TARGET),
+                b"ring".to_vec(),
+                alias,
+                Parameters::default(),
+                properties(),
+            )
+        };
+        let first = tokio::time::timeout(Duration::from_millis(300), ring(20)).await;
+        assert!(first.is_err(), "unanswered, as the device is not reached");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = tokio::time::timeout(Duration::from_millis(300), ring(21)).await;
+        assert!(
+            !matches!(next, Ok(Err(_))),
+            "the next ring was refused, as the first was still held: {next:?}",
+            next = next.map(|next| next.map(|_| ()).map_err(|error| error.to_string()))
+        );
+    })
+    .await;
+}
+
 /// Takes every track offered to `session`, and keeps it.
 fn take_every_track(session: &Session) {
     let session = session.clone();
@@ -3004,27 +3154,7 @@ async fn heard_again(from: &Session, alias: u64, to: &Session, payload: &[u8]) -
 async fn a_devices_voice_to_a_peer_core_relay_comes_back_after_a_cut_between_them() {
     run(async {
         let call = call_across(false).await;
-        let (device, mut publication) = (call.device.clone(), call.device_publication);
-        spawn_local(async move {
-            loop {
-                publication.ended().await;
-                publication = loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let again = device
-                        .publish(
-                            ns(TARGET),
-                            b"out".to_vec(),
-                            6,
-                            Parameters::default(),
-                            properties(),
-                        )
-                        .await;
-                    if let Ok(again) = again {
-                        break again;
-                    }
-                };
-            }
-        });
+        offer_again(&call.device, call.device_publication, TARGET, b"out");
         cut_and_join([&call.to_c1, &call.to_c2]).await;
         let heard = heard_again(&call.device, 6, &call.server, b"up after").await;
         assert!(

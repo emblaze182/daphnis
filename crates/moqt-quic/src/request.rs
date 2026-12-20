@@ -653,6 +653,11 @@ pub(crate) async fn publish(
 }
 
 impl Publication {
+    /// What the subscriber asked for in its answer.
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
+
     /// The subscriber's Forward State: false means it wants no objects yet
     /// (5.1).
     pub fn forward(&self) -> bool {

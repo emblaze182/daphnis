@@ -337,7 +337,7 @@ async fn a_session_in_a_call_is_asked_once_the_call_is_over() {
                     }
                     .encode(&mut out)
                     .unwrap();
-                    let _ = caller.send_datagram(out.into());
+                    let _ = caller.send_datagram(out.into(), None);
                     group += 1;
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -460,7 +460,7 @@ fn speak(
             }
             .encode(&mut out)
             .unwrap();
-            if session.send_datagram(out.into()).is_ok() {
+            if session.send_datagram(out.into(), None).is_ok() {
                 sent += 1;
             }
         }
@@ -808,7 +808,7 @@ async fn call(
                 }
                 .encode(&mut out)
                 .unwrap();
-                if over.borrow().send_datagram(out.into()).is_ok() {
+                if over.borrow().send_datagram(out.into(), None).is_ok() {
                     sent += 1;
                 }
             }

@@ -133,7 +133,10 @@ that does not care leaves it random.
 ## What of the draft is not handled
 
 - Priorities are read and written but nothing is scheduled by them.
-- Delivery timeouts (`0x02`, `0x06`) are ignored.
+- Delivery timeouts (`0x02`, `0x06`) count for datagrams only: one that
+  could not be sent for the shorter of the two, as a subscriber asks or the
+  track says, is dropped, and any after 500 ms, whether somebody asked or
+  not. Objects on streams are never dropped for their age.
 - Authorization tokens are kept as bytes and not read; identity comes from
   the certificate.
 - TRACK_STATUS is refused with NOT_SUPPORTED. So is REQUEST_UPDATE, and the

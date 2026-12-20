@@ -6,7 +6,7 @@ use tracing::{debug, trace};
 
 use super::{Connection, Event};
 use crate::{
-    TransportError,
+    Instant, TransportError,
     frame::{Datagram, FrameStruct},
 };
 
@@ -26,6 +26,17 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
+        self.send_until(data, drop, None)
+    }
+
+    /// daphnis: as [`send`](Self::send), but a datagram that still waits after `drop_after`,
+    /// as on a path gone dark or a congested one, is dropped instead of sent late
+    pub fn send_until(
+        &mut self,
+        data: Bytes,
+        drop: bool,
+        drop_after: Option<Instant>,
+    ) -> Result<(), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
@@ -51,7 +62,10 @@ impl Datagrams<'_> {
             self.conn.datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
         }
-        self.conn.datagrams.outgoing.push_back(Datagram { data });
+        self.conn
+            .datagrams
+            .outgoing
+            .push_back(Datagram { data, drop_after });
         Ok(())
     }
 
@@ -197,11 +211,28 @@ impl DatagramState {
         dropped_any
     }
 
+    /// daphnis: discard the outgoing datagrams at the front that waited too long
+    ///
+    /// Called before the first is looked at and after each one taken, so the front one is
+    /// never too old. Returns whether any datagrams were dropped.
+    pub(super) fn drop_late(&mut self, now: Instant) -> bool {
+        let mut dropped_any = false;
+        while let Some(front) = self.outgoing.queue.front() {
+            if front.drop_after.is_none_or(|at| now <= at) {
+                break;
+            }
+            trace!(len = front.data.len(), "dropping late datagram");
+            self.outgoing.pop_front();
+            dropped_any = true;
+        }
+        dropped_any
+    }
+
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
     ///
     /// Returns whether a frame was written. At most `max_size` bytes will be written, including
     /// framing.
-    pub(super) fn write(&mut self, buf: &mut Vec<u8>, max_size: usize) -> bool {
+    pub(super) fn write(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize) -> bool {
         let datagram = match self.outgoing.pop_front() {
             Some(x) => x,
             None => return false,
@@ -216,6 +247,7 @@ impl DatagramState {
 
         trace!(len = datagram.data.len(), "DATAGRAM");
         datagram.encode(true, buf);
+        self.drop_late(now);
         true
     }
 
@@ -265,16 +297,46 @@ impl DatagramBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Duration;
+
+    fn datagram(len: usize) -> Datagram {
+        Datagram {
+            data: Bytes::from(vec![0; len]),
+            drop_after: None,
+        }
+    }
+
+    #[test]
+    fn late_datagrams_are_dropped_before_the_first_and_after_each() {
+        let begun = Instant::now();
+        let at = |ms| begun + Duration::from_millis(ms);
+        let until = |len, ms| Datagram {
+            drop_after: Some(at(ms)),
+            ..datagram(len)
+        };
+        let mut state = DatagramState::default();
+        for queued in [until(1, 10), until(2, 60), until(3, 10), datagram(4)] {
+            state.outgoing.push_back(queued);
+        }
+        // To the moment itself it may be sent.
+        assert!(!state.drop_late(at(10)));
+        assert!(state.drop_late(at(11)));
+        assert_eq!(state.outgoing.queue.len(), 3);
+        // The one behind the next is late too, and goes with it.
+        let mut buf = Vec::new();
+        assert!(state.write(at(11), &mut buf, 1200));
+        assert_eq!(buf.len(), 1 + 1 + 2);
+        assert_eq!(state.outgoing.queue.len(), 1);
+        assert_eq!(state.outgoing.payload_bytes, 4);
+        // One without a limit waits for ever.
+        assert!(!state.drop_late(at(1_000_000)));
+    }
 
     #[test]
     fn make_space_for_accounts_for_new_datagram() {
         let mut state = DatagramState::default();
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 7]),
-        });
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 2]),
-        });
+        state.outgoing.push_back(datagram(7));
+        state.outgoing.push_back(datagram(2));
         state.make_space_for(4, 10 + 2 * size_of::<Datagram>());
 
         assert_eq!(state.outgoing.queue.len(), 1);
@@ -285,9 +347,7 @@ mod tests {
     #[test]
     fn make_space_for_handles_overflowing_capacity_check() {
         let mut state = DatagramState::default();
-        state.outgoing.queue.push_back(Datagram {
-            data: Bytes::from_static(&[0]),
-        });
+        state.outgoing.queue.push_back(datagram(1));
         state.outgoing.payload_bytes = usize::MAX - 1;
 
         state.make_space_for(2, usize::MAX);
@@ -300,7 +360,7 @@ mod tests {
     fn make_space_for_accounts_for_empty_datagram_metadata() {
         let mut state = DatagramState::default();
         for _ in 0..2 {
-            state.outgoing.push_back(Datagram { data: Bytes::new() });
+            state.outgoing.push_back(datagram(0));
         }
         let window = 2 * size_of::<Datagram>();
 
@@ -308,7 +368,7 @@ mod tests {
         state.make_space_for(0, window);
         assert_eq!(state.outgoing.queue.len(), 1);
         assert!(state.has_send_buffer_space(0, window));
-        state.outgoing.push_back(Datagram { data: Bytes::new() });
+        state.outgoing.push_back(datagram(0));
         assert_eq!(state.outgoing.memory_used(), window);
     }
 
@@ -320,12 +380,8 @@ mod tests {
     #[test]
     fn drop_oversized_keeps_datagrams_at_limit() {
         let mut state = DatagramState::default();
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 10]),
-        });
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 11]),
-        });
+        state.outgoing.push_back(datagram(10));
+        state.outgoing.push_back(datagram(11));
 
         assert!(state.drop_oversized(10));
 

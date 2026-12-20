@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **659 saved tests** run on every change (`./run test`); 29 more are run by
+- **675 saved tests** run on every change (`./run test`); 29 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 659 run over real QUIC on
+  which needs a network of its own. Most of the 675 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.
@@ -42,14 +42,14 @@ When it stops, everything must settle: every device where all location servers
 say it is, the call's voice flowing again with no packet heard twice, no relay
 holding anything left over. A short run of 40 faults is part of every `./run
 test`. A batch of 30 short and 30 long runs (400 faults each) checks larger
-changes; the last one (2026-12-18) settled 60 of 60, each long run with 17 to
-36 renewals, 54 to 85 relay restarts and deaths, and 89 to 168 reroutes. The
-full batch before it (2026-12-02) settled 60 of 60 as well; those between were
-of 30 short and 4 to 10 long runs. The last smaller one (2026-12-19), 42 short
-and 18 long with the third location server, settled 60 of 60; of 36 short and
-6 long after that, one short run showed the fault told next. A failing run
-prints its seed, which replays the same faults in the same order
-(`CHAOS_SEED`); the timing between them still differs from run to run.
+changes; the last one (2026-12-20) settled 60 of 60, each long run with 11 to 33
+renewals, 64 to 91 relay restarts and deaths, and 84 to 211 reroutes. The full
+batches before it (2026-12-18 and 2026-12-02) settled 60 of 60 as well; those
+between were of 30 short and 4 to 10 long runs. A smaller one (2026-12-19), 42
+short and 18 long with the third location server, settled 60 of 60; of 36 short
+and 6 long after that, one short run showed the fault told next. A failing run
+prints its seed, which replays the same faults in the same order (`CHAOS_SEED`);
+the timing between them still differs from run to run.
 
 One fault it found took long to understand. **Voice heard twice:** three long
 runs in November and December 2026 ended with 2 to 8 packets of the call heard

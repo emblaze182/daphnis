@@ -222,6 +222,8 @@ pub struct Connection {
     //
     /// The number of times a PTO has been sent without receiving an ack.
     pto_count: u32,
+    /// daphnis: the longest wait between two probes, see `set_probe_every`
+    probe_every: Option<Duration>,
 
     //
     // Congestion Control
@@ -344,6 +346,7 @@ impl Connection {
             next_bundled_ack_time: None,
 
             pto_count: 0,
+            probe_every: None,
 
             app_limited: false,
             receiving_ecn: false,
@@ -476,6 +479,12 @@ impl Connection {
         let mut segment_size = usize::from(self.path.current_mtu());
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
+
+        // daphnis: what waited too long is not sent any more
+        if self.datagrams.drop_late(now) && self.datagrams.send_blocked {
+            self.datagrams.send_blocked = false;
+            self.events.push_back(Event::DatagramsUnblocked);
+        }
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
@@ -1545,7 +1554,14 @@ impl Connection {
                 )
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
+            // daphnis: the first answer after a silence may be to a packet from before or
+            // during it; that says how long the path was dark, not its round trip
+            let dark = self.probe_every.is_some()
+                && self.pto_count >= 2
+                && rtt > self.path.rtt.pto_base();
+            if !dark {
+                self.path.rtt.update(ack_delay, rtt);
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
@@ -1828,9 +1844,29 @@ impl Connection {
             .min_by_key(|&(time, _)| time)
     }
 
+    /// daphnis: with `Some`, probe a path that does not answer at least this often, or every
+    /// two round trips if that is longer, in place of waiting twice as long each time
+    ///
+    /// This departs from RFC 9002 section 6.2.1, which doubles the wait without a limit. It is
+    /// for a connection that always carries live traffic between two servers, where a path
+    /// that comes back must be found at once; a probe is two packets.
+    pub fn set_probe_every(&mut self, longest: Option<Duration>) {
+        self.probe_every = longest;
+    }
+
+    /// daphnis: whether something was sent that the peer has to acknowledge, and has not
+    pub fn awaits_answer(&self) -> bool {
+        self.path.in_flight.ack_eliciting > 0
+    }
+
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        // daphnis: never longer than `probe_every`
+        let wait = |base: Duration| match self.probe_every {
+            Some(longest) => (base * backoff).min(longest.max(self.path.rtt.min() * 2)),
+            None => base * backoff,
+        };
+        let mut duration = wait(self.path.rtt.pto_base());
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -1852,7 +1888,8 @@ impl Connection {
                     return result;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
-                duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
+                duration =
+                    wait(self.path.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto());
             }
             let last_ack_eliciting = match self.spaces[space].time_of_last_ack_eliciting_packet {
                 Some(time) => time,
@@ -3352,7 +3389,7 @@ impl Connection {
         // DATAGRAM
         let mut sent_datagrams = false;
         while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
-            match self.datagrams.write(buf, max_size) {
+            match self.datagrams.write(now, buf, max_size) {
                 true => {
                     sent_datagrams = true;
                     sent.non_retransmits = true;

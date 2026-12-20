@@ -277,6 +277,14 @@ const WATCH_BACKLOG: usize = 1024;
 /// Track properties a relay must understand to pass the track on (2.5.1).
 /// This relay understands none.
 const MANDATORY_PROPERTIES: std::ops::RangeInclusive<u64> = 0x4000..=0x7FFF;
+/// The track properties OBJECT_DELIVERY_TIMEOUT and
+/// SUBGROUP_DELIVERY_TIMEOUT (12.1, 12.2), in milliseconds.
+const TIMEOUT_PROPERTIES: [u64; 2] = [0x02, 0x06];
+/// A link to another relay that does not answer is probed at least this
+/// often, so a line that was dark carries again at once when it is back.
+/// QUIC by itself waits twice as long each time, after a break of 10 s
+/// nearly as long again (RFC 9002, 6.2.1).
+const PROBE_EVERY: Duration = Duration::from_millis(500);
 
 /// How many requests and subgroup streams one session may hold open at
 /// once, how long a SUBSCRIBE may wait for a publisher, and how many
@@ -347,6 +355,12 @@ pub struct Limits {
     /// How long a device may take nothing of a FETCH before it is reset
     /// with TOO_FAR_BEHIND.
     pub fetch_patience: Duration,
+    /// The longest an object datagram, such as 20 ms of voice, waits here
+    /// for a connection that cannot send, as on a path gone dark or full;
+    /// then it is dropped. Without a limit what waited is sent when the
+    /// path is back, seconds late, before anything new. A subscriber or a
+    /// track may ask for less (8).
+    pub datagram_wait: Duration,
     /// How long a FETCH's write may wait before it gives back its turn:
     /// past this it waits on the device or its network, which costs the
     /// relay nothing.
@@ -395,6 +409,7 @@ impl Default for Limits {
             fetch_streams: 8,
             cache_bytes: 64 << 20,
             fetch_patience: Duration::from_secs(30),
+            datagram_wait: Duration::from_millis(500),
             fetch_give_back: Duration::from_millis(10),
             expiry_margin: Duration::from_secs(600),
             wind_down: Duration::from_secs(24 * 3600),
@@ -968,6 +983,9 @@ struct Downstream {
     forward: bool,
     /// Whether it asked to wait for a publisher.
     waits: bool,
+    /// The longest a datagram may wait to be sent to it, in milliseconds:
+    /// as it asked, or as long as any may here ([`datagram_wait`]).
+    datagram_wait: u32,
     /// Subgroup streams opened for it, for PUBLISH_DONE (10.11).
     streams: Rc<Cell<u64>>,
     /// Told when it is taken off a track whose publisher went away: a
@@ -992,6 +1010,9 @@ struct Track {
     subscribers: Vec<Downstream>,
     /// Our PUBLISH requests for this track that are not answered yet.
     offers: u32,
+    /// The longest a datagram of it may wait to be sent, in milliseconds,
+    /// as its publisher says.
+    datagram_wait: u32,
     /// The session our SUBSCRIBE for this track went to, until it is
     /// answered and while it lasts; none while the track waits here or is
     /// published to us.
@@ -1708,6 +1729,7 @@ impl State {
                 largest: None,
                 subscribers: Vec::new(),
                 offers: 0,
+                datagram_wait: u32::MAX,
                 source: None,
                 wait: None,
                 incoming: None,
@@ -1852,8 +1874,6 @@ struct LinkSlot {
     above: (SocketAddr, String),
     session: Option<(u64, Session)>,
     health: Health,
-    /// When the relay last hopped away from it.
-    left: Option<tokio::time::Instant>,
     /// For a link a director's answer named, the relay above as named
     /// there: its name and core. `None` for a link given.
     named: Option<Named>,
@@ -1949,6 +1969,9 @@ struct Hub {
     /// The links the relay holds, if given several or taken from the
     /// directors.
     links: RefCell<Vec<LinkSlot>>,
+    /// When links were last left, by name: a link taken from the directors
+    /// may be let go and be held again as a new one.
+    links_left: RefCell<HashMap<String, tokio::time::Instant>>,
     /// The number of the next link held.
     next_link: Cell<u64>,
     /// The path up is broken, or there is none, and no other link offers
@@ -1979,15 +2002,15 @@ struct Hub {
     /// The core relays of this region, as each location server said last,
     /// also one that is gone.
     region: RefCell<HashMap<SocketAddr, moqt_location::CoreRelays>>,
-    /// Sessions to peer core relays, by name.
-    peers: RefCell<HashMap<String, (u64, Session)>>,
+    /// Sessions to peer core relays, by name and core.
+    peers: RefCell<HashMap<Place, (u64, Session)>>,
     /// Sessions that are peer core relays, either way: their requests are
     /// never passed on.
     peer_sessions: RefCell<HashSet<u64>>,
     /// One link to each peer is made at a time; peers are linked to
     /// side by side, so one that does not answer holds up no other. With
     /// when a peer was last tried in vain.
-    peer_connecting: RefCell<HashMap<String, Rc<tokio::sync::Mutex<Option<Instant>>>>>,
+    peer_connecting: RefCell<HashMap<Place, Rc<tokio::sync::Mutex<Option<Instant>>>>>,
     /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as asked
     /// of the relay above and the peers; and whether that asking runs.
     cover: Covered,
@@ -2574,8 +2597,12 @@ impl Relay {
     /// Lets this core relay find devices elsewhere, and repeat the
     /// watches of its sessions to the other core relays.
     pub fn set_locator(&self, locator: Locator) {
-        *self.hub.locator.borrow_mut() = Some(Rc::new(locator));
-        self.hub.repeat_to_peers();
+        let hub = &self.hub;
+        let first = hub.locator.replace(Some(Rc::new(locator))).is_none();
+        if first {
+            hub.keep(spawn_local(follow_from_silent(hub.clone())));
+        }
+        hub.repeat_to_peers();
     }
 
     /// Closes the session to the relay above, as for draining or a test of
@@ -3001,9 +3028,15 @@ impl Hub {
                 ..object
             },
         )?;
+        let now = tokio::time::Instant::now().into_std();
         for subscriber in &track.subscribers {
             if subscriber.live && subscriber.forward {
-                match subscriber.session.send_datagram(out.clone()) {
+                let wait = subscriber.datagram_wait.min(track.datagram_wait);
+                let drop_after = now + Duration::from_millis(wait.into());
+                let sent = subscriber
+                    .session
+                    .send_datagram(out.clone(), Some(drop_after));
+                match sent {
                     Ok(()) => add(&self.datagrams_out, 1),
                     Err(_) => add(&self.datagrams_dropped, 1),
                 }
@@ -3168,9 +3201,15 @@ impl Hub {
         }
     }
 
-    fn set_status(&self, track_id: u64, status: Status) {
-        if let Some(track) = self.state.borrow().tracks.get(&track_id) {
-            track.status.send_replace(status);
+    /// The track has a publisher now, with these properties.
+    fn set_published(&self, track_id: u64, properties: Vec<KeyValue>) {
+        if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&track_id) {
+            let timeouts = properties.iter().filter_map(|property| match property {
+                KeyValue::Int(kind, ms) if TIMEOUT_PROPERTIES.contains(kind) => Some(*ms),
+                _ => None,
+            });
+            track.datagram_wait = datagram_wait(Duration::MAX, timeouts);
+            track.status.send_replace(Status::Live(properties));
         }
     }
 
@@ -3423,14 +3462,13 @@ impl Hub {
             || self.peer_sessions.borrow().contains(&session_id)
     }
 
-    /// The name of the peer core relay we linked to over `session_id`, with
-    /// its core where it has several (`peer_key`).
-    fn peer_name(&self, session_id: u64) -> Option<String> {
+    /// The peer core relay we linked to over `session_id`.
+    fn peer_place(&self, session_id: u64) -> Option<Place> {
         self.peers
             .borrow()
             .iter()
             .find(|(_, (id, _))| *id == session_id)
-            .map(|(name, _)| name.clone())
+            .map(|(place, _)| place.clone())
     }
 
     /// Whether a device is at this relay or below it, by the feed.
@@ -3517,7 +3555,7 @@ impl Hub {
             drop(track);
             let rerouted = if waits {
                 state.waiting.insert(name.clone());
-                let avoid = left.and_then(|left| self.peer_name(left));
+                let avoid = left.and_then(|left| self.peer_place(left));
                 Some((name, wait, avoid, left))
             } else {
                 if let Some(track) = state.remove_track(id) {
@@ -3846,7 +3884,6 @@ impl Hub {
             above: (link.address, link.server_name.clone()),
             session: first.clone(),
             health: Health::default(),
-            left: None,
             named,
             retired: false,
             task: None,
@@ -3950,6 +3987,7 @@ impl Hub {
             return self.hopping.set(false);
         };
         self.hopping.set(true);
+        self.link_left(from.0);
         *self.upstream.borrow_mut() = Some(to.clone());
         self.upstream_changes.bump();
         let moved = self.move_from(&[from.0], |track| track.source == Some(from.0), &to);
@@ -3975,6 +4013,42 @@ impl Hub {
         add(&self.hops, 1);
         self.hopping.set(false);
         self.hop_on();
+    }
+
+    /// Takes a new sample of a link's health, and asks one that went quiet
+    /// whether it is there. Whether it degraded for long enough to hop.
+    fn judge(&self, id: u64, session: &Session, health: &mut Health, rules: &HopRules) -> bool {
+        let connection = session.connection();
+        let for_long = health.judge(Sample::of(connection), rules);
+        if health.asks(self.calls_over(id), rules) {
+            connection.ping();
+        }
+        for_long
+    }
+
+    /// Notes that the link of this session is left: it is not taken again
+    /// for the hold-down.
+    fn link_left(&self, session_id: u64) {
+        let links = self.links.borrow();
+        let of_it = |slot: &&LinkSlot| {
+            let session = slot.session.as_ref();
+            session.is_some_and(|(id, _)| *id == session_id)
+        };
+        if let Some(slot) = links.iter().find(of_it) {
+            let now = tokio::time::Instant::now();
+            let hold_down = self.hop_rules.borrow().hold_down;
+            let mut left = self.links_left.borrow_mut();
+            left.retain(|_, at| now.duration_since(*at) < hold_down);
+            left.insert(slot.name.clone(), now);
+        }
+    }
+
+    /// Whether the link of this name was left so short a time ago that it is
+    /// not taken again.
+    fn just_left(&self, name: &str) -> bool {
+        let hold_down = self.hop_rules.borrow().hold_down;
+        let left = self.links_left.borrow();
+        left.get(name).is_some_and(|at| at.elapsed() < hold_down)
     }
 
     /// After a hop: if the link hopped to was itself told GOAWAY while
@@ -4122,17 +4196,9 @@ impl Hub {
     /// before break; the link is not taken again for the hold-down.
     fn link_told_away(self: &Rc<Self>, session_id: u64) {
         let rules = self.hop_rules.borrow().clone();
+        self.link_left(session_id);
         let to = {
-            let mut links = self.links.borrow_mut();
-            for slot in links.iter_mut() {
-                if slot
-                    .session
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == session_id)
-                {
-                    slot.left = Some(tokio::time::Instant::now());
-                }
-            }
+            let links = self.links.borrow();
             let active = self.upstream.borrow().as_ref().map(|(id, _)| *id);
             if active != Some(session_id) {
                 return;
@@ -4712,7 +4778,7 @@ impl Upstream {
         let mut arrivals = Arrivals::count(&self.hub, uplink);
         drop(unanswered);
         self.hub
-            .set_status(self.id, Status::Live(subscription.properties.clone()));
+            .set_published(self.id, subscription.properties.clone());
         tokio::select! {
             done = subscription.done() => {
                 if let Ok(done) = &done {
@@ -4920,15 +4986,6 @@ fn line_allowed(limited: &Limited, relay: &[u8], change: &moqt_location::Change)
     at && what
 }
 
-/// The key of a link to a peer core relay: its name, and the core of it
-/// the link is to on a server with a relay per core.
-fn peer_key(name: &str, core: Option<u8>) -> String {
-    match core {
-        Some(core) => format!("{name}#{core}"),
-        None => name.to_string(),
-    }
-}
-
 /// How a relay's own line in a location feed starts (`relay_entry`).
 const RELAY_ENTRY: &[u8] = b"relay:";
 
@@ -4944,7 +5001,7 @@ const RELAY_ENTRY: &[u8] = b"relay:";
 /// moment; or a peer it cannot reach now. One naming `avoid`, the peer
 /// that just sent the track away, is asked again a few times, then taken:
 /// that peer sends it away again if the device is not there.
-async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: Option<String>) {
+async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: Option<Place>) {
     let Some(locator) = hub.locator.borrow().clone() else {
         return;
     };
@@ -4996,16 +5053,17 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
             .as_ref()
             .map(cores::CoreRegister::core);
         let here = core.is_none() || core == own_core;
-        let key = peer_key(&relay, core);
+        let place = (relay, core);
+        let relay = &place.0;
         if relay.is_empty() {
-        } else if own.as_ref() == Some(&relay) && here {
+        } else if own.as_ref() == Some(relay) && here {
             if hub.holds(&name.0) {
                 // Here: the track will come from below.
                 return;
             }
-        } else if avoid.as_ref() == Some(&key) && avoided < AVOID_TRIES {
+        } else if avoid.as_ref() == Some(&place) && avoided < AVOID_TRIES {
             avoided += 1;
-        } else if let Some(found) = hub.peer(&locator, &relay, core, own.clone()).await {
+        } else if let Some(found) = hub.peer(&locator, relay, core, own.clone()).await {
             break found;
         }
         tokio::time::sleep(backoff).await;
@@ -5071,7 +5129,7 @@ impl Hub {
         core: Option<u8>,
         own: Option<String>,
     ) -> Option<(u64, Session)> {
-        let key = peer_key(name, core);
+        let key: Place = (name.to_string(), core);
         let lock = self
             .peer_connecting
             .borrow_mut()
@@ -5169,6 +5227,7 @@ impl Hub {
             *in_vain = Some(Instant::now());
             return None;
         };
+        session.connection().set_probe_every(Some(PROBE_EVERY));
         let session_id = self.state.borrow_mut().next_id();
         self.peers
             .borrow_mut()
@@ -5185,6 +5244,24 @@ impl Hub {
         });
         Some((session_id, session))
     }
+}
+
+/// The longest a datagram may wait to be sent, in milliseconds: the
+/// shortest of `own` and what is asked, where 0 asks for nothing (8). For
+/// a datagram the timeouts of objects and of subgroups are the same.
+fn datagram_wait(own: Duration, asked: impl Iterator<Item = u64>) -> u32 {
+    let own = u64::try_from(own.as_millis()).unwrap_or(u64::MAX);
+    let shortest = asked.filter(|ms| *ms > 0).fold(own, u64::min);
+    u32::try_from(shortest).unwrap_or(u32::MAX)
+}
+
+/// [`datagram_wait`] for a subscriber, as its message asks.
+fn asked_wait(limits: &Limits, asked: &Parameters) -> u32 {
+    let timeouts = [
+        asked.object_delivery_timeout,
+        asked.subgroup_delivery_timeout,
+    ];
+    datagram_wait(limits.datagram_wait, timeouts.into_iter().flatten())
 }
 
 /// The first wait before a watch refused or ended at a relay elsewhere is
@@ -5780,6 +5857,9 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
     let peer = matches!(who, Who::Peer);
     let is_device = matches!(who, Who::Device(_));
     let is_relay_below = matches!(who, Who::RelayBelow { .. });
+    if peer || is_relay_below {
+        session.connection().set_probe_every(Some(PROBE_EVERY));
+    }
     if peer {
         hub.peer_sessions.borrow_mut().insert(session_id);
     }
@@ -6481,6 +6561,7 @@ async fn subscribe(
         live: false,
         forward: parameters.forward.unwrap_or(true),
         waits: !wait.is_zero(),
+        datagram_wait: asked_wait(&hub.limits, parameters),
         streams: streams.clone(),
         evicted: evicted.clone(),
     };
@@ -6740,11 +6821,7 @@ impl Hub {
         if self.own_place().as_ref() == Some(place) {
             return true;
         }
-        let peer = self
-            .peers
-            .borrow()
-            .get(&peer_key(&place.0, place.1))
-            .map(|(peer_id, _)| *peer_id);
+        let peer = self.peers.borrow().get(place).map(|(peer_id, _)| *peer_id);
         peer.is_some_and(|peer_id| self.subscribes(track_id, peer_id))
     }
 
@@ -6909,6 +6986,185 @@ async fn paused(status: &mut watch::Receiver<Status>, wait: &mut Duration) -> bo
     over
 }
 
+/// A relay that tracks come from, as [`follow_from_silent`] sees it.
+struct Source {
+    /// Where the location service places the devices reached over it.
+    place: Place,
+    /// Below this relay, not a peer.
+    below: bool,
+    /// The look at all of them that saw it last.
+    look: u64,
+    health: Health,
+    /// While it is silent: its tracks that are followed, and the tasks.
+    followed: HashSet<u64>,
+    following: tokio::task::JoinSet<()>,
+}
+
+/// At a core relay that finds devices: takes tracks away from relays that
+/// fell silent, below it or peers it linked to, if their devices are found
+/// elsewhere meanwhile.
+///
+/// A line that breaks for some seconds ends nothing, and nothing moves for
+/// that alone: the link is most often back before anything else could be
+/// set up. But a device may have left over a line of its own, or its relay
+/// by another link, and the relay it left cannot say so while it is silent;
+/// its session here would end only at its idle timeout. So the location
+/// service is asked, for each track that comes from a silent relay, and
+/// only as long as it is silent: while all is well nothing is asked.
+///
+/// A track a peer sends us after a device here needs none of this: its
+/// sender follows the device (`follow_device`), over the peer's own link.
+async fn follow_from_silent(hub: Rc<Hub>) {
+    let rules = hub.hop_rules.borrow().clone();
+    let mut sources: HashMap<u64, Source> = HashMap::new();
+    let mut ticks = tokio::time::interval(rules.sample);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    for look in 1.. {
+        ticks.tick().await;
+        let mut any_silent = false;
+        {
+            let (peers, below) = (hub.peers.borrow(), hub.relays_below.borrow());
+            let peers = peers
+                .iter()
+                .map(|(place, (id, session))| (Some(place), *id, session));
+            let below = below.iter().map(|(id, session)| (None, *id, session));
+            for (peer, id, session) in peers.chain(below) {
+                let source = sources.entry(id).or_insert_with(|| Source {
+                    place: peer
+                        .cloned()
+                        .or_else(|| hub.own_place())
+                        .unwrap_or_default(),
+                    below: peer.is_none(),
+                    look,
+                    health: Health::default(),
+                    followed: HashSet::new(),
+                    following: tokio::task::JoinSet::new(),
+                });
+                source.look = look;
+                hub.judge(id, session, &mut source.health, &rules);
+                if source.health.silent {
+                    any_silent = true;
+                } else if !source.followed.is_empty() {
+                    source.followed.clear();
+                    source.following = tokio::task::JoinSet::new();
+                }
+            }
+        }
+        // A session that ended: its tracks are looked for anew as they are.
+        sources.retain(|_, source| source.look == look);
+        if !any_silent {
+            continue;
+        }
+        // The tracks that come from each, and those asked for there.
+        let state = hub.state.borrow();
+        let come = state
+            .uplinks
+            .iter()
+            .map(|((from, _), track)| (*from, *track));
+        let mut tracks: Vec<(u64, u64)> = come
+            .filter(|(from, _)| sources.get(from).is_some_and(|from| from.health.silent))
+            .collect();
+        for (from, source) in &sources {
+            if source.health.silent {
+                let asked = state.tracks.ledger.tracks_of(*from);
+                tracks.extend(asked.into_iter().map(|track| (*from, track)));
+            }
+        }
+        for (from, track) in tracks {
+            let Some(source) = sources.get_mut(&from) else {
+                continue;
+            };
+            if !source.followed.contains(&track) && hub.may_leave(track, from, source.below) {
+                source.followed.insert(track);
+                let follow = follow_away(hub.clone(), track, from, source.place.clone());
+                source.following.spawn_local(follow);
+            }
+        }
+    }
+}
+
+/// Waits until the location service names another place than `place` for the
+/// device of a track; then `source`, silent there, counts as gone.
+async fn follow_away(hub: Rc<Hub>, id: u64, source: u64, place: Place) {
+    let Some(locator) = hub.locator.borrow().clone() else {
+        return;
+    };
+    let found = {
+        let state = hub.state.borrow();
+        state.tracks.get(&id).map(|track| {
+            let device = track.name.0.fields().join(&b'/');
+            (device, track.status.subscribe())
+        })
+    };
+    let Some((device, mut status)) = found else {
+        return;
+    };
+    let mut wait = ASK_AGAIN;
+    loop {
+        let asking = locator
+            .lookups
+            .lookup_away(&device, FOLLOW_WAIT, (&place.0, place.1));
+        let answer = tokio::select! {
+            answer = asking => answer,
+            _ = track_over(&mut status) => return,
+        };
+        if let Ok(moqt_location::lookup::Answer::Found {
+            relay,
+            core,
+            addresses,
+            ..
+        }) = answer
+        {
+            hub.reached_at(&relay, addresses);
+            let found = (relay, core);
+            // Here, it comes from below by itself.
+            if found != place && hub.own_place().as_ref() != Some(&found) {
+                return hub.source_left(id, source);
+            }
+        }
+        if paused(&mut status, &mut wait).await {
+            return;
+        }
+    }
+}
+
+impl Hub {
+    /// Whether a track comes from the session `source`, or is asked for
+    /// there, and is the device's own: one sent into a device is not where
+    /// the device is, and follows it. From a relay below, where the device
+    /// is `below`, only such tracks count.
+    fn may_leave(&self, id: u64, source: u64, below: bool) -> bool {
+        let state = self.state.borrow();
+        state.tracks.get(&id).is_some_and(|track| {
+            let from = track.uplink.map(|(from, _)| from).or(track.source);
+            from == Some(source) && track.follows.is_none() && (!below || self.holds(&track.name.0))
+        })
+    }
+
+    /// The device of a track left `source`, which is silent and cannot say
+    /// so: the track is looked for anew, and not there.
+    fn source_left(self: &Rc<Self>, id: u64, source: u64) {
+        let uplink = {
+            let mut state = self.state.borrow_mut();
+            let Some(mut track) = state.tracks.get_mut(&id) else {
+                return;
+            };
+            let from = track.uplink.map(|(from, _)| from).or(track.source);
+            if from != Some(source) {
+                return;
+            }
+            // Also if it was published to us: looked for, it is not taken
+            // from there again, as its session is still open.
+            track.source = Some(source);
+            track.uplink
+        };
+        match uplink {
+            Some(uplink) => self.source_ended(id, uplink, true),
+            None => self.source_gone(id),
+        }
+    }
+}
+
 async fn track_over(status: &mut watch::Receiver<Status>) -> Ending {
     let over = status
         .wait_for(|status| matches!(status, Status::Ended | Status::Failed(_) | Status::Gone))
@@ -6925,7 +7181,7 @@ fn going_away() -> RequestError {
 }
 
 /// A publisher's PUBLISH, for as long as the track lasts (10.10).
-async fn publish(hub: Rc<Hub>, session_id: u64, request: Request, mut guard: Guard) {
+async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard: Guard) {
     let Message::Publish {
         namespace,
         name,
@@ -7111,7 +7367,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, request: Request, mut guard: Gua
     };
     // The subscribers that waited now get their SUBSCRIBE_OK, and the
     // sessions that asked for tracks get our PUBLISH.
-    hub.set_status(track_id, Status::Live(properties.clone()));
+    hub.set_published(track_id, properties.clone());
     hub.offer(track_id, &properties, targets);
 
     // The publisher may send as soon as it has our answer, so the answer
@@ -7123,6 +7379,9 @@ async fn publish(hub: Rc<Hub>, session_id: u64, request: Request, mut guard: Gua
         }
         // Everybody left, or refused.
         _ = cancel.notified() => Err(refusal(request_error::UNINTERESTED, "nobody listens")),
+        // It took its offer back, or left: no end of the track, and the
+        // next one to offer it finds it free.
+        () = request.cancelled() => return hub.source_ended(track_id, uplink, true),
         _ = guard.lost() => {
             add(&hub.requests_revoked, 1);
             Err(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
@@ -7238,6 +7497,7 @@ async fn offer(
         live: true,
         forward: target.forward && publication.forward(),
         waits: false,
+        datagram_wait: asked_wait(&hub.limits, publication.parameters()),
         streams: streams.clone(),
         evicted: evicted.clone(),
     });
@@ -8060,14 +8320,35 @@ async fn follow(
             raced.push((link, key, opened));
         }
     }
+    let active_silent = || {
+        let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        let links = hub.links.borrow();
+        let of_active = |slot: &&LinkSlot| slot.session.as_ref().map(|(id, _)| *id) == active;
+        links
+            .iter()
+            .find(of_active)
+            .is_some_and(|slot| slot.health.silent)
+    };
+    // A line that is back brings new links up before the ones held are
+    // heard again: these are given the time, as nothing is to move for that.
+    if !raced.is_empty() {
+        let until = Instant::now() + rules.silence;
+        while active_silent() && !hub.hopping.get() && Instant::now() < until {
+            tokio::time::sleep(rules.sample).await;
+        }
+    }
     if hub.hopping.get() || hub.stopped() {
         for (_, _, (_, session)) in raced {
             session.close(session_error::NO_ERROR, "not needed");
         }
         return;
     }
-    // The links held that a director named and are up, then those raced.
     let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+    let active_silent = active_silent();
+    // The links held that a director named and are up, then those raced. One
+    // that is silent has no round-trip time to go by, and one just left is
+    // not to carry again, unless the active link is silent.
+    let just_left = |name: &str| !active_silent && hub.just_left(name);
     let mut aboves = Vec::new();
     let mut ups: Vec<u64> = Vec::new();
     let mut down_unnamed: Vec<u64> = Vec::new();
@@ -8079,10 +8360,15 @@ async fn follow(
         match &slot.session {
             Some((session_id, session)) => {
                 let carries = Some(*session_id) == active;
+                let rtt = match slot.health.just_back() {
+                    true => slot.health.min_rtt,
+                    false => session.connection().rtt(),
+                };
                 aboves.push(links::Above {
                     active: carries,
                     standby: !carries,
-                    rtt: Some(session.connection().rtt()),
+                    left: just_left(&slot.name),
+                    rtt: (!slot.health.silent).then_some(rtt),
                 });
                 ups.push(slot.id);
             }
@@ -8090,10 +8376,11 @@ async fn follow(
             None => {}
         }
     }
-    for (_, _, (_, session)) in &raced {
+    for (link, _, (_, session)) in &raced {
         aboves.push(links::Above {
             active: false,
             standby: false,
+            left: just_left(&link.name),
             rtt: Some(session.connection().rtt()),
         });
     }
@@ -8127,12 +8414,6 @@ async fn follow(
         match (session, carrying) {
             (Some(session), None) => hub.activate(session.0, &session.1),
             (Some(session), Some(carrying)) if carrying != session.0 => {
-                let now = Instant::now();
-                for slot in hub.links.borrow_mut().iter_mut() {
-                    if slot.session.as_ref().map(|(id, _)| *id) == Some(carrying) {
-                        slot.left = Some(now);
-                    }
-                }
                 hub.hopping.set(true);
                 spawn_local(hub.clone().hop(session, rules.settle));
             }
@@ -8236,6 +8517,7 @@ async fn open_link(hub: &Hub, link: &Link) -> Option<(u64, Session)> {
     let session = tokio::time::timeout(LINK_CONNECT_TIMEOUT, linking)
         .await
         .ok()??;
+    session.connection().set_probe_every(Some(PROBE_EVERY));
     let session_id = hub.state.borrow_mut().next_id();
     Some((session_id, session))
 }
@@ -8246,6 +8528,7 @@ async fn open_link(hub: &Hub, link: &Link) -> Option<(u64, Session)> {
 async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
     let mut ticks = tokio::time::interval(rules.sample);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut worn = links::Worn::default();
     loop {
         ticks.tick().await;
         let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
@@ -8257,9 +8540,9 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
             let Some((id, session)) = &slot.session else {
                 continue;
             };
-            let worn = slot.health.judge(Sample::of(session.connection()), &rules);
+            let for_long = hub.judge(*id, session, &mut slot.health, &rules);
             if Some(*id) == active {
-                degraded = worn;
+                degraded = for_long;
                 degrading = slot.health.degrading;
             }
         }
@@ -8302,8 +8585,7 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
             .set(broken_for.is_some() && route.is_none() && !hub.hopping.get());
         hub.judge_reach(broken_for, route.is_some(), now, &rules);
         if cut_above && !hub.hopping.get() {
-            if let (Some(current), Some(route)) = (current, route) {
-                links[current].left = Some(now);
+            if let Some(route) = route {
                 let to = links[route].session.clone().expect("up");
                 drop(links);
                 hub.hopping.set(true);
@@ -8330,15 +8612,14 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
         else {
             continue;
         };
+        let silent = links[current].health.silent;
         let best = links
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
                 *index != current
                     && slot.session.is_some()
-                    && slot
-                        .left
-                        .is_none_or(|left| now.duration_since(left) >= rules.hold_down)
+                    && (silent || !hub.just_left(&slot.name))
                     && slot.health.promising(&links[current].health, &rules)
                     && usable(slot)
             })
@@ -8347,7 +8628,9 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
         let Some(best) = best else {
             continue;
         };
-        links[current].left = Some(now);
+        if !silent && !worn.may_hop(now, &rules) {
+            continue;
+        }
         let to = links[best].session.clone().expect("up");
         drop(links);
         hub.hopping.set(true);
@@ -9334,6 +9617,7 @@ mod tests {
                         live,
                         forward: true,
                         waits: !live,
+                        datagram_wait: 500,
                         streams: Rc::new(Cell::new(0)),
                         evicted: Rc::new(Notify::new()),
                     });

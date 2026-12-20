@@ -8,7 +8,7 @@ use bytes::{Buf, BufMut, Bytes};
 use tinyvec::TinyVec;
 
 use crate::{
-    Dir, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, StreamId, TransportError, TransportErrorCode,
+    Dir, Instant, MAX_CID_SIZE, RESET_TOKEN_SIZE, ResetToken, StreamId, TransportError, TransportErrorCode,
     VarInt,
     coding::{self, BufExt, BufMutExt, UnexpectedEnd},
     range_set::ArrayRangeSet,
@@ -722,6 +722,7 @@ impl Iter {
                         } else {
                             self.take_remaining()
                         },
+                        drop_after: None,
                     })
                 } else {
                     return Err(IterErr::InvalidFrameId);
@@ -904,6 +905,8 @@ pub(crate) const RETIRE_CONNECTION_ID_SIZE_BOUND: usize = 9;
 pub struct Datagram {
     /// Payload
     pub data: Bytes,
+    /// daphnis: one still waiting to be sent after this is dropped
+    pub drop_after: Option<Instant>,
 }
 
 impl FrameStruct for Datagram {

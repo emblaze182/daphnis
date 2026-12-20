@@ -450,12 +450,22 @@ impl Connection {
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
+        self.send_datagram_until(data, None)
+    }
+
+    /// daphnis: as [`send_datagram()`](Self::send_datagram), but a datagram still waiting here
+    /// after `drop_after` is dropped instead of sent late
+    pub fn send_datagram_until(
+        &self,
+        data: Bytes,
+        drop_after: Option<Instant>,
+    ) -> Result<(), SendDatagramError> {
         let conn = &mut *self.0.state.lock("send_datagram");
         if let Some(ref x) = conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
         use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send(data, true) {
+        match conn.inner.datagrams().send_until(data, true, drop_after) {
             Ok(()) => {
                 conn.wake();
                 Ok(())
@@ -552,6 +562,24 @@ impl Connection {
     /// Minimum RTT seen on this path, ignoring ack delay
     pub fn min_rtt(&self) -> Duration {
         self.0.state.lock("min_rtt").inner.min_rtt()
+    }
+
+    /// daphnis: see [`proto::Connection::set_probe_every`]
+    pub fn set_probe_every(&self, longest: Option<Duration>) {
+        let conn = &mut *self.0.state.lock("set_probe_every");
+        conn.inner.set_probe_every(longest);
+    }
+
+    /// daphnis: asks the peer whether it is there, see [`proto::Connection::ping`]
+    pub fn ping(&self) {
+        let conn = &mut *self.0.state.lock("ping");
+        conn.inner.ping();
+        conn.wake();
+    }
+
+    /// daphnis: see [`proto::Connection::awaits_answer`]
+    pub fn awaits_answer(&self) -> bool {
+        self.0.state.lock("awaits_answer").inner.awaits_answer()
     }
 
     /// Returns connection statistics

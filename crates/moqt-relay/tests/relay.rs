@@ -902,7 +902,7 @@ async fn a_broken_object_closes_its_publisher_and_nobody_else() {
 
         // Datagram type 0x10 is not one the draft defines.
         publisher
-            .send_datagram(vec![0x10, 0x01, 0x00].into())
+            .send_datagram(vec![0x10, 0x01, 0x00].into(), None)
             .unwrap();
         let reason = within(publisher.closed()).await;
         assert!(reason.contains("invalid datagram type"), "{reason}");
@@ -938,7 +938,7 @@ async fn an_empty_object_that_ends_its_group_is_passed_on() {
         // END_OF_GROUP with the default priority (0x0A), alias 1, group 7,
         // object 3, and nothing after.
         publisher
-            .send_datagram(vec![0x0A, 0x01, 0x07, 0x03].into())
+            .send_datagram(vec![0x0A, 0x01, 0x07, 0x03].into(), None)
             .unwrap();
         let datagram = within(subscriber.read_datagram()).await.unwrap();
         let object = ObjectDatagram::decode(&datagram).unwrap();

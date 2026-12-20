@@ -15,7 +15,7 @@ releases by itself: each is taken by hand, with our changes carried over.
 
 Licence: MIT OR Apache-2.0 (unchanged).
 
-Two changes, one from upstream and one of our own.
+Four changes, one from upstream and three of our own.
 
 The first, in `src/frame.rs`, `Iter::try_next`: a run of PADDING bytes
 is read as one frame instead of one frame per zero byte. It is the
@@ -41,10 +41,34 @@ next; without it such a message was taken
 (`crates/moqt-quic/tests/handshake_levels.rs`). quinn's main branch still
 called `read_hs` on 18 December 2026. Find it with
 `grep -rn "daphnis:" vendor/quinn-proto`; the same mark is on two small
-things around it, `SpaceId` made public and a deprecation allowed.
+things around it, `SpaceId` made public and a deprecation allowed, and on
+the two changes below.
 
-Once a `quinn-proto` release contains both, update `quinn` and delete this
-copy and the `[patch.crates-io]` entry.
+The third gives a datagram a time after which it is not sent any more
+(`Datagrams::send_until`, `DatagramState::drop_late`). Upstream keeps what
+cannot be sent, on a path gone dark or a full one, and sends it once it can,
+oldest first: voice seconds old, before any that is new. A datagram grows by
+16 bytes while it waits.
+
+The fourth is for a connection between two relays, which carries calls and
+must be found again at once when its line is back; nothing changes for a
+connection that does not ask for it (`Connection::set_probe_every`):
+
+- a peer that does not answer is probed at least that often, or every two
+  round trips if that is longer. RFC 9002, 6.2.1, has the wait doubled each
+  time without a limit, so after a break of 10 s the path is found up to
+  10 s late. **This departs from a MUST of the RFC**, for the sake of two
+  small packets each half second on a line between two servers;
+- the first answer after such a silence is not taken for a round-trip time:
+  it may be to a packet from before the break, and tells how long that was;
+
+and `Connection::awaits_answer` says whether anything sent still waits to be
+acknowledged, which tells a silent peer from one with nothing to say.
+
+Once a `quinn-proto` release contains the first two, the last two remain:
+carry them over, or drop them if upstream has its own by then. Its own unit
+tests, with ours, are not built with the workspace, as they need crates of
+their own: run `cargo test --lib` in a copy of this folder when it changes.
 
 `moqt-quic` turns on the crate's feature `__rustls-post-quantum-test`,
 which adds the key exchange a handshake chose to its handshake data
@@ -83,6 +107,8 @@ dev-dependencies they need; they are not built with the workspace.
   `crates/moqt-quic/tests/quinn_events.rs`. A connection's driver takes
   at most 160 events at a time and then yields, as tokio's channel made
   it do through the task's budget.
+- `src/connection.rs`: `send_datagram_until`, `set_probe_every`, `ping` and
+  `awaits_answer` pass on what our `quinn-proto` offers.
 
 When quinn is updated, carry these changes over or drop them, and measure
 `crates/moqt-quic/tests/footprint.rs` before and after.

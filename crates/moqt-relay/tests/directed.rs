@@ -130,6 +130,11 @@ struct Core {
 }
 
 fn core(world: &World, name: &str, delay: Option<Duration>) -> Core {
+    core_over(world, name, delay, &Rc::new(Cell::new(false)))
+}
+
+/// `core`, reached over a path that carries nothing while `cut`.
+fn core_over(world: &World, name: &str, delay: Option<Duration>, cut: &Rc<Cell<bool>>) -> Core {
     let full = device_auth::server_name(ServerRole::CoreRelay, name);
     let leaf = world
         .issuer
@@ -148,7 +153,7 @@ fn core(world: &World, name: &str, delay: Option<Duration>) -> Core {
     let serving = relay.clone();
     spawn_local(async move { serving.serve(endpoint).await });
     let announced = match delay {
-        Some(delay) => path(at, delay),
+        Some(delay) => path(at, delay, cut.clone()),
         None => at,
     };
     Core {
@@ -187,9 +192,9 @@ impl Core {
     }
 }
 
-/// UDP passed through to `to`, each way delayed by `delay`. Gives where
-/// to send.
-fn path(to: SocketAddr, delay: Duration) -> SocketAddr {
+/// UDP passed through to `to`, each way delayed by `delay`, or dropped
+/// while `cut`. Gives where to send.
+fn path(to: SocketAddr, delay: Duration, cut: Rc<Cell<bool>>) -> SocketAddr {
     let bind = || {
         let socket = std::net::UdpSocket::bind(loopback()).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -199,6 +204,9 @@ fn path(to: SocketAddr, delay: Duration) -> SocketAddr {
     let address = front.local_addr().unwrap();
     let client: Rc<Cell<Option<SocketAddr>>> = Rc::new(Cell::new(None));
     let pass = move |socket: Rc<UdpSocket>, to: SocketAddr, bytes: Vec<u8>| {
+        if cut.get() {
+            return;
+        }
         spawn_local(async move {
             tokio::time::sleep(delay).await;
             let _ = socket.send_to(&bytes, to).await;
@@ -206,6 +214,7 @@ fn path(to: SocketAddr, delay: Duration) -> SocketAddr {
     };
     {
         let (front, back, client) = (front.clone(), back.clone(), client.clone());
+        let pass = pass.clone();
         spawn_local(async move {
             let mut buffer = vec![0; 65536];
             while let Ok((length, from)) = front.recv_from(&mut buffer).await {
@@ -249,6 +258,17 @@ fn linking(world: &World, credentials: &Credentials) -> quinn::ClientConfig {
 /// A relay below, `l1`, asking `directors` every `every`, with
 /// `fallback` for when none answers.
 fn below(world: &World, directors: &[&Director], every: Duration, fallback: Vec<Link>) -> Relay {
+    below_by(world, directors, every, fallback, rules())
+}
+
+/// `below`, hopping by `rules`.
+fn below_by(
+    world: &World,
+    directors: &[&Director],
+    every: Duration,
+    fallback: Vec<Link>,
+    rules: HopRules,
+) -> Relay {
     let credentials = world.credentials(ServerRole::Relay, "l1");
     let relay = Relay::with_device_certificates(Limits::default(), "l1");
     relay.set_credentials(credentials.clone());
@@ -268,7 +288,7 @@ fn below(world: &World, directors: &[&Director], every: Duration, fallback: Vec<
             better_by: Duration::from_millis(20),
             fallback,
         },
-        rules(),
+        rules,
     );
     relay
 }
@@ -332,6 +352,131 @@ async fn a_relay_below_moves_to_a_relay_shorter_by_the_margin() {
         c2.report_to(&world, &[&d1]);
         until(|| active(&l1) == Some(c2.name.clone())).await;
         until(|| up(&l1) == [c1.name.clone(), c2.name.clone()]).await;
+    })
+    .await;
+}
+
+/// The line of a site breaks for some seconds, and with it every way up.
+/// Once it is back, so are the links the relay holds; a third relay, which
+/// the director names too and which is tried meanwhile, is up in the same
+/// moment, sooner perhaps than they are heard again. Nothing moves there.
+#[tokio::test]
+async fn a_relay_below_whose_line_breaks_keeps_its_links() {
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let line = Rc::new(Cell::new(false));
+        let near = Some(Duration::from_millis(5));
+        let cores = ["c1", "c2", "c3"].map(|name| core_over(&world, name, near, &line));
+        for (n, core) in (1..).zip(&cores[..2]) {
+            core.report_to(&world, &[&d1]);
+            until(|| d1.director.known_relays().len() == n).await;
+        }
+        let l1 = below(&world, &[&d1], Duration::from_secs(300), Vec::new());
+        until(|| up(&l1).len() == 2 && active(&l1).is_some()).await;
+        let (active_before, up_before) = (active(&l1), up(&l1));
+        cores[2].report_to(&world, &[&d1]);
+        until(|| d1.director.known_relays().len() == 3).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for broken in [2_500, 3_400] {
+            line.set(true);
+            tokio::time::sleep(Duration::from_millis(broken)).await;
+            line.set(false);
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            assert_eq!(active(&l1), active_before, "after {broken} ms");
+            assert_eq!(l1.stats().hops, 0, "after {broken} ms");
+        }
+        assert_eq!(up(&l1), up_before);
+    })
+    .await;
+}
+
+/// The active link falls silent, and while the relay hops to its standby
+/// a director's answer names a third relay, nearer than the standby. That
+/// waits for the next ask: one hop is over before another.
+#[tokio::test]
+async fn an_answer_that_comes_while_a_silent_link_is_left_starts_no_second_hop() {
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let (line, whole) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let ms = |ms| Some(Duration::from_millis(ms));
+        let c1 = core_over(&world, "c1", ms(5), &line);
+        let c2 = core_over(&world, "c2", ms(60), &whole);
+        let c3 = core_over(&world, "c3", ms(20), &whole);
+        for (n, core) in [(1, &c1), (2, &c2)] {
+            core.report_to(&world, &[&d1]);
+            until(|| d1.director.known_relays().len() == n).await;
+        }
+        let begun = tokio::time::Instant::now();
+        // Silent after 1 s, left after 12 samples of it, and then for as
+        // long as the drain.
+        let slowly = HopRules {
+            degraded_for: 12,
+            drain: Duration::from_millis(1_500),
+            ..rules()
+        };
+        let every = Duration::from_secs(4);
+        let l1 = below_by(&world, &[&d1], every, Vec::new(), slowly);
+        until(|| up(&l1).len() == 2 && active(&l1).as_ref() == Some(&c1.name)).await;
+        c3.report_to(&world, &[&d1]);
+        tokio::time::sleep_until(begun + Duration::from_millis(2_800)).await;
+        line.set(true);
+        let to_standby = Cell::new(false);
+        until(|| {
+            let now = active(&l1);
+            to_standby.set(to_standby.get() || now.as_ref() == Some(&c2.name));
+            let to_third = now.as_ref() == Some(&c3.name);
+            let one_over = !to_standby.get() || l1.stats().hops > 0;
+            assert!(!to_third || one_over, "two hops at once");
+            to_third
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The director is asked all the time, also while the line is broken and
+/// while a link left a moment ago is not to carry again: it goes on standing
+/// by, as it is the only other one.
+#[tokio::test]
+async fn a_relay_below_keeps_its_standby_through_silence_and_after_a_move() {
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let lines = [(); 2].map(|()| Rc::new(Cell::new(false)));
+        let near = Some(Duration::from_millis(5));
+        let c1 = core_over(&world, "c1", near, &lines[0]);
+        let c2 = core_over(&world, "c2", near, &lines[1]);
+        for (n, core) in [(1, &c1), (2, &c2)] {
+            core.report_to(&world, &[&d1]);
+            until(|| d1.director.known_relays().len() == n).await;
+        }
+        let every = Duration::from_millis(300);
+        let l1 = below(&world, &[&d1], every, Vec::new());
+        until(|| up(&l1).len() == 2 && active(&l1).is_some()).await;
+        let holds_both_for = |ms: u32| {
+            let l1 = l1.clone();
+            async move {
+                for at in 0..ms / 20 {
+                    assert_eq!(up(&l1).len(), 2, "{} ms", at * 20);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        lines.iter().for_each(|line| line.set(true));
+        holds_both_for(2_500).await;
+        lines.iter().for_each(|line| line.set(false));
+        holds_both_for(2_500).await;
+        // Now the active one alone, until the other carries.
+        let before = active(&l1);
+        let broken = usize::from(before.as_ref() == Some(&c2.name));
+        lines[broken].set(true);
+        until(|| active(&l1) != before && l1.stats().hops == 1).await;
+        lines[broken].set(false);
+        until(|| up(&l1).len() == 2).await;
+        holds_both_for(2_000).await;
+        assert_eq!(l1.stats().hops, 1);
     })
     .await;
 }

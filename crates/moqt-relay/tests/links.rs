@@ -306,7 +306,7 @@ fn speak(
             }
             .encode(&mut out)
             .unwrap();
-            if session.send_datagram(out.into()).is_ok() {
+            if session.send_datagram(out.into(), None).is_ok() {
                 sent += 1;
             }
         }
@@ -579,6 +579,189 @@ async fn a_silent_path_is_left_before_the_link_times_out() {
         .await
         .unwrap();
         let _subscription = within(held).await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// How old what is heard may be, and when each was heard: voice of one
+/// datagram every 5 ms, so large that a silent line is soon full, each with
+/// the time it was sent.
+struct Ages {
+    begun: tokio::time::Instant,
+    /// When each was heard, and how old it was then.
+    heard: Rc<RefCell<Vec<(Duration, Duration)>>>,
+    stop: Rc<Cell<bool>>,
+}
+
+/// Voice from `from`, published there as `track_alias`, heard at `to`.
+fn aged_voice(from: &Session, track_alias: u64, to: &Session) -> Ages {
+    let begun = tokio::time::Instant::now();
+    let (heard, stop) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+    let (from, stopped) = (from.clone(), stop.clone());
+    spawn_local(async move {
+        let mut ticks = tokio::time::interval(Duration::from_millis(5));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let voice = [0; 400];
+        while !stopped.get() {
+            ticks.tick().await;
+            let group = u64::try_from(begun.elapsed().as_micros()).unwrap();
+            let mut out = Vec::new();
+            ObjectDatagram {
+                track_alias,
+                group,
+                object: 0,
+                priority: None,
+                properties: None,
+                end_of_group: false,
+                content: ObjectContent::Payload(&voice),
+            }
+            .encode(&mut out)
+            .unwrap();
+            let _ = from.send_datagram(out.into(), None);
+        }
+    });
+    let (to, hearing) = (to.clone(), heard.clone());
+    spawn_local(async move {
+        while let Ok(datagram) = to.read_datagram().await {
+            let sent = ObjectDatagram::decode(&datagram).unwrap().group;
+            let now = begun.elapsed();
+            let age = now.saturating_sub(Duration::from_micros(sent));
+            hearing.borrow_mut().push((now, age));
+        }
+    });
+    Ages { begun, heard, stop }
+}
+
+impl Ages {
+    /// The oldest heard since `since`, and how long after it the first was.
+    fn since(&self, since: tokio::time::Instant) -> (Duration, Option<Duration>) {
+        let since = since - self.begun;
+        let heard = self.heard.borrow();
+        let after = || heard.iter().filter(|(at, _)| *at >= since);
+        let oldest = after().map(|(_, age)| *age).max().unwrap_or_default();
+        (oldest, after().next().map(|(at, _)| *at - since))
+    }
+}
+
+/// A call through a local relay: a device there publishes, a server at the
+/// core relay subscribes, asking for `parameters`; the track has `more`
+/// properties.
+async fn voice_up(net: &Setup, parameters: Parameters, more: Vec<KeyValue>) -> (Ages, Session) {
+    let device_session = client(&net.pki, &net.local).await;
+    let server = client(&net.pki, &net.core).await;
+    let listening = server.clone();
+    let held = spawn_local(async move {
+        listening
+            .subscribe(device(1), b"out".to_vec(), parameters)
+            .await
+    });
+    until(|| net.core.relay.stats().waiting == 1).await;
+    let published =
+        within(device_session.publish(device(1), b"out".to_vec(), 9, Parameters::default(), more))
+            .await
+            .unwrap();
+    let subscribed = within(held).await.unwrap().unwrap();
+    let ages = aged_voice(&device_session, 9, &server);
+    // Kept for as long as the test runs.
+    spawn_local(async move {
+        let _kept = (published, subscribed, device_session);
+        std::future::pending::<()>().await;
+    });
+    until(|| ages.heard.borrow().len() > 50).await;
+    (ages, server)
+}
+
+/// Both links of a local relay cross one line, as at a site. The line
+/// breaks for a few seconds, again and again. No link is better than the
+/// other, so nothing moves; each time the line is back the voice is, at
+/// once, and none of it is old.
+#[tokio::test]
+async fn a_line_that_breaks_again_and_again_moves_nothing_and_brings_no_old_voice() {
+    run(async {
+        // A standby is heard from once a second, so its silence shows late.
+        let seldom = |pki: &Pki, name: &str, path: &Path| Link {
+            config: pki.client(Duration::from_secs(1)),
+            ..link(pki, name, path)
+        };
+        let net = setup_links(false, Duration::ZERO, rules(), seldom).await;
+        let (ages, _server) = voice_up(&net, waiting(), properties()).await;
+        let handshakes = || {
+            let stats = net.core.relay.stats();
+            stats.handshakes_hybrid + stats.handshakes_p256
+        };
+        let connected = handshakes();
+        for broken in [3_400, 2_100, 3_400] {
+            for path in [&net.a, &net.b] {
+                path.cut.set(true);
+            }
+            tokio::time::sleep(Duration::from_millis(broken)).await;
+            for path in [&net.a, &net.b] {
+                path.cut.set(false);
+            }
+            let back = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            let (oldest, after) = ages.since(back);
+            assert!(
+                after.is_some_and(|after| after < Duration::from_millis(800)),
+                "after {broken} ms the voice was back {after:?} after the line"
+            );
+            assert!(
+                oldest < Duration::from_millis(700),
+                "after {broken} ms voice {oldest:?} old was heard"
+            );
+            let carrying = &net.local.relay.links()[0];
+            assert!(
+                carrying.rtt < Duration::from_millis(300),
+                "the break was taken for the line's round trip: {carrying:?}"
+            );
+        }
+        // The time a hop it decided on would take.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(net.local.relay.stats().hops, 0);
+        assert_eq!(active(&net.local.relay).as_deref(), Some("a"));
+        assert_eq!(handshakes(), connected, "a link was opened anew");
+        ages.stop.set(true);
+    })
+    .await;
+}
+
+/// A subscriber says how old voice may be (OBJECT_DELIVERY_TIMEOUT), and so
+/// does a track; the relay sends nothing older, whoever of them asked for
+/// less.
+#[tokio::test]
+async fn voice_older_than_its_subscriber_or_its_track_allows_is_not_sent() {
+    run(async {
+        let asked = Parameters {
+            object_delivery_timeout: Some(100),
+            ..waiting()
+        };
+        let in_track = vec![KeyValue::Int(0x02, 100)];
+        for (parameters, properties) in [(asked, properties()), (waiting(), in_track)] {
+            let net = setup(false, Duration::ZERO).await;
+            // Between the core relay and the server, where nothing hops.
+            let line = path(net.core.address);
+            let through = Named {
+                relay: net.core.relay.clone(),
+                address: line.address,
+            };
+            let net = Setup {
+                core: through,
+                ..net
+            };
+            let (ages, _server) = voice_up(&net, parameters, properties).await;
+            line.cut.set(true);
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            line.cut.set(false);
+            let back = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            let (oldest, after) = ages.since(back);
+            assert!(after.is_some(), "the voice came back");
+            assert!(
+                oldest < Duration::from_millis(250),
+                "voice {oldest:?} old was heard"
+            );
+            ages.stop.set(true);
+        }
     })
     .await;
 }
@@ -922,7 +1105,7 @@ async fn measure_hops_and_failover() {
                         }
                         .encode(&mut out)
                         .unwrap();
-                        let _ = session.send_datagram(out.into());
+                        let _ = session.send_datagram(out.into(), None);
                     }
                     round += 1;
                     sent.set(round);
