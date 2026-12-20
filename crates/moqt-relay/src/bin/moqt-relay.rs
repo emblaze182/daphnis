@@ -528,9 +528,9 @@ fn main() -> Result<(), Failure> {
                 hop_rules.on_demand = Some(Duration::from_secs(value.parse()?));
             }
             "--cut-off-after" => {
-                hop_rules.cut_off_after = Duration::from_secs_f64(value.parse()?);
+                hop_rules.cut_off_after = Duration::try_from_secs_f64(value.parse()?)?;
             }
-            "--steady-for" => hop_rules.steady_for = Duration::from_secs_f64(value.parse()?),
+            "--steady-for" => hop_rules.steady_for = Duration::try_from_secs_f64(value.parse()?)?,
             "--upstream-trust" => upstream_trust = Some(value.clone()),
             "--upstream-name" => upstream_name = value.clone(),
             "--lookup" => {

@@ -18,7 +18,7 @@ Runs the door and the renewals.
 | `--name NAME` | `test` | The door's name: it shows `NAME.enroll.NETWORK` |
 | `--host HOST` | none | One more DNS name in the door's certificate, beside `NAME.enroll.NETWORK`. Repeat for more |
 | `--birth-name TEMPLATE` | `{serial}` | A device's name from its birth certificate. Must contain `{serial}` |
-| `--days N` | `30` | A device certificate's life |
+| `--days N` | `30` | A device certificate's life in days. Each life given here is 1 to 36500 |
 | `--relay-days N` | `30` | A local relay's certificate's life |
 | `--server-days N` | `7` | Every other server's certificate's life |
 | `--door-per-address N` | `30` | Most connections a minute from one address. The rest are refused before the handshake |

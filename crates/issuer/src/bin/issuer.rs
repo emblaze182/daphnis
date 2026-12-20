@@ -186,7 +186,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 network_given = true;
             }
             "--birth-name" => rules.birth_name = value.clone(),
-            "--days" => rules.lifetime = Duration::from_secs(value.parse::<u64>()? * 24 * 3600),
+            "--days" => rules.lifetime = days(value)?,
             "--relay-days" => rules.relay_lifetime = days(value)?,
             "--server-days" => rules.server_lifetime = days(value)?,
             "--door-per-address" => rules.door_per_address = value.parse()?,
@@ -391,7 +391,10 @@ fn provisioner(args: &[String]) -> Result<(), Failure> {
     let out = PathBuf::from(need("--out")?);
     let name = need("--name")?;
     let days = match found.get("--server-days") {
-        Some(value) => days(value)?.as_secs() / 86400,
+        Some(value) => {
+            let given = days(value).map_err(|error| format!("--server-days: {error}"))?;
+            given.as_secs() / 86400
+        }
         None => 7,
     };
     let issuer_name = format!("{} issuer", device_auth::network());
@@ -461,11 +464,15 @@ fn code(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The longest lifetime to be given, a hundred years: the dates of a
+/// certificate end with the year 9999, and adding to one past that panics.
+const DAYS_MAX: u64 = 36_500;
+
 /// A lifetime given in whole days, at least one.
 fn days(value: &str) -> Result<Duration, Failure> {
     let days: u64 = value.parse()?;
-    if days == 0 {
-        return Err("a lifetime of at least a day".into());
+    if !(1..=DAYS_MAX).contains(&days) {
+        return Err(format!("a lifetime of 1 to {DAYS_MAX} days").into());
     }
     Ok(Duration::from_secs(days * 24 * 3600))
 }
@@ -482,10 +489,17 @@ fn status(args: &[String]) -> Result<(), Failure> {
         settings.birth_name = template.clone();
     }
     if let Some(percent) = found.get("--left") {
-        settings.left_percent = percent.parse()?;
+        settings.left_percent = match percent.parse::<u8>() {
+            Ok(percent @ 0..=100) => percent.into(),
+            _ => return Err("--left: a share of 0 to 100 percent".into()),
+        };
     }
     if let Some(hours) = found.get("--alert-hours") {
-        settings.alerts_for = hours.parse::<i64>()? * 3600;
+        // 32 bits of hours fit 64 bits of seconds.
+        let hours: u32 = hours
+            .parse()
+            .map_err(|error| format!("--alert-hours: {error}"))?;
+        settings.alerts_for = i64::from(hours) * 3600;
     }
     let all = found.get("--all").is_some_and(|all| all == "yes");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();

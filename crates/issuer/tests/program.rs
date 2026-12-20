@@ -464,3 +464,44 @@ fn the_issuer_service_takes_its_options_from_a_file() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(listening, "the issuer service did not start from its file");
 }
+
+/// A number that no certificate or calendar can hold is refused as the
+/// option it was given for, before the service runs: it neither wraps
+/// round to another one nor ends the service at its first certificate.
+#[test]
+fn times_out_of_range_are_refused() {
+    let dir = std::env::temp_dir().join(format!("issuer-range-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // u64's and i64's largest; the first that wraps as days in seconds,
+    // and as hours; the year 12978.
+    let most = u64::MAX.to_string();
+    let hours = (i64::MAX / 3600 + 1).to_string();
+    for (command, option, values) in [
+        (
+            "serve",
+            "--days",
+            ["0", "4000000", "213503982334602", &most].as_slice(),
+        ),
+        ("serve", "--relay-days", &["0", "4000000", &most]),
+        ("serve", "--server-days", &["0", "4000000", &most]),
+        ("status", "--alert-hours", &["-1", &hours, &most]),
+        ("status", "--left", &["-1", "101", &most]),
+        ("provisioner", "--server-days", &["0", "4000000", &most]),
+    ] {
+        for value in values {
+            let output = Command::new(env!("CARGO_BIN_EXE_issuer"))
+                .args([command, "--network", device_auth::DEFAULT_NETWORK])
+                .args([option, value, "--name", "p1"])
+                .arg("--dir")
+                .arg(&dir)
+                .arg("--out")
+                .arg(&dir)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{option} {value}: {said}");
+            assert!(said.contains(option), "{option} {value}: {said}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

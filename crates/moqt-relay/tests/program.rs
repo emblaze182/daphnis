@@ -3183,3 +3183,20 @@ fn a_relay_takes_its_links_from_the_directors_only_when_given_them_and_reporting
         assert!(said.contains(expected), "{extra:?}: {said}");
     }
 }
+
+/// Seconds with a fraction that are no time are refused as the option
+/// they were given for.
+#[test]
+fn times_that_are_none_are_refused() {
+    for option in ["--cut-off-after", "--steady-for"] {
+        for value in ["-1", "nan", "1e30"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+                .args([option, value])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{option} {value}: {said}");
+            assert!(said.contains(option), "{option} {value}: {said}");
+        }
+    }
+}
