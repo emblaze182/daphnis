@@ -180,8 +180,11 @@
 //! - A session holds a track once: a second SUBSCRIBE for it is refused
 //!   with UNAVAILABLE, and a second SUBSCRIBE_TRACKS that wants it hears
 //!   PUBLISH_SKIPPED (3.1, 3.6).
-//! - A subscription cannot be paused or resumed after it starts, as
-//!   REQUEST_UPDATE is refused.
+//! - A REQUEST_UPDATE pauses or resumes a subscription; the rest it asks
+//!   is not looked at, or refused as on SUBSCRIBE, which ends the
+//!   subscription. On any other request it is refused.
+//! - A subgroup stream under way when a subscription is paused runs to its
+//!   end; one that began while it was paused is not sent after it resumes.
 //! - A subscriber that joins while a subgroup stream is under way gets the
 //!   track from the next stream on.
 //! - A location filter with an end is refused; the others are taken as
@@ -1020,6 +1023,9 @@ struct Downstream {
 }
 
 const _: () = assert!(std::mem::size_of::<Downstream>() == 40);
+// One for each track a relay holds: 16 bytes more since a track knows
+// whether it is held, 384 before.
+const _: () = assert!(std::mem::size_of::<Track>() == 400);
 
 struct Track {
     name: TrackName,
@@ -1066,6 +1072,12 @@ struct Track {
     /// its last subscriber leaves, as it is then kept for the device, and
     /// when its publisher went away, as nobody sends it then.
     follows: Option<Rc<Notify>>,
+    /// Whether every subscriber has it paused: its uplinks are paused then
+    /// too (7.2). Kept by [`TrackMut`].
+    held: bool,
+    /// Told when `held` changes, to the subscriptions that serve the track
+    /// ([`Hub::done`]); made by the first of them.
+    held_changed: Option<Rc<Notify>>,
 }
 
 /// Voice on a track, as its datagrams are counted: the track carries a
@@ -1722,6 +1734,15 @@ impl std::ops::DerefMut for TrackMut<'_> {
 
 impl Drop for TrackMut<'_> {
     fn drop(&mut self) {
+        let track: &mut Track = self;
+        let held = !track.subscribers.is_empty()
+            && track.subscribers.iter().all(|subscriber| subscriber.paused);
+        if held != track.held {
+            track.held = held;
+            if let Some(changed) = &track.held_changed {
+                changed.notify_waiters();
+            }
+        }
         let after = Footprint::of(self);
         if after != self.before {
             self.tracks.ledger.apply(self.id, &self.before, &after);
@@ -1799,6 +1820,8 @@ impl State {
                 left: None,
                 voice: None,
                 follows: None,
+                held: false,
+                held_changed: None,
             },
         );
         id
@@ -3403,21 +3426,93 @@ impl Hub {
 
     /// Waits until a subscription of ours that serves a track ends. The
     /// largest object its publisher tells of meanwhile is the track's, if
-    /// none larger was seen (7.5).
+    /// none larger was seen (7.5). It is paused while every subscriber here
+    /// has the track paused, and resumed once one has not (7.2), with one
+    /// update at a time.
     async fn done(
         &self,
         track_id: u64,
         subscription: &mut moqt_quic::Subscription,
     ) -> Result<moqt_quic::Done, Error> {
+        // Taken without the ledger's guard: it changes nobody's load.
+        let changed = self
+            .state
+            .borrow_mut()
+            .tracks
+            .map
+            .get_mut(&track_id)
+            .map(|track| track.held_changed.get_or_insert_default().clone())
+            .unwrap_or_default();
         loop {
-            let largest = match subscription.next().await? {
+            let held = {
+                let state = self.state.borrow();
+                let track = state.tracks.get(&track_id);
+                track.map_or(subscription.paused(), |track| track.held)
+            };
+            if held != subscription.paused() && !subscription.updating() {
+                subscription.update(Parameters {
+                    paused: Some(held),
+                    ..Parameters::default()
+                })?;
+            }
+            let event = tokio::select! {
+                event = subscription.next() => event?,
+                () = changed.notified() => continue,
+            };
+            let largest = match event {
                 moqt_quic::Event::Done(done) => return Ok(done),
                 moqt_quic::Event::Largest(largest) => largest,
+                moqt_quic::Event::Updated => continue,
             };
             if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&track_id) {
                 track.largest = track.largest.max(Some(largest));
             }
         }
+    }
+
+    /// A subscriber's REQUEST_UPDATE (9.5): it pauses or resumes its
+    /// subscription (3.1.1). What a subscription may not have here is
+    /// refused, which ends it (9.5.1): a fill, range filters, a location
+    /// filter with an end, a prefix. The rest is not looked at, as on
+    /// SUBSCRIBE: priority, tokens, a new group; and its delivery timeouts,
+    /// which stay as the subscription began.
+    fn update(
+        &self,
+        track_id: u64,
+        session_id: u64,
+        update: &Parameters,
+    ) -> Result<(), RequestError> {
+        if update.fill.is_some() {
+            return Err(refusal(request_error::NOT_SUPPORTED, "fill"));
+        }
+        if update.range_filters {
+            return Err(refusal(
+                request_error::INVALID_FILTER,
+                "no range filters here",
+            ));
+        }
+        if ends(update.location_filter) {
+            return Err(no_end());
+        }
+        if update.namespace_prefix.is_some() {
+            return Err(refusal(
+                request_error::NOT_SUPPORTED,
+                "prefix of a subscription",
+            ));
+        }
+        let Some(paused) = update.paused else {
+            return Ok(());
+        };
+        if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&track_id) {
+            let subscriber = track
+                .subscribers
+                .iter_mut()
+                .find(|subscriber| subscriber.session_id == session_id);
+            if let Some(subscriber) = subscriber {
+                subscriber.paused = paused;
+            }
+        }
+        Ok(())
     }
 
     /// Marks a subscriber as ready for objects, and gives the largest
@@ -4682,9 +4777,19 @@ impl Move {
         if let Some(switched) = switched {
             let _ = switched.send(());
         }
-        tokio::select! {
-            _ = tokio::time::sleep(hub.drain()) => {}
-            _ = self.cancel.notified() => return self.old_cancel.notify_one(),
+        // The new uplink is served while the old one drains: paused and
+        // resumed as the subscribers are, and its end kept for after.
+        let drained = tokio::time::sleep(hub.drain());
+        tokio::pin!(drained);
+        let mut ended = None;
+        loop {
+            tokio::select! {
+                () = &mut drained => break,
+                _ = self.cancel.notified() => return self.old_cancel.notify_one(),
+                done = hub.done(self.id, &mut subscription), if ended.is_none() => {
+                    ended = Some(done);
+                }
+            }
         }
         self.old_cancel.notify_one();
         {
@@ -4697,17 +4802,19 @@ impl Move {
                 state.uplinks.remove(&retired.uplink);
             }
         }
-        tokio::select! {
-            done = hub.done(self.id, &mut subscription) => {
-                if let Ok(done) = &done {
-                    arrivals.all_in(done.stream_count).await;
-                }
-                let gone = went_away(&done);
-                hub.source_ended(self.id, uplink, gone);
-            }
-            // Dropping the subscription cancels it at the publisher.
-            _ = self.cancel.notified() => {}
+        let done = match ended {
+            Some(done) => done,
+            None => tokio::select! {
+                done = hub.done(self.id, &mut subscription) => done,
+                // Dropping the subscription cancels it at the publisher.
+                _ = self.cancel.notified() => return,
+            },
+        };
+        if let Ok(done) = &done {
+            arrivals.all_in(done.stream_count).await;
         }
+        let gone = went_away(&done);
+        hub.source_ended(self.id, uplink, gone);
     }
 }
 
@@ -4797,7 +4904,8 @@ impl Upstream {
         cancel: Rc<Notify>,
         wait: Option<Duration>,
     ) {
-        // Never paused, whatever the subscribers asked (7.2).
+        // Not paused, whatever the subscribers asked: paused later if they
+        // all are ([`Hub::done`]).
         let parameters = Parameters {
             rendezvous_timeout: wait
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
@@ -6738,7 +6846,9 @@ async fn subscribe(
     hub.set_live(track_id, session_id);
 
     let end = tokio::select! {
-        end = responder.ended() => Ending::Peer(end),
+        end = responder.serve(|update| hub.update(track_id, session_id, update)) => {
+            Ending::Peer(end)
+        }
         over = track_over(&mut status) => over,
         _ = guard.lost() => Ending::Revoked,
         _ = evicted.notified() => Ending::Gone,
@@ -6749,7 +6859,7 @@ async fn subscribe(
         Ending::Peer(RequestEnd::UpdateRefused) => {
             let status = publish_done::UPDATE_FAILED;
             responder
-                .done(status, streams.get(), "update not supported")
+                .done(status, streams.get(), "update refused")
                 .await
         }
         Ending::TrackOver => {
@@ -7627,19 +7737,22 @@ async fn offer(
         let _ = publication.done(gone, 0, "track not here").await;
         return;
     };
+    let session_id = target.session_id;
     let end = tokio::select! {
-        end = publication.ended() => Ending::Peer(end),
+        end = publication.serve(|update| hub.update(track_id, session_id, update)) => {
+            Ending::Peer(end)
+        }
         over = track_over(&mut status) => over,
         _ = guard.lost() => Ending::Revoked,
         _ = evicted.notified() => Ending::Gone,
     };
-    hub.leave(track_id, target.session_id);
+    hub.leave(track_id, session_id);
     let _ = match end {
         Ending::Peer(RequestEnd::Cancelled) => return,
         Ending::Peer(RequestEnd::UpdateRefused) => {
             let status = publish_done::UPDATE_FAILED;
             publication
-                .done(status, streams.get(), "update not supported")
+                .done(status, streams.get(), "update refused")
                 .await
         }
         Ending::TrackOver => {

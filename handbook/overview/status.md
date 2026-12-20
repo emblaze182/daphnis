@@ -33,8 +33,8 @@ before the latest changes to the memory a connection takes.
 - **Permissions for one device to reach another directly**, and a role for
   operators who command relays.
 - **Of MoQT:** priorities, delivery timeouts of streams, authorization tokens,
-  REQUEST_UPDATE, TRACK_STATUS, fills, filters, a second subscription of a
-  session to one track; see
+  REQUEST_UPDATE beyond pausing and resuming, TRACK_STATUS, fills, filters, a
+  second subscription of a session to one track; see
   [What daphnis adds](../building/extensions.md#what-of-the-draft-is-not-handled).
 - **QUIC Retry**, against floods from forged addresses (see the gap below).
 - **The call server's side.** A call server that uses this network is a

@@ -8,7 +8,7 @@ use moqt::{
 };
 use moqt_quic::{
     client_config, implementation_option, probe, probe_client_config, refusal, relay_server_config,
-    transport, Error, KeyExchange, NamespaceEvent, Request, RequestEnd, Responder, Session,
+    transport, Error, Event, KeyExchange, NamespaceEvent, Request, RequestEnd, Responder, Session,
 };
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1230,6 +1230,178 @@ async fn a_subscriber_can_ask_not_to_be_sent_objects() {
     .await
 }
 
+/// Serves the relay's subscription at its publisher, which takes every
+/// update and tells the PAUSED of each.
+fn serve_updates(mut upstream: Responder) -> tokio::sync::mpsc::UnboundedReceiver<Option<bool>> {
+    let (told, heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::task::spawn_local(async move {
+        upstream
+            .serve(|update| {
+                let _ = told.send(update.paused);
+                Ok(())
+            })
+            .await
+    });
+    heard
+}
+
+fn paused(paused: bool) -> Parameters {
+    Parameters {
+        paused: Some(paused),
+        ..Parameters::default()
+    }
+}
+
+/// Pauses or resumes a subscription, and waits for the answer.
+async fn pause(subscription: &mut moqt_quic::Subscription, pause: bool) {
+    subscription.update(paused(pause)).unwrap();
+    assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+}
+
+/// Whether a datagram comes within 100 ms.
+async fn hears(session: &Session) -> bool {
+    tokio::time::timeout(Duration::from_millis(100), session.read_datagram())
+        .await
+        .is_ok()
+}
+
+/// Whether the publisher is asked to pause or resume within 100 ms.
+async fn told(heard: &mut tokio::sync::mpsc::UnboundedReceiver<Option<bool>>) -> Option<bool> {
+    tokio::time::timeout(Duration::from_millis(100), heard.recv())
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+#[tokio::test]
+async fn a_paused_subscriber_hears_nothing_until_it_resumes_and_keeps_its_subscription() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), none()))
+            .await
+            .unwrap();
+        let listener = fixture.client().await;
+        let subscribing = listener.subscribe(device(1), b"audio".to_vec(), none());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+        let mut heard = serve_updates(upstream);
+
+        publisher.send_object(&voice(1, 0, b"before")).unwrap();
+        assert!(hears(&listener).await);
+
+        pause(&mut subscription, true).await;
+        // Nobody listens now: the publisher is paused too (7.2).
+        assert_eq!(within(heard.recv()).await, Some(Some(true)));
+        publisher.send_object(&voice(1, 1, b"on hold")).unwrap();
+        assert!(!hears(&listener).await);
+
+        pause(&mut subscription, false).await;
+        assert_eq!(within(heard.recv()).await, Some(Some(false)));
+        publisher.send_object(&voice(1, 2, b"back")).unwrap();
+        let datagram = within(listener.read_datagram()).await.unwrap();
+        assert_eq!(ObjectDatagram::decode(&datagram).unwrap().group, 2);
+        assert_eq!(fixture.relay.stats().tracks, 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_publisher_is_paused_once_every_subscriber_is_and_resumed_for_any() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), none()))
+            .await
+            .unwrap();
+        let one = fixture.client().await;
+        let subscribing = one.subscribe(device(1), b"audio".to_vec(), none());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (first, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut first = first.unwrap();
+        let mut heard = serve_updates(upstream);
+        let two = fixture.client().await;
+        let mut second = within(two.subscribe(device(1), b"audio".to_vec(), none()))
+            .await
+            .unwrap();
+
+        // One of two paused: the other still hears, the publisher sends on.
+        pause(&mut first, true).await;
+        assert_eq!(told(&mut heard).await, None);
+        publisher.send_object(&voice(1, 0, b"to two")).unwrap();
+        assert!(hears(&two).await);
+        assert!(!hears(&one).await);
+
+        // Both paused: so is the publisher.
+        pause(&mut second, true).await;
+        assert_eq!(within(heard.recv()).await, Some(Some(true)));
+
+        // One that subscribes unpaused wants objects at once (7.5).
+        let three = fixture.client().await;
+        let third = within(three.subscribe(device(1), b"audio".to_vec(), none()))
+            .await
+            .unwrap();
+        assert_eq!(within(heard.recv()).await, Some(Some(false)));
+        publisher.send_object(&voice(1, 1, b"to three")).unwrap();
+        assert!(hears(&three).await);
+        assert!(!hears(&one).await);
+        assert!(!hears(&two).await);
+
+        // It leaves, and all who are left are paused again.
+        drop(third);
+        assert_eq!(within(heard.recv()).await, Some(Some(true)));
+        pause(&mut first, false).await;
+        assert_eq!(within(heard.recv()).await, Some(Some(false)));
+        publisher.send_object(&voice(1, 2, b"to one")).unwrap();
+        assert!(hears(&one).await);
+        assert!(!hears(&two).await);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_update_the_relay_cannot_take_ends_only_that_subscription() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), none()))
+            .await
+            .unwrap();
+        let one = fixture.client().await;
+        let subscribing = one.subscribe(device(1), b"audio".to_vec(), none());
+        let accepting = accept_subscribe(&publisher, b"audio", 1);
+        let (first, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut first = first.unwrap();
+        let mut heard = serve_updates(upstream);
+        let two = fixture.client().await;
+        let _second = within(two.subscribe(device(1), b"audio".to_vec(), none()))
+            .await
+            .unwrap();
+
+        // Older objects, which only a FETCH brings here.
+        let fill = Parameters {
+            fill: Some(Box::new(Parameters {
+                location_filter: Some(Filter::Groups(2)),
+                ..Parameters::default()
+            })),
+            ..Parameters::default()
+        };
+        first.update(fill).unwrap();
+        assert_eq!(within(first.next()).await.unwrap(), Event::Updated);
+        let Event::Done(done) = within(first.next()).await.unwrap() else {
+            panic!("not ended")
+        };
+        assert_eq!(done.status, publish_done::UPDATE_FAILED);
+
+        publisher.send_object(&voice(1, 0, b"to two")).unwrap();
+        assert!(hears(&two).await);
+        assert_eq!(told(&mut heard).await, None);
+    })
+    .await
+}
+
 fn none() -> Parameters {
     Parameters::default()
 }
@@ -1442,6 +1614,96 @@ async fn a_device_signal_reaches_the_session_that_asked_for_tracks() {
         drop(subscription);
         assert_eq!(within(publication.ended()).await, RequestEnd::Cancelled);
         until(&fixture.relay, |stats| stats.tracks == 0).await;
+    })
+    .await
+}
+
+/// A call as it runs: the device publishes its voice, a desk that watches
+/// the site takes it from the relay's PUBLISH, puts the call on hold and
+/// takes it back. The device is told both, and keeps its track.
+#[tokio::test]
+async fn a_call_on_hold_pauses_the_device_and_is_taken_back() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let desk = fixture.client().await;
+        let site = Namespace::new(["rs", "site1"]);
+        let _tracks = within(desk.subscribe_tracks(site, none())).await.unwrap();
+        let publishing = publish(&device_session, device(1), b"audio", 3);
+        let (publication, (_, _, subscription)) =
+            within(async { tokio::join!(publishing, take_offer(&desk)) }).await;
+        let mut publication = publication.unwrap();
+        let mut subscription = subscription;
+        let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_local(async move {
+            publication
+                .serve(|update| {
+                    let _ = told.send(update.paused);
+                    Ok(())
+                })
+                .await
+        });
+        device_session.send_object(&voice(3, 0, b"hello")).unwrap();
+        assert!(hears(&desk).await);
+
+        pause(&mut subscription, true).await;
+        assert_eq!(within(heard.recv()).await, Some(Some(true)));
+        device_session
+            .send_object(&voice(3, 1, b"on hold"))
+            .unwrap();
+        assert!(!hears(&desk).await);
+
+        pause(&mut subscription, false).await;
+        assert_eq!(within(heard.recv()).await, Some(Some(false)));
+        device_session.send_object(&voice(3, 2, b"back")).unwrap();
+        let datagram = within(desk.read_datagram()).await.unwrap();
+        assert_eq!(ObjectDatagram::decode(&datagram).unwrap().group, 2);
+        assert_eq!(fixture.relay.stats().tracks, 1);
+    })
+    .await
+}
+
+/// A device may publish a track paused. The relay resumes it for a
+/// listener that is not, and leaves it paused for one that is.
+#[tokio::test]
+async fn a_track_published_paused_is_resumed_only_for_a_listener_that_is_not() {
+    run(async {
+        let fixture = Fixture::start();
+        let device_session = fixture.client().await;
+        let quiet = fixture.client().await;
+        let _quiet_tracks = within(quiet.subscribe_tracks(device(1), paused(true)))
+            .await
+            .unwrap();
+        let publishing = device_session.publish(
+            device(1),
+            b"audio".to_vec(),
+            3,
+            paused(true),
+            vec![KeyValue::Int(0x3800, 7)],
+        );
+        let (publication, (_, _, _quiet_subscription)) =
+            within(async { tokio::join!(publishing, take_offer(&quiet)) }).await;
+        let mut publication = publication.unwrap();
+        let (tell, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_local(async move {
+            publication
+                .serve(|update| {
+                    let _ = tell.send(update.paused);
+                    Ok(())
+                })
+                .await
+        });
+        // Its only listener wants it paused too: it stays as it came.
+        assert_eq!(told(&mut heard).await, None);
+
+        let listener = fixture.client().await;
+        let _listening = within(listener.subscribe(device(1), b"audio".to_vec(), none()))
+            .await
+            .unwrap();
+        assert_eq!(within(heard.recv()).await, Some(Some(false)));
+        device_session.send_object(&voice(3, 0, b"hello")).unwrap();
+        assert!(hears(&listener).await);
+        assert!(!hears(&quiet).await);
     })
     .await
 }

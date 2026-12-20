@@ -4,10 +4,12 @@
 
 use moqt::session::Role;
 use moqt::{
-    request_error, KeyValue, Message, Namespace, ObjectContent, Parameters, SubgroupHeader,
-    SubgroupId, SubgroupObject,
+    request_error, KeyValue, Message, Namespace, ObjectContent, ObjectDatagram, Parameters,
+    SubgroupHeader, SubgroupId, SubgroupObject,
 };
-use moqt_quic::{client_config, implementation_option, server_config, transport, Error, Session};
+use moqt_quic::{
+    client_config, implementation_option, server_config, transport, Error, Event, Session,
+};
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
@@ -195,6 +197,111 @@ async fn a_waiting_device_below_is_reached_from_above() {
         let _subscription = within(held).await.unwrap().unwrap();
         signal(&server, 9, b"call request").await;
         assert_eq!(received(&device_session).await, b"call request");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_pause_below_reaches_the_publisher_above_and_a_resume_brings_voice_back() {
+    run(async {
+        let (core, local) = tiers().await;
+        let device_session = core.client().await;
+        let _announcement =
+            within(device_session.publish_namespace(device(1), Parameters::default()))
+                .await
+                .unwrap();
+        let desk = local.client().await;
+        let subscribing = desk.subscribe(device(1), b"audio".to_vec(), Parameters::default());
+        let accepting = async {
+            let incoming = within(device_session.accept_request()).await.unwrap();
+            let request = within(incoming.request())
+                .await
+                .unwrap()
+                .expect("a request");
+            let accepted = Message::SubscribeOk {
+                track_alias: 1,
+                parameters: Parameters::default(),
+                properties: properties(),
+            };
+            request.accept(accepted).await.unwrap()
+        };
+        let (subscription, mut upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+
+        // The device sends voice every 5 ms while it is not paused, and
+        // tells each change.
+        let sending = std::rc::Rc::new(std::cell::Cell::new(true));
+        let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let state = sending.clone();
+        spawn_local(async move {
+            upstream
+                .serve(|update| {
+                    if let Some(paused) = update.paused {
+                        state.set(!paused);
+                        let _ = told.send(paused);
+                    }
+                    Ok(())
+                })
+                .await
+        });
+        let voice_session = device_session.clone();
+        let state = sending.clone();
+        spawn_local(async move {
+            for group in 0.. {
+                if state.get() {
+                    let object = moqt::ObjectDatagram {
+                        track_alias: 1,
+                        group,
+                        object: 0,
+                        priority: None,
+                        properties: None,
+                        end_of_group: false,
+                        content: ObjectContent::Payload(&[0x5A; 120]),
+                    };
+                    if voice_session.send_object(&object).is_err() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(within(desk.read_datagram()).await.is_ok());
+
+        let hold = |pause: bool| Parameters {
+            paused: Some(pause),
+            ..Parameters::default()
+        };
+        subscription.update(hold(true)).unwrap();
+        assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+        // Up both relays to the device, which stops.
+        assert_eq!(within(heard.recv()).await, Some(true));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while tokio::time::timeout(Duration::from_millis(1), desk.read_datagram())
+            .await
+            .is_ok()
+        {}
+        let quiet = tokio::time::timeout(Duration::from_millis(100), desk.read_datagram()).await;
+        assert!(quiet.is_err(), "voice on hold");
+
+        let resumed = std::time::Instant::now();
+        subscription.update(hold(false)).unwrap();
+        let back = async {
+            loop {
+                match subscription.next().await.unwrap() {
+                    Event::Updated => {}
+                    other => panic!("not an answer: {other:?}"),
+                }
+            }
+        };
+        let datagram = tokio::select! {
+            datagram = within(desk.read_datagram()) => datagram.unwrap(),
+            _ = back => unreachable!(),
+        };
+        let took = resumed.elapsed();
+        assert!(ObjectDatagram::decode(&datagram).is_ok());
+        assert_eq!(within(heard.recv()).await, Some(false));
+        println!("resumed through two relays on loopback: voice back after {took:?}");
     })
     .await
 }

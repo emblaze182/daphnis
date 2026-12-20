@@ -89,13 +89,24 @@ asks the server again for each device.
 
 ## Calls
 
-A call is two tracks, one each way, usually carried as datagrams. A relay
-counts a session as "in a call" while voice flowed on it in the last 3 s; it
-does not move or wind down such a session until the call ends, with two
-limits. A relay that drains sends devices still in calls away after
-`--drain-within` (25 s) and once its idle devices have gone, and they move
-their calls. And a session in a call ends at most `--longest-call` (4 h) after
-the certificate it was opened with.
+A call is two tracks, one each way, usually carried as datagrams. To hold
+a call, pause your subscription to the device's voice (REQUEST_UPDATE with
+PAUSED 1 on its request stream) and resume it with PAUSED 0: the relays pass
+it on to the device, which sends nothing meanwhile, and the subscription and
+its alias stay. Voice is back one round trip between you and the device after
+the resume, and up to one frame: 30 ms with both in one region, 260 ms between
+two regions 121 ms apart. While another subscriber at your relay listens
+unpaused, nothing is paused upward, and voice is back within about a frame
+(9 to 21 ms). A server that publishes takes pauses as a device does (see
+[Writing a device](device.md#sending-and-receiving)).
+
+A relay counts a session as "in a call" while voice flowed on it in the last
+3 s, so a call on hold in both directions is none; it does not move or wind
+down a session in a call until the call ends, with two limits. A relay that
+drains sends devices still in calls away after `--drain-within` (25 s) and
+once its idle devices have gone, and they move their calls. And a session in
+a call ends at most `--longest-call` (4 h) after the certificate it was
+opened with.
 
 ## Asking where a device is
 

@@ -9,8 +9,8 @@ use moqt::{
     SubgroupObject,
 };
 use moqt_quic::{
-    client_config, implementation_option, refusal, server_config, transport, Error, NamespaceEvent,
-    Request, RequestEnd, Session,
+    client_config, implementation_option, refusal, server_config, transport, Error, Event,
+    NamespaceEvent, Request, RequestEnd, Session,
 };
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
@@ -550,6 +550,120 @@ async fn requests_this_code_does_not_know_are_refused_not_fatal() {
     assert!(server.connection().close_reason().is_none());
 }
 
+fn paused(paused: bool) -> Parameters {
+    Parameters {
+        paused: Some(paused),
+        ..Parameters::default()
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_is_paused_and_resumed_and_each_update_answered() {
+    let (client, server, _endpoints) = pair().await;
+    let subscribing = client.subscribe(device(), b"audio".to_vec(), Parameters::default());
+    let answering = async {
+        next_request(&server)
+            .await
+            .accept(subscribe_ok(3))
+            .await
+            .unwrap()
+    };
+    let (subscription, mut responder) =
+        within(async { tokio::join!(subscribing, answering) }).await;
+    let mut subscription = subscription.unwrap();
+    assert!(!subscription.paused());
+
+    let mut told = Vec::new();
+    let serving = responder.serve(|update| {
+        told.push(update.paused);
+        Ok(())
+    });
+    let asking = async {
+        for pause in [true, false] {
+            subscription.update(paused(pause)).unwrap();
+            assert_eq!(subscription.paused(), pause);
+            assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+        }
+        // An update without PAUSED leaves it as it was (9.19.18).
+        let priority = Parameters {
+            subscriber_priority: Some(3),
+            ..Parameters::default()
+        };
+        subscription.update(priority).unwrap();
+        assert!(!subscription.paused());
+        assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+        drop(subscription);
+    };
+    let (end, ()) = within(async { tokio::join!(serving, asking) }).await;
+    assert_eq!(end, RequestEnd::Cancelled);
+    assert_eq!(told, [Some(true), Some(false), None]);
+}
+
+#[tokio::test]
+async fn a_refused_update_is_answered_and_the_publisher_ends_the_subscription() {
+    let (client, server, _endpoints) = pair().await;
+    let subscribing = client.subscribe(device(), b"audio".to_vec(), Parameters::default());
+    let answering = async {
+        next_request(&server)
+            .await
+            .accept(subscribe_ok(3))
+            .await
+            .unwrap()
+    };
+    let (subscription, mut responder) =
+        within(async { tokio::join!(subscribing, answering) }).await;
+    let mut subscription = subscription.unwrap();
+    let refusing = async {
+        let end = responder
+            .serve(|_| Err(refusal(request_error::NOT_SUPPORTED, "not here")))
+            .await;
+        assert_eq!(end, RequestEnd::UpdateRefused);
+        responder
+            .done(publish_done::UPDATE_FAILED, 0, "update refused")
+            .await
+            .unwrap();
+    };
+    let asking = async {
+        subscription.update(paused(true)).unwrap();
+        assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+        // Refused, the subscription ends next: nothing more to ask.
+        assert!(subscription.updating());
+        let Event::Done(done) = within(subscription.next()).await.unwrap() else {
+            panic!("not ended")
+        };
+        assert_eq!(done.status, publish_done::UPDATE_FAILED);
+    };
+    within(async { tokio::join!(refusing, asking) }).await;
+}
+
+#[tokio::test]
+async fn a_publication_is_paused_and_resumed_by_its_subscriber() {
+    let (client, server, _endpoints) = pair().await;
+    let publishing = client.publish(device(), b"audio".to_vec(), 4, paused(true), vec![]);
+    let accepting = async { next_request(&server).await.accept_publish().await.unwrap() };
+    let (publication, subscription) = within(async { tokio::join!(publishing, accepting) }).await;
+    let mut publication = publication.unwrap();
+    let mut subscription = subscription;
+    // It came paused, and stays so until the subscriber resumes it (3.1.1).
+    assert!(subscription.paused());
+
+    let mut told = Vec::new();
+    let serving = publication.serve(|update| {
+        told.push(update.paused);
+        Ok(())
+    });
+    let asking = async {
+        for pause in [false, true] {
+            subscription.update(paused(pause)).unwrap();
+            assert_eq!(within(subscription.next()).await.unwrap(), Event::Updated);
+        }
+        drop(subscription);
+    };
+    let (end, ()) = within(async { tokio::join!(serving, asking) }).await;
+    assert_eq!(end, RequestEnd::Cancelled);
+    assert_eq!(told, [Some(false), Some(true)]);
+}
+
 #[tokio::test]
 async fn a_request_update_is_refused_and_ends_the_request() {
     let (client, server, _endpoints) = raw_pair().await;
@@ -894,8 +1008,8 @@ async fn a_publish_can_be_refused_or_cancelled_by_the_subscriber() {
     assert!(publication.is_ok());
 }
 
-/// A publisher that offers its track paused hears that objects are
-/// wanted, in a request of its own (3.1.1).
+/// A track offered paused stays paused until the subscriber resumes it;
+/// the publisher hears that in a request of its own (3.1.1).
 #[tokio::test]
 async fn a_track_offered_paused_is_resumed() {
     let (client, server, _endpoints) = raw_pair().await;
@@ -936,6 +1050,8 @@ async fn a_track_offered_paused_is_resumed() {
     let accepting = async {
         let request = next_request(&server).await;
         let mut subscription = request.accept_publish().await.unwrap();
+        assert!(subscription.paused());
+        subscription.update(paused(false)).unwrap();
         subscription.done().await.unwrap()
     };
     let ((_send, _recv, messages), done) =

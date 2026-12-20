@@ -98,6 +98,14 @@ meanwhile and how often a local relay moved, which a bad line alone should
 not cause.
 `--silence` tries devices that leave a relay once their call
 has been silent that long.
+`--hold` holds every call that long before the fault: its server pauses
+its subscription to the device's voice, and then resumes it. In about half
+the calls of each pair of regions a second session of the server at the same
+core relay listens meanwhile without pausing (`warm`), so the relays keep
+the voice coming to that relay; in the others (`cold`) they pause the device.
+`HOLD` gives, by kind and regions, how long after the resume the first frame
+came (`back_ms`), how long the resume took to be answered, and how many
+frames the device sent while held, of `frames_held`.
 
 ## moqt-location-load
 

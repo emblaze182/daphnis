@@ -105,6 +105,13 @@ Track names are the application's own, at least one byte long. A common shape:
   each second while it is refused, until it is taken. Without this the
   device's voice does not come back after such a cut. Not on a session that was
   told GOAWAY.
+- **Take a pause.** A relay pauses a track it takes from the device when
+  everyone who listens has it paused, as for a call on hold: REQUEST_UPDATE
+  with PAUSED 1 on the track's request stream. Answer with REQUEST_OK, send
+  nothing on the track until PAUSED 0 comes, then go on where the track is
+  by then. A refusal ends the track for everyone (PUBLISH_DONE
+  UPDATE_FAILED). A paused track is no call: after 3 s without voice, the
+  relay may move the device's session.
 - A device may hold 64 requests and open 64 streams at a time; the relay
   starts lower and raises the limits as they are used.
 

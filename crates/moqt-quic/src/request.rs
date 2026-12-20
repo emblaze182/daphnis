@@ -45,6 +45,9 @@ pub(crate) struct Stream {
     send: SendStream,
     recv: RecvStream,
     buffer: MessageBuffer,
+    /// Bytes of messages not sent yet: a write that was given up sends
+    /// them first the next time, so no message goes out in part.
+    unsent: Vec<u8>,
     finished: bool,
 }
 
@@ -67,6 +70,7 @@ impl Stream {
             send,
             recv,
             buffer: MessageBuffer::new(),
+            unsent: Vec::new(),
             finished: false,
         }
     }
@@ -111,18 +115,36 @@ impl Stream {
         }
     }
 
-    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        match self.send.write_all(bytes).await {
-            Ok(()) => Ok(()),
-            Err(quinn::WriteError::Stopped(_)) => Err(Error::Cancelled),
-            Err(_) => Err(self.shared.lost()),
-        }
+    /// Writes a message. Cancel-safe: what is not sent stays for the next
+    /// write or [`Stream::flush`].
+    async fn write(&mut self, message: &Message) -> Result<(), Error> {
+        self.queue(message)?;
+        self.flush().await
     }
 
-    async fn write(&mut self, message: &Message) -> Result<(), Error> {
-        let mut bytes = Vec::new();
-        message.encode(&mut bytes).map_err(Error::Wire)?;
-        self.write_bytes(&bytes).await
+    /// Puts a message behind the bytes not sent yet.
+    fn queue(&mut self, message: &Message) -> Result<(), Error> {
+        let at = self.unsent.len();
+        let encoded = message.encode(&mut self.unsent);
+        if encoded.is_err() {
+            self.unsent.truncate(at);
+        }
+        encoded.map_err(Error::Wire)
+    }
+
+    /// Sends the bytes not sent yet. Cancel-safe: `quinn` writes nothing
+    /// of a write it does not finish.
+    async fn flush(&mut self) -> Result<(), Error> {
+        while !self.unsent.is_empty() {
+            match self.send.write(&self.unsent).await {
+                Ok(written) => drop(self.unsent.drain(..written)),
+                Err(quinn::WriteError::Stopped(_)) => return Err(Error::Cancelled),
+                Err(_) => return Err(self.shared.lost()),
+            }
+        }
+        // A request stream writes seldom: nothing is kept between messages.
+        self.unsent = Vec::new();
+        Ok(())
     }
 
     /// Ends our side cleanly.
@@ -292,8 +314,8 @@ impl Request {
     }
 
     /// Accepts a PUBLISH with PUBLISH_OK (3.1): we are now subscribed to
-    /// the track, under the alias the publisher chose. A publisher that
-    /// paused it is told to go on (3.1.1).
+    /// the track, under the alias the publisher chose. One that came paused
+    /// stays so until [`Subscription::update`] resumes it (3.1.1).
     pub async fn accept_publish(self) -> Result<Subscription, Error> {
         let Message::Publish {
             track_alias,
@@ -315,25 +337,15 @@ impl Request {
             parameters: offered,
             properties,
             stream: self.stream,
-            resuming: false,
+            paused,
+            updates: 0,
+            refused: false,
         };
         let accepted = Message::RequestOk {
             parameters: Parameters::default(),
             properties: Vec::new(),
         };
         subscription.stream.write(&accepted).await?;
-        if paused {
-            let request_id = subscription.stream.shared.state().next_request_id();
-            let resume = Message::RequestUpdate {
-                request_id,
-                parameters: Parameters {
-                    paused: Some(false),
-                    ..Parameters::default()
-                },
-            };
-            subscription.stream.write(&resume).await?;
-            subscription.resuming = true;
-        }
         Ok(subscription)
     }
 
@@ -410,44 +422,72 @@ impl Responder {
         self.stream.write(message).await
     }
 
-    /// Waits until the requester ends the request.
+    /// Waits until the requester ends the request. A REQUEST_UPDATE is
+    /// refused, which ends it too ([`Responder::serve`] takes them).
     pub async fn ended(&mut self) -> RequestEnd {
-        let stopped = self.stream.send.stopped();
-        let next = tokio::select! {
-            _ = stopped => return RequestEnd::Cancelled,
-            next = self.stream.next() => next,
-        };
-        match next {
-            Ok(Next::Message(Message::RequestUpdate { request_id, .. })) => {
-                if self.stream.admit(request_id).is_err() {
+        self.serve(|_| {
+            Err(refusal(
+                request_error::NOT_SUPPORTED,
+                "update not supported",
+            ))
+        })
+        .await
+    }
+
+    /// Waits until the requester ends the request. Each REQUEST_UPDATE
+    /// (9.5) goes to `update`, in order, and is answered with REQUEST_OK
+    /// once `update` took it, so nothing it stops is sent after the answer;
+    /// one it refuses is answered with that REQUEST_ERROR, and ends the
+    /// request.
+    pub async fn serve(
+        &mut self,
+        mut update: impl FnMut(&Parameters) -> Result<(), RequestError>,
+    ) -> RequestEnd {
+        loop {
+            let stopped = self.stream.send.stopped();
+            let next = tokio::select! {
+                _ = stopped => return RequestEnd::Cancelled,
+                next = self.stream.next() => next,
+            };
+            let close = match next {
+                Ok(Next::Message(Message::RequestUpdate {
+                    request_id,
+                    parameters,
+                })) => {
+                    if self.stream.admit(request_id).is_err() {
+                        return RequestEnd::Cancelled;
+                    }
+                    let Err(refused) = update(&parameters) else {
+                        let taken = Message::RequestOk {
+                            parameters: Parameters::default(),
+                            properties: Vec::new(),
+                        };
+                        if self.stream.write(&taken).await.is_err() {
+                            return RequestEnd::Cancelled;
+                        }
+                        continue;
+                    };
+                    let _ = self.stream.write(&Message::RequestError(refused)).await;
+                    return RequestEnd::UpdateRefused;
+                }
+                // A requester that only finishes its side has nothing more
+                // to ask; it cancels with STOP_SENDING (6.4.2.2).
+                Ok(Next::End) => {
+                    let _ = self.stream.send.stopped().await;
                     return RequestEnd::Cancelled;
                 }
-                let refused = refusal(request_error::NOT_SUPPORTED, "update not supported");
-                let _ = self.stream.write(&Message::RequestError(refused)).await;
-                RequestEnd::UpdateRefused
-            }
-            // A requester that only finishes its side has nothing more to
-            // ask; it cancels with STOP_SENDING (6.4.2.2).
-            Ok(Next::End) => {
-                let _ = self.stream.send.stopped().await;
-                RequestEnd::Cancelled
-            }
-            Ok(Next::Reset) | Err(_) => RequestEnd::Cancelled,
-            Ok(Next::Message(message)) => {
-                let close = match (self.kind, message) {
+                Ok(Next::Reset) | Err(_) => return RequestEnd::Cancelled,
+                Ok(Next::Message(message)) => match (self.kind, message) {
                     (RequestKind::Subscribe, Message::PublishStateNotify { .. }) => Close::new(
                         session_error::ROLE_VIOLATION,
                         "PUBLISH_STATE_NOTIFY to the publisher",
                     ),
                     _ => NOT_ON_THIS_REQUEST,
-                };
-                self.stream.shared.close(close);
-                RequestEnd::Cancelled
-            }
-            Ok(Next::Unsupported) => {
-                self.stream.shared.close(NOT_ON_THIS_REQUEST);
-                RequestEnd::Cancelled
-            }
+                },
+                Ok(Next::Unsupported) => NOT_ON_THIS_REQUEST,
+            };
+            self.stream.shared.close(close);
+            return RequestEnd::Cancelled;
         }
     }
 
@@ -487,20 +527,19 @@ async fn request(
         .await
         .map_err(|_| shared.lost())?;
     let mut stream = Stream::new(shared.clone(), send, recv, Goaway::NotNow);
-    // A request that cannot be written must not use up a Request ID, or the
+    // A request that cannot be encoded must not use up a Request ID, or the
     // peer would see a gap.
-    let (kind, bytes) = {
+    let kind = {
         let mut state = shared.state();
         let message = build(state.peek_request_id());
-        let mut bytes = Vec::new();
-        message.encode(&mut bytes).map_err(Error::Wire)?;
+        stream.queue(&message)?;
         state.next_request_id();
-        (RequestKind::of(&message), bytes)
+        RequestKind::of(&message)
     };
     let Some(kind) = kind else {
         return Err(misuse("not a request"));
     };
-    stream.write_bytes(&bytes).await?;
+    stream.flush().await?;
     match stream.next().await? {
         Next::Message(response) => {
             let role = shared.state().role();
@@ -594,6 +633,9 @@ pub enum Event {
     /// The largest object of the track, as the publisher knows it now
     /// (9.10).
     Largest(Location),
+    /// The publisher answered our oldest REQUEST_UPDATE not yet answered.
+    /// After a refusal it ends the subscription (9.5.1).
+    Updated,
     /// The subscription is over.
     Done(Done),
 }
@@ -609,8 +651,12 @@ pub struct Subscription {
     /// The track's properties.
     pub properties: Vec<KeyValue>,
     stream: Stream,
-    /// The publisher was told to go on and has not answered yet.
-    resuming: bool,
+    /// Whether we asked for it paused, last (3.1.1).
+    paused: bool,
+    /// Our REQUEST_UPDATEs not answered yet.
+    updates: u32,
+    /// One was refused: the publisher ends the subscription next (9.5.1).
+    refused: bool,
 }
 
 pub(crate) async fn subscribe(
@@ -619,6 +665,7 @@ pub(crate) async fn subscribe(
     name: Vec<u8>,
     parameters: Parameters,
 ) -> Result<Subscription, Error> {
+    let paused = parameters.paused == Some(true);
     let (response, stream) = request(shared, |request_id| Message::Subscribe {
         request_id,
         namespace,
@@ -643,7 +690,9 @@ pub(crate) async fn subscribe(
         parameters,
         properties,
         stream,
-        resuming: false,
+        paused,
+        updates: 0,
+        refused: false,
     })
 }
 
@@ -658,9 +707,43 @@ impl Subscription {
         }
     }
 
+    /// Whether it is paused, as we asked last (3.1.1).
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether a REQUEST_UPDATE of ours is not answered yet, or was
+    /// refused: then the subscription ends, and nothing more is asked.
+    pub fn updating(&self) -> bool {
+        self.updates > 0 || self.refused
+    }
+
+    /// Asks the publisher to change the subscription with REQUEST_UPDATE
+    /// (9.5), as PAUSED pauses or resumes it (3.1.1). It goes out with the
+    /// next [`Subscription::next`], which tells its answer as
+    /// [`Event::Updated`]. A peer may limit how many are not answered yet
+    /// (9.1.7); one at a time is within any limit.
+    pub fn update(&mut self, parameters: Parameters) -> Result<(), Error> {
+        let paused = parameters.paused;
+        let shared = self.stream.shared.clone();
+        // A Request ID of its own (6.4.2.1), used up only once written.
+        let mut state = shared.state();
+        let update = Message::RequestUpdate {
+            request_id: state.peek_request_id(),
+            parameters,
+        };
+        self.stream.queue(&update)?;
+        state.next_request_id();
+        self.updates += 1;
+        self.paused = paused.unwrap_or(self.paused);
+        Ok(())
+    }
+
     /// The next thing the publisher says. Nothing comes after
     /// [`Event::Done`], or an error as for [`Subscription::done`].
+    /// Cancel-safe.
     pub async fn next(&mut self) -> Result<Event, Error> {
+        self.stream.flush().await?;
         loop {
             match self.stream.next().await? {
                 Next::Message(Message::PublishDone {
@@ -692,8 +775,13 @@ impl Subscription {
                     self.stream.write(&Message::RequestError(refused)).await?;
                 }
                 // Refused, it ends the subscription next (9.5.1).
-                Next::Message(Message::RequestOk { .. } | Message::RequestError(_))
-                    if std::mem::take(&mut self.resuming) => {}
+                Next::Message(message @ (Message::RequestOk { .. } | Message::RequestError(_)))
+                    if self.updates > 0 =>
+                {
+                    self.updates -= 1;
+                    self.refused |= matches!(message, Message::RequestError(_));
+                    return Ok(Event::Updated);
+                }
                 Next::Message(_) | Next::Unsupported => {
                     return Err(self.stream.shared.close(NOT_ON_THIS_REQUEST))
                 }
@@ -746,6 +834,15 @@ impl Publication {
     /// Waits until the subscriber ends the subscription.
     pub async fn ended(&mut self) -> RequestEnd {
         self.responder.ended().await
+    }
+
+    /// Waits until the subscriber ends the subscription, giving each
+    /// REQUEST_UPDATE to `update` as [`Responder::serve`] does.
+    pub async fn serve(
+        &mut self,
+        update: impl FnMut(&Parameters) -> Result<(), RequestError>,
+    ) -> RequestEnd {
+        self.responder.serve(update).await
     }
 
     /// Ends the subscription with PUBLISH_DONE (9.9). `stream_count` is

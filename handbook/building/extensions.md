@@ -141,10 +141,17 @@ that does not care leaves it random.
   not. Objects on streams are never dropped for their age.
 - Authorization tokens are kept as bytes and not read; identity comes from
   the certificate.
-- TRACK_STATUS is refused with NOT_SUPPORTED. So is REQUEST_UPDATE, and the
-  request it was sent on ends with it (PUBLISH_DONE UPDATE_FAILED for a
-  subscription): do not send one, ask anew. So a subscription can start
-  paused, but not be paused or resumed later.
+- TRACK_STATUS is refused with NOT_SUPPORTED.
+- REQUEST_UPDATE pauses and resumes a subscription (PAUSED). The relay
+  pauses its own subscription to the publisher too while all who take the
+  track from it have it paused, and resumes it as soon as one has not. What
+  else an update asks is not looked at (priority, tokens, a new group, the
+  delivery timeouts, which stay as the subscription began), or refused as on
+  SUBSCRIBE (a fill, a filter with an end, range filters), and a refusal ends
+  the subscription with PUBLISH_DONE UPDATE_FAILED. On any other request
+  REQUEST_UPDATE is refused, and the request ends with it.
+- A subgroup stream under way when a subscription is paused runs to its end;
+  one that began while it was paused is not sent after it resumes.
 - A session holds a track once. A second SUBSCRIBE for it is refused with
   UNAVAILABLE and a time to ask again. A session may watch overlapping
   prefixes with SUBSCRIBE_TRACKS, but a track under two of them is offered

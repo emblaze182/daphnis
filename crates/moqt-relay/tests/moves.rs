@@ -557,13 +557,17 @@ fn uplink(pki: &Pki, name: &str, to: &Named) -> Link {
 /// first link up becomes active; if that was the one to c1, l5 hops to c2
 /// before anything runs. Returns l5 and the hops it made so far.
 async fn dual_homed(net: &Network) -> (Named, u64) {
+    dual_homed_with(net, hop_rules()).await
+}
+
+async fn dual_homed_with(net: &Network, rules: HopRules) -> (Named, u64) {
     let l5 = relay(&net.pki, None, "l5");
     l5.relay.hold_links(
         vec![
             uplink(&net.pki, "to-c2", &net.c2),
             uplink(&net.pki, "to-c1", &net.c1),
         ],
-        hop_rules(),
+        rules,
     );
     until(|| l5.relay.links().iter().all(|link| link.up)).await;
     if !l5.relay.links()[0].active {
@@ -608,6 +612,76 @@ async fn a_dual_homed_relay_that_hops_to_another_core_relay_keeps_its_calls() {
         assert_eq!(net.c1.relay.stats().taken_over, 1);
         until(|| net.c2.relay.stats().tracks == 0).await;
         let _ = &net.l3;
+    })
+    .await;
+}
+
+/// A track that moved to another link is served from it at once, also
+/// while the old link is drained: a call put on hold just after a hop
+/// pauses the caller then, not when the old link is let go.
+#[tokio::test]
+async fn a_call_put_on_hold_just_after_a_hop_pauses_the_caller_at_once() {
+    run(async {
+        let net = network().await;
+        let rules = HopRules {
+            drain: Duration::from_secs(3),
+            ..hop_rules()
+        };
+        let (l5, hops) = dual_homed_with(&net, rules).await;
+        let caller = device(
+            &net.pki,
+            &net.l2,
+            CALLER,
+            moqt_location::next_connect_count(0),
+        )
+        .await;
+        until(|| net.caller_at("c1")).await;
+
+        // The desk below l5 takes the caller's voice: l2, c1, c2, l5.
+        let desk = device(&net.pki, &l5, "xx/acme/site7/a", 1).await;
+        let holding = desk.clone();
+        let held = spawn_local(async move {
+            holding
+                .subscribe(ns(CALLER), b"to-a".to_vec(), waiting())
+                .await
+        });
+        until(|| net.c1.relay.stats().waiting == 1).await;
+        let mut publication = publish(&caller).await;
+        let mut subscription = within(held).await.unwrap().unwrap();
+        let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        spawn_local(async move {
+            publication
+                .serve(|update| {
+                    let _ = told.send(update.paused);
+                    Ok(())
+                })
+                .await
+        });
+        let stop = Rc::new(Cell::new(false));
+        let _speaking = speak(&caller, 6, stop.clone());
+        within(desk.read_datagram()).await.unwrap();
+
+        // l5 hops to c1: the track switches at its first object there,
+        // and the link to c2 is drained for 3 s; the hop counts once it
+        // is let go.
+        assert!(l5.relay.hop_to("to-c1"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(l5.relay.stats().hops, hops);
+
+        subscription
+            .update(Parameters {
+                paused: Some(true),
+                ..Parameters::default()
+            })
+            .unwrap();
+        within(subscription.next()).await.unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(1), heard.recv()).await;
+        assert_eq!(
+            told.ok().flatten(),
+            Some(Some(true)),
+            "the caller was not paused in time"
+        );
+        stop.set(true);
     })
     .await;
 }

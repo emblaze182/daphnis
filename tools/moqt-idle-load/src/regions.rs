@@ -55,13 +55,23 @@
 //!            [--devices N] [--below N] [--calls N] [--sample N]
 //!            [--keepalive S] [--idle S] [--silence S] [--valid-for S]
 //!            [--rate N] [--settle S] [--steady S] [--down S] [--after S]
-//!            [--files DIR]
+//!            [--hold S] [--files DIR]
 //!
 //! `--ways` are the round trips of regions 1 and 2, 1 and 3, 2 and 3, and
 //! so on for more. With `--silence`, a device in a call that has heard
 //! voice and then none for this long gives its session up, instead of at
 //! the idle time; 0 is off. It needs `CAP_SYS_ADMIN` for the networks:
 //! `./run moqt-regions-test`.
+//!
+//! With `--hold`, every call is held this long before the steady time: its
+//! server pauses its subscription to the device's voice, then resumes it.
+//! In about half the calls of each pair of regions the server holds a
+//! second subscription meanwhile, not paused, from a second session at the
+//! same core relay (warm), so the relays keep the voice coming to it; in
+//! the others (cold) they pause the device. The
+//! lines `HOLD` give, by kind and regions, how long after the resume the
+//! first frame came, how long its answer took, and how many frames the
+//! device sent while held.
 //!
 //! Times in the output are seconds or milliseconds after the fault.
 
@@ -74,7 +84,7 @@ use director::ask::Answered;
 use moqt::session::Role;
 use moqt::{publish_done, KeyValue, Namespace, ObjectContent, ObjectDatagram, Parameters};
 use moqt_location::lookup::{self, Answer, LookupClient};
-use moqt_quic::{shared_port, transport, Credentials, Session};
+use moqt_quic::{shared_port, transport, Credentials, Event, Session, Subscription};
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::RootCertStore;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TokioRuntime};
@@ -166,6 +176,7 @@ struct Plan {
     /// The share of packets lost while it is cut and in between, in percent.
     loss: [f64; 2],
     after: Duration,
+    hold: Duration,
     files: PathBuf,
 }
 
@@ -661,6 +672,8 @@ struct Voice {
     took: Mutex<Vec<u64>>,
     /// When one was heard last.
     last: AtomicU64,
+    /// Its publisher was asked to pause it.
+    paused: AtomicBool,
 }
 
 struct Leg {
@@ -671,6 +684,29 @@ struct Leg {
     /// Heard by the server, and by the device.
     up: Voice,
     down: Voice,
+    /// Held with a second subscription that is not paused (`--hold`).
+    warm: bool,
+    hold: Hold,
+}
+
+/// A call's hold, in ms of the trial; 0 for not yet.
+#[derive(Default)]
+struct Hold {
+    /// When the server asked to resume the device's voice, when that was
+    /// answered, and when the first frame after it came.
+    resumed: AtomicU64,
+    answered: AtomicU64,
+    back: AtomicU64,
+    /// Frames the device sent while held.
+    sent: AtomicU64,
+}
+
+impl Hold {
+    fn heard(&self, now: u64) {
+        if self.resumed.load(Relaxed) != 0 {
+            let _ = self.back.compare_exchange(0, now, Relaxed, Relaxed);
+        }
+    }
 }
 
 /// A device rung by one region's server.
@@ -696,14 +732,18 @@ struct World {
     rings: Vec<Ring>,
     /// The devices' sockets, by region.
     sockets: Vec<Vec<Endpoint>>,
-    /// The servers' sessions, by region and core relay.
+    /// The servers' sessions, by region and core relay, and with `--hold`
+    /// their second ones there, which only subscribe.
     seats: Vec<Vec<watch::Sender<Option<Session>>>>,
+    twins: Vec<Vec<watch::Sender<Option<Session>>>>,
     server_sockets: Vec<Endpoint>,
     /// The core relay above each region's local relay, as a location server
     /// outside the struck region says, each time it changes, and since when.
     above: Vec<Mutex<Vec<(u64, String)>>>,
     /// The voice runs; it has run.
     talk: AtomicBool,
+    /// The calls are held (`--hold`).
+    holding: watch::Sender<bool>,
     stop: AtomicBool,
     /// Frames each way of each call was sent.
     frames: AtomicU64,
@@ -988,15 +1028,15 @@ fn hold(world: &Arc<World>, index: usize, session: &Session, count: u64) {
     for server in 0..rings {
         let (session, namespace) = (session.clone(), namespace.clone());
         let name = format!("ring{server}").into_bytes();
-        tokio::spawn(async move { listen(&session, namespace, name).await });
+        tokio::spawn(async move { listen(&session, namespace, name, None).await });
     }
     if let Some(leg) = device.leg {
         let (listening, named) = (session.clone(), namespace.clone());
-        tokio::spawn(async move { listen(&listening, named, b"voice".to_vec()).await });
+        tokio::spawn(async move { listen(&listening, named, b"voice".to_vec(), None).await });
         let (world, session) = (world.clone(), session.clone());
         tokio::spawn(async move {
-            let via = &world.legs[leg].up.via;
-            offer(&session, namespace, b"out".to_vec(), via).await
+            let voice = &world.legs[leg].up;
+            offer(&session, namespace, b"out".to_vec(), voice).await
         });
     }
     let (world, session) = (world.clone(), session.clone());
@@ -1026,31 +1066,95 @@ fn hold(world: &Arc<World>, index: usize, session: &Session, count: u64) {
     });
 }
 
-/// Waits for a track on `session`, again each time it ends.
-async fn listen(session: &Session, namespace: Namespace, name: Vec<u8>) {
+/// Waits for a track on `session`, again each time it ends. With `call`,
+/// the track is that call's voice to its server, held with the calls
+/// ([`held`]).
+async fn listen(
+    session: &Session,
+    namespace: Namespace,
+    name: Vec<u8>,
+    call: Option<(&World, &Leg)>,
+) {
     while session.connection().close_reason().is_none() {
         let asked = session.subscribe(namespace.clone(), name.clone(), waiting());
-        match asked.await {
-            Ok(mut subscription) => {
+        match (asked.await, call) {
+            (Ok(mut subscription), None) => {
                 let _ = subscription.done().await;
             }
-            Err(_) => tokio::time::sleep(AGAIN).await,
+            (Ok(mut subscription), Some(call)) => {
+                held(call, (&namespace, &name), &mut subscription).await;
+            }
+            (Err(_), _) => tokio::time::sleep(AGAIN).await,
+        }
+    }
+}
+
+/// Takes a server's subscription to a call's voice until it ends: paused
+/// while the calls are held, then resumed. A warm call subscribes once more
+/// before, from the second session at the same core relay, not paused, and
+/// lets that go once the resume is answered.
+async fn held(
+    (world, leg): (&World, &Leg),
+    (namespace, name): (&Namespace, &[u8]),
+    subscription: &mut Subscription,
+) {
+    let mut holding = world.holding.subscribe();
+    let mut twin = None;
+    loop {
+        let hold = *holding.borrow_and_update();
+        if hold != subscription.paused() && !subscription.updating() {
+            let second = world.twins[leg.server][leg.seat].borrow().clone();
+            if let (true, true, None, Some(second)) = (hold, leg.warm, &twin, second) {
+                let asked = second.subscribe(namespace.clone(), name.to_vec(), waiting());
+                twin = asked.await.ok();
+            }
+            let paused = Parameters {
+                paused: Some(hold),
+                ..Parameters::default()
+            };
+            if subscription.update(paused).is_err() {
+                return;
+            }
+            if !hold {
+                leg.hold.resumed.store(world.now(), Relaxed);
+            }
+        }
+        tokio::select! {
+            event = subscription.next() => match event {
+                Ok(Event::Updated) if !subscription.paused() => {
+                    leg.hold.answered.store(world.now(), Relaxed);
+                    twin = None;
+                }
+                Ok(Event::Done(_)) | Err(_) => return,
+                Ok(_) => {}
+            },
+            _ = holding.changed() => {}
         }
     }
 }
 
 /// Offers a voice on `session` until it is taken, again each time it ends;
 /// not again on one that was told to go elsewhere, as the next one has it.
-async fn offer(session: &Session, namespace: Namespace, name: Vec<u8>, via: &Via) {
+/// Paused and resumed as its subscriber asks.
+async fn offer(session: &Session, namespace: Namespace, name: Vec<u8>, voice: &Voice) {
+    let via = &voice.via;
     while session.connection().close_reason().is_none() && session.goaway().is_none() {
         let alias = NEXT_ALIAS.fetch_add(1, Relaxed);
         let parameters = Parameters::default();
         let offered = session.publish(namespace.clone(), name.clone(), alias, parameters, vec![]);
         if let Ok(mut publication) = offered.await {
+            voice.paused.store(false, Relaxed);
             if let Ok(mut via) = via.lock() {
                 *via = Some((session.clone(), alias));
             }
-            publication.ended().await;
+            publication
+                .serve(|update| {
+                    if let Some(paused) = update.paused {
+                        voice.paused.store(paused, Relaxed);
+                    }
+                    Ok(())
+                })
+                .await;
             if let Ok(mut via) = via.lock() {
                 if via.as_ref().is_some_and(|(_, held)| *held == alias) {
                     *via = None;
@@ -1115,18 +1219,20 @@ fn mark(voice: &Voice, group: u64, took: u64) {
 
 /// Sends every call's voice both ways, a frame each 20 ms with the same
 /// number on all, from when the talk starts until it stops. A frame no
-/// session carries is lost.
+/// session carries is lost; none is sent while paused.
 async fn speak(world: Arc<World>) {
     let mut tick = tokio::time::interval(PACKET_INTERVAL);
     let mut group = 0;
     while !world.stop.load(Relaxed) {
         tick.tick().await;
         let now = world.now();
+        let held = *world.holding.borrow();
         for (index, leg) in world.legs.iter().enumerate() {
-            for voice in [&leg.up, &leg.down] {
+            for (voice, up) in [(&leg.up, true), (&leg.down, false)] {
                 let via = voice.via.lock().ok().and_then(|via| via.clone());
-                if let Some((session, alias)) = via {
+                if let (Some((session, alias)), false) = (via, voice.paused.load(Relaxed)) {
                     send(&session, alias, VOICE, index, group, now);
+                    leg.hold.sent.fetch_add(u64::from(up && held), Relaxed);
                 }
             }
         }
@@ -1136,9 +1242,9 @@ async fn speak(world: Arc<World>) {
 }
 
 /// A server's session at core relay `seat` of its region, at the next one
-/// when that is gone.
-async fn serve(world: Arc<World>, region: usize, seat: usize) -> Result<(), Failure> {
-    let name = format!("s{}{}", region + 1, seat + 1);
+/// when that is gone. A `twin` only subscribes, and hears nothing.
+async fn serve(world: Arc<World>, region: usize, seat: usize, twin: bool) -> Result<(), Failure> {
+    let name = format!("{}{}{}", if twin { "w" } else { "s" }, region + 1, seat + 1);
     let host = server_name(ServerRole::CallServer, &name);
     let leaf = world
         .issuer
@@ -1157,7 +1263,10 @@ async fn serve(world: Arc<World>, region: usize, seat: usize) -> Result<(), Fail
         leaf.private_key(),
     )?;
     let endpoint = &world.server_sockets[region];
-    let held = &world.seats[region][seat];
+    let held = match twin {
+        false => &world.seats[region][seat],
+        true => &world.twins[region][seat],
+    };
     for turn in seat.. {
         let relay = turn % world.plan.relays;
         let relay = Relay {
@@ -1170,12 +1279,13 @@ async fn serve(world: Arc<World>, region: usize, seat: usize) -> Result<(), Fail
             tokio::time::sleep(AGAIN).await;
             continue;
         };
-        world.opened.fetch_add(1, Relaxed);
+        world.opened.fetch_add(u64::from(!twin), Relaxed);
         held.send_replace(Some(session.clone()));
         while let Ok(datagram) = session.read_datagram().await {
-            if let Some((VOICE, leg, group, sent)) = read(&datagram) {
+            if let (Some((VOICE, leg, group, sent)), false) = (read(&datagram), twin) {
                 if let Some(leg) = world.legs.get(leg) {
                     hear(&world, &leg.up, group, sent);
+                    leg.hold.heard(world.now());
                 }
             }
         }
@@ -1194,8 +1304,8 @@ async fn call(world: Arc<World>, index: usize) {
         let session = seat.borrow_and_update().clone();
         if let Some(session) = session {
             tokio::select! {
-                _ = listen(&session, namespace.clone(), b"out".to_vec()) => {}
-                _ = offer(&session, namespace.clone(), b"voice".to_vec(), &leg.down.via) => {}
+                _ = listen(&session, namespace.clone(), b"out".to_vec(), Some((&world, leg))) => {}
+                _ = offer(&session, namespace.clone(), b"voice".to_vec(), &leg.down) => {}
                 _ = session.closed() => {}
             }
         }
@@ -1400,6 +1510,7 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
         up: Duration::from_secs(10),
         loss: [100.0, 0.0],
         after: Duration::from_secs(40),
+        hold: Duration::ZERO,
         files: std::env::temp_dir().join("regions"),
     };
     for pair in arguments.chunks(2) {
@@ -1441,6 +1552,7 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
                 plan.loss = [cut.parse()?, between.parse()?];
             }
             "--after" => plan.after = seconds()?,
+            "--hold" => plan.hold = seconds()?,
             "--files" => plan.files = value.into(),
             other => return Err(format!("unknown option {other}").into()),
         }
@@ -1516,6 +1628,8 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
                 seat: call / regions % plan.relays,
                 up: Voice::default(),
                 down: Voice::default(),
+                warm: (call / regions).is_multiple_of(2),
+                hold: Hold::default(),
             });
             devices.push(new);
         }
@@ -1534,11 +1648,15 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
         seats: (0..regions)
             .map(|_| (0..plan.relays).map(|_| watch::channel(None).0).collect())
             .collect(),
+        twins: (0..regions)
+            .map(|_| (0..plan.relays).map(|_| watch::channel(None).0).collect())
+            .collect(),
         server_sockets: (0..regions)
             .map(|region| in_network(region, false))
             .collect::<Result<_, _>>()?,
         above: (0..regions).map(|_| Mutex::default()).collect(),
         talk: AtomicBool::new(false),
+        holding: watch::channel(false).0,
         stop: AtomicBool::new(false),
         frames: AtomicU64::new(0),
         struck: AtomicBool::new(false),
@@ -1564,7 +1682,10 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
     tokio::time::sleep(Duration::from_secs(1)).await;
     for (region, seats) in world.seats.iter().enumerate() {
         for seat in 0..seats.len() {
-            tokio::spawn(serve(world.clone(), region, seat));
+            tokio::spawn(serve(world.clone(), region, seat, false));
+            if !plan.hold.is_zero() {
+                tokio::spawn(serve(world.clone(), region, seat, true));
+            }
         }
     }
     let starting = world.clone();
@@ -1606,6 +1727,21 @@ async fn trial(plan: Plan, issuer: Issuer, programs: &mut [Program]) -> Result<(
     world.talk.store(true, Relaxed);
     tokio::spawn(speak(world.clone()));
     tokio::time::sleep(plan.settle).await;
+    if !plan.hold.is_zero() {
+        eprintln!(
+            "progress: every call held for {} s",
+            plan.hold.as_secs_f64()
+        );
+        world.holding.send_replace(true);
+        tokio::time::sleep(plan.hold).await;
+        world.holding.send_replace(false);
+        let back = |leg: &Leg| leg.hold.back.load(Relaxed) != 0;
+        // One that is not back is in the report.
+        let _ = until("every call back from hold", Duration::from_secs(10), || {
+            world.legs.iter().all(back)
+        })
+        .await;
+    }
     let steady = world.frames.load(Relaxed);
     let steady_at = world.now();
     tokio::time::sleep(plan.steady).await;
@@ -1834,6 +1970,32 @@ fn report(
         println!(
             "VOICE-MS device=r{device} server=r{server} {}",
             spread_of(took)
+        );
+    }
+
+    // The hold: how long the voice took to come back, by kind and regions.
+    let mut held: BTreeMap<(bool, usize, usize), [Vec<u64>; 3]> = BTreeMap::new();
+    for leg in world.legs.iter().filter(|_| !plan.hold.is_zero()) {
+        let regions = (devices[leg.device].region + 1, leg.server + 1);
+        let [back, answered, sent] = held.entry((leg.warm, regions.0, regions.1)).or_default();
+        let hold = &leg.hold;
+        let resumed = hold.resumed.load(Relaxed);
+        let after =
+            |at: &AtomicU64| Some(at.load(Relaxed)).filter(|at| *at >= resumed && resumed != 0);
+        // Not back: as long as the trial ran after the resume.
+        back.push(after(&hold.back).map_or(u64::MAX, |at| at - resumed));
+        answered.extend(after(&hold.answered).map(|at| at - resumed));
+        sent.push(hold.sent.load(Relaxed));
+    }
+    for ((warm, device, server), [back, answered, sent]) in held {
+        println!(
+            "HOLD {} device=r{device} server=r{server} legs={} frames_held={} back_ms {} | answer_ms {} | sent_held {}",
+            if warm { "warm" } else { "cold" },
+            back.len(),
+            plan.hold.as_millis() / PACKET_INTERVAL.as_millis(),
+            spread_of(back),
+            spread_of(answered),
+            spread_of(sent),
         );
     }
 
@@ -2161,6 +2323,22 @@ mod tests {
         assert_eq!(voice.latest.load(Relaxed), 12_000);
         mark(&voice, 4, 11);
         assert_eq!(voice.twice.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_call_is_back_from_hold_with_the_first_frame_after_the_resume() {
+        let hold = Hold::default();
+        hold.heard(5);
+        assert_eq!(hold.back.load(Relaxed), 0, "not resumed yet");
+        hold.resumed.store(10, Relaxed);
+        hold.heard(12);
+        hold.heard(15);
+        assert_eq!(hold.back.load(Relaxed), 12);
+        assert_eq!(
+            options(&words("--hold 2.5")).unwrap().hold,
+            Duration::from_millis(2500)
+        );
+        assert!(options(&[]).unwrap().hold.is_zero(), "no hold unless told");
     }
 
     #[test]
