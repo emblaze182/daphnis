@@ -99,7 +99,7 @@ pub(crate) fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
 }
 
 /// CPU seconds all of a process's threads have run so far.
-fn all_threads_cpu(pid: u32) -> f64 {
+pub(crate) fn all_threads_cpu(pid: u32) -> f64 {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return 0.0;
     };

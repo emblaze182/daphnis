@@ -74,6 +74,7 @@
 
 mod drain;
 mod network;
+mod regions;
 
 use moqt::session::Role;
 use moqt::{
@@ -432,6 +433,11 @@ fn main() -> Result<(), Failure> {
     let (mut home_pace, mut servers, mut signal) = (1_000, 8, true);
     let (mut mean, mut mean_at, mut mean_down, mut mean_rate) = (drain::Mean::Drain, 5, 30, 400);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [part, regions, options @ ..] = arguments.as_slice() {
+        if (part.as_str(), regions.as_str()) == ("--part", "regions") {
+            return regions::run(options);
+        }
+    }
     for pair in arguments.chunks(2) {
         let value = pair.get(1).ok_or("missing value")?;
         match pair[0].as_str() {

@@ -9,6 +9,7 @@ description = "Measures what idle MoQT devices cost the relay, and how long it t
 
 [dependencies]
 device-auth = { path = "../../crates/device-auth" }
+director = { path = "../../crates/director" }
 libc = "0.2"
 moqt = { path = "../../crates/moqt" }
 moqt-location = { path = "../../crates/moqt-location" }

@@ -356,7 +356,7 @@ fn waiting() -> Parameters {
 
 /// Where a GOAWAY's session URI sends a device: `moqt://<address:port>?…`,
 /// or `None` for the same relay (an empty URI) or a URI it cannot read.
-fn goaway_address(uri: &[u8]) -> Option<SocketAddr> {
+pub(crate) fn goaway_address(uri: &[u8]) -> Option<SocketAddr> {
     let text = std::str::from_utf8(uri).ok()?;
     let rest = text.strip_prefix("moqt://")?;
     let authority = rest.split(['?', '/']).next()?;
@@ -960,11 +960,11 @@ pub fn fleet_host(control: SocketAddr, threads: usize) -> Result<(), Failure> {
 
 /// Groups heard, as bits.
 #[derive(Default)]
-struct Bits(Vec<u64>);
+pub(crate) struct Bits(Vec<u64>);
 
 impl Bits {
     /// Sets `group`; whether it was set already.
-    fn set(&mut self, group: u64) -> bool {
+    pub(crate) fn set(&mut self, group: u64) -> bool {
         let (word, bit) = ((group / 64) as usize, group % 64);
         if self.0.len() <= word {
             self.0.resize(word + 1, 0);
@@ -974,7 +974,7 @@ impl Bits {
         was
     }
 
-    fn has(&self, group: u64) -> bool {
+    pub(crate) fn has(&self, group: u64) -> bool {
         let (word, bit) = ((group / 64) as usize, group % 64);
         self.0.get(word).is_some_and(|word| word & (1 << bit) != 0)
     }

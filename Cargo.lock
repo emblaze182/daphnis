@@ -619,6 +619,7 @@ name = "moqt-idle-load"
 version = "0.1.0"
 dependencies = [
  "device-auth",
+ "director",
  "libc",
  "moqt",
  "moqt-location",

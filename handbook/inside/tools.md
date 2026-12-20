@@ -63,6 +63,27 @@ Two more parts, for real servers:
   `cut-cores`), with calls that must move. Prints a timeline of voice lost a
   second, and the gap of each call leg that lost voice or did not move.
 
+And one for a whole network in one container, `--part regions`, which
+`./run moqt-regions-test` runs: the real programs of three regions, each
+region in a Linux network of its own, with `netem` delaying what passes
+between them by real distances (`--ways`, round trips in ms: 90, 160 and 220
+unless given). Devices, calls and a ring a second go between all of them;
+then the first region is struck (`--fault`; the script runs all four side by
+side, or those `FAULTS` names):
+
+- `dark`: cut off from everything, its own devices too;
+- `power`: all its programs killed, and started again later;
+- `island`: cut off from the other regions only;
+- `stop`: one of its core relays told to stop.
+
+It prints when the devices were back and where, how long each kind of call
+was silent each way, how long each kind of ring did not arrive and why, when
+the directors stopped naming the lost relays, and what every location server
+knows at the end. How long the fault lasts is `--down`, so
+`FAULTS=island ./run moqt-regions-test --down 10` is a line broken for 10 s.
+`--silence` tries devices that leave a relay once their call
+has been silent that long.
+
 ## moqt-location-load
 
 The location service at a million simulated devices, in phases: a relay's

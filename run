@@ -38,6 +38,12 @@ case "${1:-help}" in
   moqt-drain-test) in_docker scripts/moqt-drain-local.sh ;;
   moqt-saturation) in_docker scripts/moqt-saturation-sweep.sh ;;
   moqt-location-test) in_docker scripts/moqt-location-sweep.sh ;;
+  moqt-regions-test)
+    # Networks of their own need the SYS_ADMIN capability, granted to this
+    # command only.
+    shift
+    shasum -s -c .fetched-lock 2>/dev/null || fetch
+    docker compose run --rm --cap-add SYS_ADMIN -e FAULTS -e LIMIT dev scripts/moqt-regions.sh "$@" ;;
   director-test) in_docker scripts/director-sweep.sh ;;
   device-auth-test) in_docker scripts/device-auth-sweep.sh ;;
   discovery-test) in_docker scripts/discovery-check.sh ;;
@@ -100,6 +106,10 @@ Usage: ./run <command>
   moqt-location-test
            The location service at 1,000,000 devices: catch-up, devices
            moving at rising rates, lag and lookups, 3 runs
+  moqt-regions-test [--devices N] [--ways MS,MS,MS] [...]
+           Three regions with real distances between them, and one of them
+           lost in four ways: calls, rings and devices of every region;
+           FAULTS=dark picks one of dark, power, island and stop
   director-test
            The director: what the relays' state reports cost it at 100,
            1,000 and 3,000 relay cores, and an answer with that many known,
