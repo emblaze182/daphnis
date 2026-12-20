@@ -38,12 +38,10 @@
 </defs>
 <g id="emblem">
  <g id="ambient-light">
-  <ellipse cx="569" cy="268" rx="270" ry="193" fill="url(#bg-blue)"/>
-  <ellipse cx="865" cy="256" rx="200" ry="126" fill="url(#bg-purple)"/>
-  <path d="M410 339 C379 244 446 126 563 124" fill="none" stroke="#007fe7" stroke-width="22" opacity=".89" filter="url(#wide-glow)"/>
-  <path d="M409 343 C383 258 446 131 567 124" fill="none" stroke="#039cff" stroke-width="11" opacity=".97" filter="url(#edge-glow)"/>
-  <path d="M409 244 C331 264 250 296 199 331 C169 353 169 370 191 380 C221 394 273 390 334 385 C498 372 678 334 789 280 C824 263 850 245 870 225 C840 250 808 267 778 281 C663 328 480 355 313 369 C257 374 217 371 220 346 C224 321 306 278 407 250Z" fill="#00b5ff" opacity=".48" filter="url(#glow-cyan)"/>
-  <path d="M715 189 C881 160 1000 187 1000 220 C1000 255 889 298 850 298" fill="none" stroke="#8a18ff" stroke-width="15" opacity=".65" filter="url(#glow-violet)"/>
+  <path d="M410 339 C379 244 446 126 563 124" fill="none" stroke="#007fe7" stroke-width="16" opacity=".32" filter="url(#wide-glow)"/>
+  <path d="M409 343 C383 258 446 131 567 124" fill="none" stroke="#039cff" stroke-width="8" opacity=".56" filter="url(#edge-glow)"/>
+  <path d="M409 244 C331 264 250 296 199 331 C169 353 169 370 191 380 C221 394 273 390 334 385 C498 372 678 334 789 280 C824 263 850 245 870 225 C840 250 808 267 778 281 C663 328 480 355 313 369 C257 374 217 371 220 346 C224 321 306 278 407 250Z" fill="#00b5ff" opacity=".20" filter="url(#glow-cyan)"/>
+  <path d="M715 189 C881 160 1000 187 1000 220 C1000 255 889 298 850 298" fill="none" stroke="#8a18ff" stroke-width="11" opacity=".28" filter="url(#glow-violet)"/>
  </g>
  <g id="rear-orbits">
 
@@ -78,10 +76,10 @@
   <path d="M291 398 C401 402 558 380 666 347 C730 329 791 310 850 297" stroke="url(#orbit)" fill="none" stroke-width=".9" opacity=".65"/>
  </g>
  <g id="relay-nodes">
-  <g id="node-cyan-top" transform="translate(299 287)"><circle r="23" fill="#009dff" opacity=".96" filter="url(#glow-cyan)"/><circle r="17" fill="#04dfff"/><circle r="10.1" fill="#aefaff"/></g>
-  <g id="node-cyan-bottom" transform="translate(288.5 377)"><circle r="24" fill="#009dff" opacity=".95" filter="url(#glow-cyan)"/><circle r="19" fill="#00e0f9"/><circle r="11.6" fill="#b5faff"/></g>
-  <g id="node-purple-top" transform="translate(870.5 225.5)"><circle r="23" fill="#8220ff" opacity=".95" filter="url(#glow-violet)"/><circle r="17" fill="#9d50ff"/><circle r="10.4" fill="#f3dcff"/></g>
-  <g id="node-purple-bottom" transform="translate(850 297)"><circle r="26" fill="#841cff" opacity=".98" filter="url(#glow-violet)"/><circle r="18.5" fill="#a454ff"/><circle r="11" fill="#f6dfff"/></g>
+  <g id="node-cyan-top" transform="translate(299 287)"><circle r="23" fill="#009dff" opacity=".40" filter="url(#glow-cyan)"/><circle r="17" fill="#04dfff"/><circle r="10.1" fill="#aefaff"/></g>
+  <g id="node-cyan-bottom" transform="translate(288.5 377)"><circle r="24" fill="#009dff" opacity=".40" filter="url(#glow-cyan)"/><circle r="19" fill="#00e0f9"/><circle r="11.6" fill="#b5faff"/></g>
+  <g id="node-purple-top" transform="translate(870.5 225.5)"><circle r="23" fill="#8220ff" opacity=".40" filter="url(#glow-violet)"/><circle r="17" fill="#9d50ff"/><circle r="10.4" fill="#f3dcff"/></g>
+  <g id="node-purple-bottom" transform="translate(850 297)"><circle r="26" fill="#841cff" opacity=".40" filter="url(#glow-violet)"/><circle r="18.5" fill="#a454ff"/><circle r="11" fill="#f6dfff"/></g>
  </g>
  <g id="daphnis-moon">
   <circle cx="695" cy="329.8" r="27.5" fill="url(#moon-light)"/>
