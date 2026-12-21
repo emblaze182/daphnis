@@ -97,7 +97,7 @@ the MoQT wire format).
 ## Dependencies and lint
 
 `./run lint` refuses a warning from the Rust linter and code not formatted
-the standard way, and checks every dependency against the published
+the standard way, also in a 32-bit build (armv7), and checks every dependency against the published
 advisories, its source (crates.io only), its version range (no wildcards) and
 its licence (permissive only). The libraries used as changed copies are
 checked by the published version each copy was made from. The advisories are

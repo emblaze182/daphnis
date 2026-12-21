@@ -31,9 +31,9 @@ need not be installed. `./run` alone lists every command with what it does.
 
 ```
 ./run fmt     format the code
-./run lint    formatting, clippy with every warning an error, the
-              dependency checks, the copies in vendor/ included, and that
-              the fuzz targets build
+./run lint    formatting, clippy with every warning an error, on 64 bits
+              and for a 32-bit build (armv7), the dependency checks, the
+              copies in vendor/ included, and that the fuzz targets build
 ./run test    every saved test
 ./run check   lint, then test
 ```

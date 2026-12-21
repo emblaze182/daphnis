@@ -4,11 +4,17 @@ FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337
 
 RUN rustup component add clippy rustfmt
 
+# Lint also checks a 32-bit build (armv7). ring and aws-lc compile C even
+# for that check, so the image has armv7's C compiler too.
+RUN rustup target add armv7-unknown-linux-gnueabihf
+ENV CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
+
 # iproute2 sets up the interfaces of the discovery test.
 # linux-perf profiles where the CPU time goes (./run moqt-profile); it needs
 # the PERFMON capability, which only that command grants.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends iproute2 linux-perf \
+       gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
     && rm -rf /var/lib/apt/lists/*
 
 # cargo-deny checks dependencies against the RustSec advisories, allowed

@@ -24,7 +24,10 @@ in_docker() {
 case "${1:-help}" in
   test)    in_docker cargo test --workspace --all-features ;;
   lint)
-    in_docker sh -c 'cargo fmt --all --check && rustfmt --check --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check && scripts/advisories-of-copies.sh check'
+    # A 32-bit build (armv7) is checked as well, so that nothing comes to
+    # rest on 64 bits unseen; the image has its target since this change.
+    docker compose build -q dev
+    in_docker sh -c 'cargo fmt --all --check && rustfmt --check --edition 2021 fuzz/fuzz_targets/*.rs fuzz/src/*.rs && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo clippy --workspace --all-targets --all-features --target armv7-unknown-linux-gnueabihf -- -D warnings && cargo deny --log-level error --offline check && scripts/advisories-of-copies.sh check'
     # The fuzz targets are outside the workspace: they are built here too,
     # in their own image, so that a change to the crates cannot break them
     # unseen.

@@ -79,7 +79,12 @@ struct Part {
     others: Others,
 }
 
+// Measured on 64 bits; a 32-bit build is smaller and only checked not to
+// grow past it.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Part>() == 64);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(size_of::<Part>() <= 64);
 
 /// Takes another link's claim on a line, to own it from now on.
 fn next_claim(others: &mut Others, device: &[u8]) -> Option<Claim> {

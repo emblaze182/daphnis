@@ -179,7 +179,7 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 
 ```
 ./run test               all saved tests
-./run lint               formatting, clippy and the dependency checks
+./run lint               formatting, clippy (64 and 32 bits) and the dependency checks
 ./run moqt-relay-test    load test of one relay core with voice
 ./run moqt-location-test the location service at a million devices
 ./run fuzz wire 600      fuzz the MoQT readers for ten minutes

@@ -78,7 +78,10 @@ Sizes of the structures kept per connection are asserted in tests
 sessions one device costs, client and server together, must stay under a
 bound, so a change that grows it fails a test. The relay keeps about 25 KB a
 device that holds no subscription and 33 KB with a waiting one, measured with
-10,000 devices.
+10,000 devices. The structures held many times over (a relay's tracks and
+their subscribers, the location table's parts and entries) have their sizes
+asserted in the code as measured on 64 bits; a 32-bit build, smaller, is
+checked only not to grow past them, so nothing about 64 bits gives way to it.
 
 ## Timing and order
 

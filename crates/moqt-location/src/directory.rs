@@ -50,7 +50,12 @@ struct Entry {
     shared: bool,
 }
 
+// Measured on 64 bits; a 32-bit build is smaller and only checked not to
+// grow past it.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<(Box<[u8]>, Entry)>() == 40);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(size_of::<(Box<[u8]>, Entry)>() <= 40);
 
 /// One more report of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +75,10 @@ struct Part {
     others: Others,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Part>() == 64);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(size_of::<Part>() <= 64);
 
 /// What is left of a device's entry once claims on it were dropped.
 #[derive(Clone, Copy, PartialEq, Eq)]

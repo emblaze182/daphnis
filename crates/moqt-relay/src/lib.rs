@@ -1022,10 +1022,18 @@ struct Downstream {
     evicted: Rc<Notify>,
 }
 
+// Measured on 64 bits; a 32-bit build is smaller and only checked not to
+// grow past it.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Downstream>() == 40);
-// One for each track a relay holds: 16 bytes more since a track knows
-// whether it is held, 384 before.
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<Downstream>() <= 40);
+// One for each track a relay holds: on 64 bits 16 bytes more since a
+// track knows whether it is held, 384 before.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Track>() == 400);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<Track>() <= 400);
 
 struct Track {
     name: TrackName,
