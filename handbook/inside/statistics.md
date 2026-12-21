@@ -66,7 +66,7 @@ lines.
 |---|---|
 | `hops` | Moves from one link up to another, counted when the old link closes |
 | `hops_unsettled` | Hops whose old link still carried tracks when it was closed |
-| `duplicates_dropped` | Objects and streams that came over both links of a moving track, dropped the second time |
+| `duplicates_dropped` | Objects and streams that came over both links of a moving track, or again from the source a track found after its source went away, dropped the second time |
 | `rerouted` | Tracks whose publisher went away, looked for anew with their subscribers kept |
 | `taken_over` | Tracks that came, or were asked for, from a peer or the relay above and are now taken from a nearer publisher, as when a device moved here |
 | `offered_after` | Tracks sent after a device offered again at its core relay. One that keeps rising is a track nobody there takes |

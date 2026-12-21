@@ -8,9 +8,9 @@ what each of those covers, and what none of them can.
 
 ## Tests
 
-- **709 saved tests** run on every change (`./run test`); 29 more are run by
+- **711 saved tests** run on every change (`./run test`); 29 more are run by
   hand: 26 measurements, the long chaos run, and local discovery over IPv6,
-  which needs a network of its own. Most of the 709 run over real QUIC on
+  which needs a network of its own. Most of the 711 run over real QUIC on
   loopback, not over mocks: the tests of a call that moves start three core
   relays, relays below them, a location server and devices, and send voice
   through them.
@@ -42,14 +42,16 @@ When it stops, everything must settle: every device where all location servers
 say it is, the call's voice flowing again with no packet heard twice, no relay
 holding anything left over. A short run of 40 faults is part of every `./run
 test`. A batch of 30 short and 30 long runs (400 faults each) checks larger
-changes; the last one (2026-12-20) settled 60 of 60, each long run with 11 to 33
-renewals, 64 to 91 relay restarts and deaths, and 84 to 211 reroutes. The full
-batches before it (2026-12-18 and 2026-12-02) settled 60 of 60 as well; those
-between were of 30 short and 4 to 10 long runs. A smaller one (2026-12-19), 42
-short and 18 long with the third location server, settled 60 of 60; of 36 short
-and 6 long after that, one short run showed the fault told next. A failing run
-prints its seed, which replays the same faults in the same order (`CHAOS_SEED`);
-the timing between them still differs from run to run.
+changes; the last one (2026-12-21) settled 60 of 60, each long run with 15 to 39
+renewals, 60 to 84 relay restarts and deaths, and 81 to 173 reroutes. Of the
+three on 2026-12-20, two settled 60 of 60 and one 59 of 60: a long run showed
+the second fault told next. The full batches of 2026-12-18 and 2026-12-02
+settled 60 of 60; those between were of 30 short and 4 to 10 long runs. A
+smaller one (2026-12-19), 42 short and 18 long with the third location server,
+settled 60 of 60; of 36 short and 6 long after that, one short run showed the
+first fault told next. A failing run prints its seed, which replays the same
+faults in the same order (`CHAOS_SEED`); the timing between them still differs
+from run to run.
 
 One fault it found took long to understand. **Voice heard twice:** three long
 runs in November and December 2026 ended with 2 to 8 packets of the call heard
@@ -58,7 +60,15 @@ showed it, and its seed brought it back in 28 of 102 replays. When a track
 moves to another link and packets overtake each other there, as when a slow
 path becomes fast, a few came over both links and both were passed on. Since
 the repair that seed settles 72 times of 72
-(`a_new_uplink_out_of_order_passes_each_object_once`).
+(`a_new_uplink_out_of_order_passes_each_object_once`). A second cause showed on
+20 December, 14 packets twice in one long run, and its seed brought it back in
+7 of 128 replays, with the build before pause and resume too. A track whose
+source went away was found at another core of the same relay, which had it
+over a path 75 ms slower, and the packets that core was behind were passed on
+again. A track looked for anew now skips, for the drain time, what passed
+already, unless its new source is the publisher itself, whose new publication
+may number anew. Since then that seed settles 70 times of 70
+(`a_track_looked_for_anew_passes_nothing_twice_from_a_source_behind_the_old`).
 
 One fault stays open:
 

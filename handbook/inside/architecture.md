@@ -64,7 +64,10 @@ so it delays nobody else.
   looks devices up makes one lookup for it.
 - A track ends when its publisher ends it or its last subscriber leaves. A
   publisher that goes away leaves its subscribers GOING_AWAY, and those who
-  asked to wait keep waiting while the track is looked for anew.
+  asked to wait keep waiting while the track is looked for anew. A relay
+  found next may be behind the source that went; for the drain time, what
+  passed already is not passed again. A publisher found next starts a
+  publication of its own, taken as it comes.
 - Requests from a peer core relay are never passed on, and nothing that came
   from above goes back up, so nothing loops.
 

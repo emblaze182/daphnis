@@ -1060,7 +1060,10 @@ struct Track {
     /// The uplink the track left, still taken for objects on their way
     /// until it is dropped; objects on it from `from` on came over the new
     /// one already. Without `from`, the track switched before the new one
-    /// brought anything; its first object sets `from`.
+    /// brought anything; its first object sets `from`. For the drain time
+    /// after the track's source went away, the uplink it had then, no
+    /// longer taken: the source found next may be behind it, and skips
+    /// what passed (`Hub::source_gone`).
     retired: Option<Retired>,
     /// How the track's uplink ended while the track was moving away from
     /// it: left to the move then, and acted on if the move is undone.
@@ -1144,6 +1147,19 @@ impl Track {
         }
     }
 
+    /// The track's new source answered, with the largest location it has
+    /// (3.1.4). A relay, which passes on a publication it has from
+    /// elsewhere, may have it over a slower path than the source that
+    /// went away: what passed is still skipped (`Hub::source_gone`). The
+    /// publisher itself starts a publication of its own, taken as it comes.
+    fn answered(&mut self, uplink: (u64, u64), largest: Option<Location>, relayed: bool) {
+        self.uplink = Some(uplink);
+        self.largest = largest;
+        if !relayed {
+            self.retired = None;
+        }
+    }
+
     /// Makes the incoming uplink the track's. Objects on the old one from
     /// `from` on are dropped; all are taken without `from`.
     fn switch(&mut self, from: Option<Location>) {
@@ -1151,10 +1167,13 @@ impl Track {
             return;
         };
         if let Some(uplink) = self.uplink.replace(incoming) {
+            // What a source that went away just before brought is skipped
+            // too: the uplink left now may not have caught up with it.
+            let before = self.retired.take().and_then(|retired| retired.seen);
             self.retired = Some(Retired {
                 uplink,
                 from,
-                seen: self.largest,
+                seen: self.largest.max(before),
                 ended: self.left.is_some(),
             });
         }
@@ -2031,7 +2050,6 @@ impl<N: Clone + Eq + std::hash::Hash> Names<N> {
         }
     }
 
-    #[cfg(test)]
     fn get(&self, session_id: u64) -> Option<&N> {
         self.by_session.get(&session_id)
     }
@@ -3658,6 +3676,13 @@ impl Hub {
             || self.peer_sessions.borrow().contains(&session_id)
     }
 
+    /// Whether a session is another relay's, a link, a peer or a relay
+    /// below, which passes on what it has from elsewhere; not a
+    /// publisher's own.
+    fn relays(&self, session_id: u64) -> bool {
+        self.routes_itself(session_id) || self.relay_names.borrow().get(session_id).is_some()
+    }
+
     /// The peer core relay we linked to over `session_id`.
     fn peer_place(&self, session_id: u64) -> Option<Place> {
         self.peers
@@ -3737,13 +3762,48 @@ impl Hub {
             if let Some(follower) = track.follows.take() {
                 follower.notify_one();
             }
-            let retired = track.retired.take().map(|retired| retired.uplink);
-            for uplink in [track.uplink.take(), retired].into_iter().flatten() {
+            let retired = track.retired.take();
+            let uplink = track.uplink.take();
+            let seen = retired.as_ref().and_then(|retired| retired.seen);
+            for uplink in [uplink, retired.as_ref().map(|retired| retired.uplink)]
+                .into_iter()
+                .flatten()
+            {
                 state.uplinks.remove(&uplink);
             }
             // Whatever still serves the old source stops.
             std::mem::replace(&mut track.cancel, Rc::new(Notify::new())).notify_one();
             let waits = track.subscribers.iter().any(|subscriber| subscriber.waits);
+            // Kept for those that wait, what passed is remembered for the
+            // drain time, as when a track moves: the source found next may
+            // be behind this one, another core of ours or a peer that has
+            // the track over a slower path, and bring again what passed.
+            let remembered = uplink.or(retired.map(|retired| retired.uplink));
+            let seen = track.largest.max(seen);
+            if let Some(uplink) = remembered.filter(|_| waits && seen.is_some()) {
+                track.retired = Some(Retired {
+                    uplink,
+                    from: None,
+                    seen,
+                    ended: true,
+                });
+                let (hub, drain) = (Rc::downgrade(self), self.drain());
+                spawn_local(async move {
+                    tokio::time::sleep(drain).await;
+                    let Some(hub) = hub.upgrade() else { return };
+                    let mut state = hub.state.borrow_mut();
+                    let Some(mut track) = state.tracks.get_mut(&id) else {
+                        return;
+                    };
+                    if track
+                        .retired
+                        .as_ref()
+                        .is_some_and(|retired| retired.uplink == uplink)
+                    {
+                        track.retired = None;
+                    }
+                });
+            }
             if waits {
                 track.status.send_replace(Status::Waiting);
             }
@@ -4612,11 +4672,17 @@ impl Hub {
     /// cancel, which ends the old uplink's task, and the new one. None
     /// while the track moves, and while the uplink it left last is still
     /// taken: a track knows one retired uplink, and a second move would
-    /// let what the first one still brings pass unchecked.
+    /// let what the first one still brings pass unchecked. One only
+    /// remembered after its source went away brings nothing.
     fn begin_move(&self, id: u64) -> Option<Move> {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let mut track = state.tracks.get_mut(&id)?;
-        if track.incoming.is_some() || track.moving.is_some() || track.retired.is_some() {
+        let taken = track
+            .retired
+            .as_ref()
+            .is_some_and(|retired| state.uplinks.contains_key(&retired.uplink));
+        if track.incoming.is_some() || track.moving.is_some() || taken {
             return None;
         }
         let switch = Rc::new(Notify::new());
@@ -4984,8 +5050,8 @@ impl Upstream {
             if track.source != Some(self.publisher_id) {
                 return;
             }
-            track.uplink = Some(uplink);
-            track.largest = subscription.parameters.largest_object;
+            let relayed = self.hub.relays(self.publisher_id);
+            track.answered(uplink, subscription.parameters.largest_object, relayed);
             state.uplinks.insert(uplink, self.id);
         }
         let uplink = (self.publisher_id, subscription.track_alias);
@@ -7554,8 +7620,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
                 if track.subscribers.is_empty() && targets.is_empty() {
                     None
                 } else {
-                    track.uplink = Some(uplink);
-                    track.largest = parameters.largest_object;
+                    track.answered(uplink, parameters.largest_object, hub.relays(session_id));
                     // A subscriber that was live with the publisher before,
                     // and kept waiting when it left, takes objects at once.
                     let live = track.subscribers.iter().any(|subscriber| subscriber.live);
@@ -9519,6 +9584,189 @@ mod tests {
         assert!(!state.uplinks.contains_key(&new));
     }
 
+    /// One session over loopback QUIC: the relay's end, and the other.
+    async fn session_pair() -> (Session, Session) {
+        let issuer = device_auth::pki::Issuer::new("test").expect("issuer");
+        let leaf = issuer
+            .server_role(device_auth::ServerRole::CoreRelay, "c1", "localhost")
+            .expect("leaf");
+        let idle = Duration::from_secs(60);
+        let server = quinn::Endpoint::server(
+            moqt_quic::server_config(
+                vec![leaf.certificate.clone()],
+                leaf.private_key(),
+                moqt_quic::transport(8, 8, idle, None).expect("transport"),
+            )
+            .expect("server config"),
+            ([127, 0, 0, 1], 0).into(),
+        )
+        .expect("server");
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(issuer.certificate()).expect("root");
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(
+            moqt_quic::client_config(
+                roots,
+                moqt_quic::transport(8, 8, idle, None).expect("transport"),
+            )
+            .expect("client config"),
+        );
+        let address = server.local_addr().expect("address");
+        let accepting = spawn_local(async move {
+            let connection = server
+                .accept()
+                .await
+                .expect("incoming")
+                .await
+                .expect("accepted");
+            Session::start(connection, Role::Server, vec![])
+                .await
+                .expect("setup")
+        });
+        let connection = client
+            .connect(address, "localhost")
+            .expect("connect")
+            .await
+            .expect("connected");
+        let other = Session::start(connection, Role::Client, vec![])
+            .await
+            .expect("setup");
+        (accepting.await.expect("accepted"), other)
+    }
+
+    /// A call's track on `uplink`, which a subscriber on `session` waits
+    /// for: it waits here again when its source goes away.
+    fn waiting_call(hub: &Hub, uplink: (u64, u64), session: Session) -> u64 {
+        let mut state = hub.state.borrow_mut();
+        let name = (
+            Namespace::new(["xx", "acme", "call", "b"]),
+            b"talk".to_vec(),
+        );
+        let id = state.add_track(name, Status::Pending);
+        let mut track = state.tracks.get_mut(&id).expect("added");
+        track.uplink = Some(uplink);
+        track.source = Some(uplink.0);
+        track.subscribers.push(Downstream {
+            session_id: 3,
+            session,
+            live: true,
+            paused: false,
+            waits: true,
+            datagram_wait: 500,
+            streams: Rc::new(Cell::new(0)),
+            evicted: Rc::new(Notify::new()),
+        });
+        drop(track);
+        state.uplinks.insert(uplink, id);
+        id
+    }
+
+    /// An object at `group` on `uplink`, found and taken as
+    /// `Hub::datagram` does: counted in `passed` if passed on.
+    fn bring(hub: &Hub, passed: &RefCell<BTreeMap<u64, u32>>, uplink: (u64, u64), group: u64) {
+        let mut state = hub.state.borrow_mut();
+        let Some(&id) = state.uplinks.get(&uplink) else {
+            return;
+        };
+        let at = Location { group, object: 0 };
+        let (taken, track) = state.tracks.take(id, uplink, at).expect("the track");
+        if taken {
+            if track.largest < Some(at) {
+                track.largest = Some(at);
+            }
+            *passed.borrow_mut().entry(group).or_insert(0) += 1;
+        }
+    }
+
+    /// The answer of a track's new source, a relay that has it up to
+    /// `largest`, taken as `Upstream::run` does.
+    fn answered(hub: &Hub, id: u64, uplink: (u64, u64), largest: Option<u64>) {
+        let mut state = hub.state.borrow_mut();
+        let state = &mut *state;
+        let mut track = state.tracks.get_mut(&id).expect("the track waits");
+        track.source = Some(uplink.0);
+        let largest = largest.map(|group| Location { group, object: 0 });
+        track.answered(uplink, largest, true);
+        drop(track);
+        state.uplinks.insert(uplink, id);
+    }
+
+    /// A track whose source went away is looked for anew, and the source
+    /// found may be behind the one it left: another core of this relay,
+    /// or a peer, that has it over a slower path. What passed on already
+    /// does not pass again when the new source brings it, nor when the
+    /// track moves on before the new source has caught up.
+    #[tokio::test]
+    async fn a_track_looked_for_anew_passes_nothing_twice_from_a_source_behind_the_old() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (session, _other) = session_pair().await;
+                let relay = Relay::new();
+                let hub = &relay.hub;
+                let (old, new, next) = ((1, 7), (2, 9), (4, 5));
+                let id = waiting_call(hub, old, session);
+                let passed: RefCell<BTreeMap<u64, u32>> = RefCell::default();
+                for group in 0..20 {
+                    bring(hub, &passed, old, group);
+                }
+                hub.source_ended(id, old, true);
+                // Found where it has come up to group 14 only.
+                answered(hub, id, new, Some(14));
+                for group in 15..18 {
+                    bring(hub, &passed, new, group);
+                }
+                // It moves on at once, before the new source has caught up.
+                let moving = hub.begin_move(id).expect("the move starts");
+                assert!(moving.expect(hub, next));
+                for group in 16..22 {
+                    bring(hub, &passed, next, group);
+                }
+                bring(hub, &passed, new, 18);
+                bring(hub, &passed, new, 20);
+                let twice: Vec<u64> = passed
+                    .borrow()
+                    .iter()
+                    .filter(|(_, count)| **count > 1)
+                    .map(|(group, _)| *group)
+                    .collect();
+                assert!(twice.is_empty(), "passed twice: {twice:?}");
+                assert_eq!(passed.borrow().len(), 22, "lost: {passed:?}");
+            })
+            .await;
+    }
+
+    /// What a source that went away brought is remembered for the drain
+    /// time only (`HopRules::drain`): a source found later that starts
+    /// its groups anew, as a device does after a restart, is taken.
+    #[tokio::test]
+    async fn a_track_looked_for_anew_takes_a_source_that_starts_anew_after_the_drain() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (session, _other) = session_pair().await;
+                let relay = Relay::new();
+                let hub = &relay.hub;
+                let (old, new) = ((1, 7), (2, 9));
+                let id = waiting_call(hub, old, session);
+                let passed: RefCell<BTreeMap<u64, u32>> = RefCell::default();
+                for group in 0..20 {
+                    bring(hub, &passed, old, group);
+                }
+                hub.source_ended(id, old, true);
+                tokio::time::sleep(hub.drain() + Duration::from_millis(50)).await;
+                answered(hub, id, new, None);
+                for group in 0..5 {
+                    bring(hub, &passed, new, group);
+                }
+                let again = passed
+                    .borrow()
+                    .values()
+                    .filter(|count| **count == 2)
+                    .count();
+                assert_eq!(again, 5, "taken: {passed:?}");
+            })
+            .await;
+    }
+
     #[test]
     fn a_relay_line_is_told_apart_as_the_location_service_writes_it() {
         assert_eq!(moqt_location::relay_entry(b""), RELAY_ENTRY);
@@ -9771,53 +10019,7 @@ mod tests {
             .expect("runtime");
         let local = tokio::task::LocalSet::new();
         local.block_on(&runtime, async move {
-            let issuer = device_auth::pki::Issuer::new("measure").expect("issuer");
-            let leaf = issuer
-                .server_role(device_auth::ServerRole::CoreRelay, "c1", "localhost")
-                .expect("leaf");
-            let idle = Duration::from_secs(60);
-            let server = quinn::Endpoint::server(
-                moqt_quic::server_config(
-                    vec![leaf.certificate.clone()],
-                    leaf.private_key(),
-                    moqt_quic::transport(8, 8, idle, None).expect("transport"),
-                )
-                .expect("server config"),
-                ([127, 0, 0, 1], 0).into(),
-            )
-            .expect("server");
-            let mut roots = quinn::rustls::RootCertStore::empty();
-            roots.add(issuer.certificate()).expect("root");
-            let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
-            client.set_default_client_config(
-                moqt_quic::client_config(
-                    roots,
-                    moqt_quic::transport(8, 8, idle, None).expect("transport"),
-                )
-                .expect("client config"),
-            );
-            let address = server.local_addr().expect("address");
-            let accepting = spawn_local(async move {
-                let connection = server
-                    .accept()
-                    .await
-                    .expect("incoming")
-                    .await
-                    .expect("accepted");
-                Session::start(connection, Role::Server, vec![])
-                    .await
-                    .expect("setup")
-            });
-            let connection = client
-                .connect(address, "localhost")
-                .expect("connect")
-                .await
-                .expect("connected");
-            let _device = Session::start(connection, Role::Client, vec![])
-                .await
-                .expect("setup");
-            let session = accepting.await.expect("accepted");
-
+            let (session, _device) = session_pair().await;
             let relay = Relay::with_locations(Limits::default(), "c1");
             let hub = &relay.hub;
             {
