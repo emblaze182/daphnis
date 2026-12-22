@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const MINUTE: Duration = Duration::from_secs(60);
 const SECOND: Duration = Duration::from_secs(1);
 
-/// Addresses remembered before the old ones are swept.
+/// Addresses remembered before the old ones are swept for the first time.
 const ADDRESSES_KEPT: usize = 100_000;
 
 /// What the gate says of one more connection.
@@ -36,6 +36,8 @@ pub struct Gate {
     per_address: u32,
     per_second: u32,
     addresses: HashMap<IpAddr, (Instant, u32)>,
+    /// The old addresses are swept above this many.
+    sweep_above: usize,
     second: Option<(Instant, u32)>,
     reported: Option<Instant>,
 }
@@ -46,6 +48,7 @@ impl Gate {
             per_address,
             per_second,
             addresses: HashMap::new(),
+            sweep_above: ADDRESSES_KEPT,
             second: None,
             reported: None,
         }
@@ -72,9 +75,12 @@ impl Gate {
             }
             return Admit::TotalFull { report };
         }
-        if self.addresses.len() > ADDRESSES_KEPT {
+        if self.addresses.len() > self.sweep_above {
             self.addresses
                 .retain(|_, (started, _)| now.duration_since(*started) < MINUTE);
+            // With all of them of this minute, a sweep walks every one and
+            // frees nothing: not again before as many more have come.
+            self.sweep_above = ADDRESSES_KEPT.max(2 * self.addresses.len());
         }
         let address = self.addresses.entry(from).or_insert((now, 0));
         if now.duration_since(address.0) >= MINUTE {
@@ -116,5 +122,30 @@ mod tests {
         assert_eq!(gate.admit_at(b, later), Admit::Yes);
         assert_eq!(gate.admit_at(a, later), Admit::AddressFull { first: false });
         assert_eq!(gate.admit_at(a, start + MINUTE), Admit::Yes);
+    }
+
+    #[test]
+    fn the_addresses_are_walked_again_only_once_they_have_doubled() {
+        let start = Instant::now();
+        let address = |n: usize| IpAddr::from((n as u32).to_be_bytes());
+        let mut gate = Gate::new(1, u32::MAX);
+        let many = ADDRESSES_KEPT + ADDRESSES_KEPT / 2;
+        for n in 0..many {
+            gate.addresses.insert(address(n), (start, 1));
+        }
+        // All of this minute: a walk that finds nothing to forget.
+        assert_eq!(gate.admit_at(address(many), start), Admit::Yes);
+        assert_eq!(gate.addresses.len(), many + 1);
+        // A minute later each could go, but none is looked at yet; one that
+        // comes again starts anew all the same.
+        let later = start + MINUTE;
+        assert_eq!(gate.admit_at(address(0), later), Admit::Yes);
+        assert_eq!(gate.addresses.len(), many + 1);
+        // Twice as many as were left by the walk: the old ones go.
+        for n in many + 1..=2 * many {
+            gate.addresses.insert(address(n), (later, 1));
+        }
+        assert_eq!(gate.admit_at(address(2 * many + 1), later), Admit::Yes);
+        assert_eq!(gate.addresses.len(), many + 2);
     }
 }
