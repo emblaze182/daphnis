@@ -556,6 +556,7 @@ version = "0.11.12"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "libc",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",

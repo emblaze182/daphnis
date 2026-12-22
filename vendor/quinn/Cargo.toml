@@ -219,5 +219,9 @@ version = "0.2"
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.web-time]
 version = "1"
 
+# daphnis: for sendmmsg, src/runtime/tokio.rs.
+[target.'cfg(target_os = "linux")'.dependencies.libc]
+version = "0.2"
+
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies.socket2]
 version = ">=0.5, <0.7"

@@ -157,17 +157,17 @@ The [handbook](handbook/README.md) has everything else:
 
 Measured with the project's own tools; the commands, the machines and every figure are in [Capacity and cost](handbook/overview/capacity.md).
 
-- **Voice:** one relay core forwards voice for about 4,000 devices talking at once, at 4.6 µs a datagram, on loopback. On AWS's Graviton4 a datagram costs 9.3 µs on one core, and a third more, 12.6 µs, with all sixteen busy.
-- **Idle devices:** a device costs the relay 25 KB, 33 KB with a waiting subscription, and one keep-alive of 12 to 22 µs of CPU.
+- **Voice:** one relay core forwards voice for about 6,000 devices talking at once, at 3.2 µs a datagram, on loopback. On AWS's Graviton4, on older code, a datagram cost 9.3 µs on one core, and a third more, 12.6 µs, with all sixteen busy.
+- **Idle devices:** a device costs the relay 23.5 KB, 31 KB with a waiting subscription, and one keep-alive of 8 to 26 µs of CPU.
 - **A million devices on one server:** a 16-vCPU server on AWS held a million devices, each with its own checked certificate, and a thousand calls, on about four of its fifteen relay cores and half its memory (on older code, at 65 KB a device).
 - **Storms:** 150,000 devices came back to one relay core in 97 to 122 s after a restart, and in 155 to 190 s after it was killed, which the devices first have to notice.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut no device and lost no voice up to 600 calls.
-- **Finding devices:** a location server holds a million devices in about 120 MB, is filled by its neighbour in under 0.2 s after a restart, tells five million to another region over a simulated 200 ms round trip in 19 s, and answers about 390,000 lookups a second on one core.
+- **Finding devices:** a location server holds a million devices in about 120 MB, is filled by its neighbour in under 0.2 s after a restart, tells five million to another region over a simulated 200 ms round trip in 19 s, and answers about 570,000 lookups a second on one core.
 - **Post-quantum:** the hybrid key exchange costs 1.2 KB more each way and 7.5 % more relay CPU a connect, and next to nothing once connected.
 
 ## How it is checked
 
-781 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+792 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
 
 ## Not built yet
 
@@ -187,7 +187,7 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 
 `./run` alone lists every command; [Building and testing](handbook/inside/building-and-testing.md) says more. The relay, the location server, the director and `issuer serve` take their options on the command line or from a TOML file given with `-f` ([A configuration file](handbook/running/relay/relay-options.md#a-configuration-file)).
 
-Three dependencies are used as patched copies: `quinn-proto` with a single upstream change that is in no release yet, and `quinn` and `rustls` with our own changes, which shrink what they keep for each connection; see [vendor/README.md](vendor/README.md).
+Three dependencies are used as patched copies: `quinn-proto` with an upstream change that is in no release yet and three of our own; `quinn` with our own changes, by which one task drives all connections of an endpoint and hands the kernel many packets at a time; and `rustls` with our own changes, which shrink what it keeps for each connection; see [vendor/README.md](vendor/README.md).
 
 ## Authorship
 

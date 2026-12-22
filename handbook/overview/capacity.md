@@ -12,7 +12,9 @@ Two kinds of measurement:
   load and the relay on one machine. Loopback is not a network: these figures
   show what the code costs, and how a change moves it. They were measured
   again for this handbook in December 2026, but for the table on the
-  post-quantum key exchange, whose page gives each date.
+  post-quantum key exchange, whose page gives each date. Voice, idle devices
+  and lookups were measured last, on 22 December, after one task had taken
+  over all connections of a core; the other figures are from before that.
 - **On AWS** (`scripts/aws-*.sh`): two or more servers, often of different
   sizes, in one cluster placement group, Amazon Linux 2023, kernel 6.18, over a
   real network. Each says when it ran. The code has changed since, mostly to the
@@ -22,10 +24,10 @@ Two kinds of measurement:
 
 | What | Cost | Where it shows |
 |---|---|---|
-| Memory | 25 KB a device, 33 KB with a waiting subscription (loopback, devices without certificates); about 36 KB, estimated, with a certificate each | Idle devices; it runs out first |
-| CPU while idle | one keep-alive, 12 to 22 µs on loopback: under 1 µs a device a second at a 25 s keep-alive (0.41 µs on Graviton4) | Idle devices |
-| CPU for voice | 4 to 5 µs a datagram on loopback from 2,000 devices up; 7.5 to 13 µs on Graviton4 on AWS | Calls |
-| CPU a connect | 130 to 165 µs on loopback without certificates, 250 to 280 µs with; 430 to 520 µs on Graviton4 with the device's certificate checked | Reconnect storms |
+| Memory | 23.5 KB a device, 31 KB with a waiting subscription, 34 KB with a certificate too (loopback) | Idle devices; it runs out first |
+| CPU while idle | one keep-alive, 8 to 26 µs on loopback: about 1 µs a device a second or less at a 25 s keep-alive (0.41 µs on Graviton4) | Idle devices |
+| CPU for voice | 3 to 5 µs a datagram on loopback from 2,000 devices up; 7.5 to 13 µs on Graviton4 on AWS, on older code | Calls |
+| CPU a connect | 120 to 142 µs on loopback without certificates, about 217 µs with; 430 to 520 µs on Graviton4 with the device's certificate checked | Reconnect storms |
 | The host's packet allowance | AWS caps the packets a second an instance sends and receives | Voice and storms |
 
 So a relay server's memory sets how many devices it holds, its cores how many
@@ -39,24 +41,25 @@ one subscriber takes every device, on one relay core. Median of 3 runs.
 
 | Devices talking | Datagrams a second | Relay core | Delivered | p50 | p99 |
 |---|---|---|---|---|---|
-| 3,000 | 150,000 | 71 % | 99.99 % | 0.82 ms | 2.2 ms |
-| 4,000 | 200,000 | 92 % | 100 % | 1.2 ms | 2.8 ms |
-| 4,500 | 222,000 | 100 % | 98.8 % | 29 ms | 64 ms |
-| 5,000 | 188,000 | 100 % | 75 % | 78 ms | 89 ms |
+| 3,000 | 150,000 | 57 % | 100 % | 0.43 ms | 1.0 ms |
+| 5,000 | 250,000 | 80 % | 100 % | 0.50 ms | 1.3 ms |
+| 6,000 | 300,000 | 96 % | 100 % | 0.90 ms | 1.7 ms |
+| 6,500 | 286,000 | 100 % | 88 % | 49 ms | 60 ms |
+| 7,000 | 272,000 | 100 % | 78 % | 53 ms | 63 ms |
 
-One core carries about 4,000 devices talking at once, at 4.6 µs a datagram.
-At 4,500 it is full: voice waits and is lost. A call is two such devices.
+One core carries about 6,000 devices talking at once, at 3.2 µs a datagram.
+At 6,500 it is full: voice waits and is lost. A call is two such devices.
 
-`./run moqt-relay-test`, below saturation, median of 5 runs, the relay's CPU
+`./run moqt-relay-test`, below saturation, median of 3 runs, the relay's CPU
 for a datagram in; "Delivered" is the worst run:
 
 | Devices | Subscribers | µs a datagram in | µs a datagram out | Delivered | p99 |
 |---|---|---|---|---|---|
-| 1,000 | 1 | 7.4 | 7.4 | 99.93 % | 2.7 ms |
-| 2,000 | 1 | 4.7 | 4.7 | 99.94 % | 1.8 ms |
-| 3,000 | 1 | 3.9 | 3.9 | 99.96 % | 2.1 ms |
-| 4,000 | 1 | 3.9 | 3.9 | 99.81 % | 2.9 ms |
-| 1,000 | 4 | 8.0 | 2.0 | 99.94 % | 2.7 ms |
+| 1,000 | 1 | 7.2 | 7.2 | 99.94 % | 2.5 ms |
+| 2,000 | 1 | 4.8 | 4.8 | 99.98 % | 1.3 ms |
+| 3,000 | 1 | 3.5 | 3.5 | 99.95 % | 1.3 ms |
+| 4,000 | 1 | 2.9 | 2.9 | 99.92 % | 1.5 ms |
+| 1,000 | 4 | 8.5 | 2.1 | 99.93 % | 2.4 ms |
 
 The cost a datagram falls as load rises: a busy core takes many datagrams at
 each wake-up. A datagram copied to four subscribers costs 2 µs a copy.
@@ -65,35 +68,37 @@ each wake-up. A datagram copied to four subscribers costs 2 µs a copy.
 
 `./run moqt-idle-test`: one relay on one thread; each device holds one
 connection and sends a keep-alive every 10 s, and with a waiting subscription
-also holds a SUBSCRIBE for its incoming track. Median of 5 runs.
+also holds a SUBSCRIBE for its incoming track. Median of 3 runs.
 
 | Devices | Waiting subscription | Memory a device | Relay CPU idle | CPU a keep-alive | Connects a second | CPU a connect |
 |---|---|---|---|---|---|---|
-| 1,000 | no | 26.0 KB | 0.3 % of a core | 22 µs | 7,200 | 134 µs |
-| 10,000 | no | 25.1 KB | 2.3 % | 18 µs | 7,400 | 132 µs |
-| 30,000 | no | 25.1 KB | 7.0 % | 18 µs | 7,800 | 128 µs |
-| 1,000 | yes | 33.9 KB | 0.2 % | 15 µs | 900 | 160 µs |
-| 10,000 | yes | 32.6 KB | 1.2 % | 12 µs | 4,900 | 164 µs |
-| 30,000 | yes | 32.9 KB | 5.0 % | 14 µs | 5,900 | 164 µs |
+| 1,000 | no | 26.1 KB | 0.3 % of a core | 25 µs | 8,300 | 120 µs |
+| 10,000 | no | 23.4 KB | 3.0 % | 26 µs | 8,300 | 120 µs |
+| 30,000 | no | 23.5 KB | 9.1 % | 26 µs | 8,300 | 121 µs |
+| 1,000 | yes | 32.1 KB | 0.3 % | 10 µs | 900 | 142 µs |
+| 10,000 | yes | 31.1 KB | 1.0 % | 10 µs | 4,900 | 136 µs |
+| 30,000 | yes | 31.4 KB | 2.3 % | 8 µs | 6,000 | 137 µs |
 
 - **Memory** is how much the relay's resident memory grew, divided by the
   devices: the session and its QUIC connection, and with the waiting
   subscription its track too.
-- **Idle CPU** is the keep-alives: 12 to 22 µs each, so a device costs about
-  2 µs a second at a 10 s keep-alive and under 1 µs at 25 s. On AWS's
+- **Idle CPU** is the keep-alives: 8 to 26 µs each, so a device costs 1 to
+  3 µs a second at a 10 s keep-alive and about 1 µs or less at 25 s. The fewer
+  arrive together, the more each costs. On AWS's
   Graviton4, 0.41 µs a second at 25 s.
 - **Connects a second** at 1,000 devices with a subscription are the run's
   own pace, too short to show the relay's.
 - **Reaching a waiting device** from a server takes 0.18 to 0.19 ms at the
-  median and 0.25 to 0.27 ms at p99, and a device reaching a server 0.22 to
-  0.23 ms and 0.33 to 0.38 ms: one hop through the relay, 76 to 118 µs of its
-  CPU each.
-- **30,000 devices subscribing at once** were all subscribed in each of five
+  median and 0.23 to 0.25 ms at p99, and a device reaching a server 0.22 ms
+  and 0.33 to 0.37 ms: one hop through the relay, 72 to 110 µs of its CPU
+  each.
+- **30,000 devices subscribing at once** were all subscribed in each of three
   runs. For such bursts the relay asks the kernel for an 8 MB UDP receive
-  buffer (`--receive-buffer`); with it the burst lost about 4,300 datagrams at
-  the relay's socket (median), which QUIC sent again. With the kernel's
-  default of about 200 KB, an earlier build lost 280,000, against 192,000 with
-  8 MB, and in some runs a few devices lost every try and were closed.
+  buffer (`--receive-buffer`); with it the burst, from 64 sockets, lost about
+  147,000 datagrams at the relay's socket (median), which QUIC sent again.
+  With the kernel's default of about 200 KB, an earlier build lost 280,000,
+  against 192,000 with 8 MB, and in some runs a few devices lost every try and
+  were closed.
 
 ## The location service
 
@@ -112,11 +117,11 @@ from another one, and one of another region that follows it, all on loopback.
 | 100,000 devices changing relay every second | 8 to 9 % of a core at each location server, about 0.4 µs a change; 0.2 ms behind at p99 and at most; none needed a new snapshot |
 | The same at the relay that pushes | 10 % of a core, 1.0 µs a move |
 | Finding a device in memory | 92 to 101 ns |
-| Lookups over the network, one at a time | 19,000 to 20,000 a second, answered in 52 µs at the median and 62 to 68 µs at p99, 21 µs of the server's CPU each |
+| Lookups over the network, one at a time | 21,600 to 21,700 a second, answered in 45 to 46 µs at the median and 62 to 68 µs at p99, 19 µs of the server's CPU each |
 | A location server of another region is told a million devices | in 0.20 to 0.22 s, 0.1 s of it waiting for more to send along; five million in 0.60 s |
 | The same with 200 ms there and back, simulated | a million in 5.4 s; five million in 19 s, also while 3,300 changes a second come; the one that tells is away from a 1 ms timer for 7.4 ms at most (30 ms once, with a build running beside it) |
 | Each server of another region that follows, at 4,000 changes a second | 17 to 24 bytes a change on the way to it, and 0.6 to 1.9 µs of CPU at the one that tells, with five following |
-| Lookups over the network, 64 waiting at once | 392,000 to 396,000 a second at 71 % of a core, 1.8 µs each; answered in 162 to 164 µs at the median and 289 to 291 µs at p99 |
+| Lookups over the network, 64 waiting at once | 573,000 to 577,000 a second at 67 to 68 % of a core, 1.2 µs each; answered in 110 µs at the median and 197 to 200 µs at p99 |
 
 The same test lets a core relay take that list as the list of a relay below,
 over a first link and then a second, as while the relay below changes links,
@@ -190,7 +195,7 @@ allowance (74,000 packets held back) and sent 176,600 of the 200,000
 datagrams a second it meant to.
 
 Since that run, a device's memory at the relay has halved on loopback (from 61
-KB to 33 KB with a waiting subscription; see [Why it is built this
+KB to 31 KB with a waiting subscription; see [Why it is built this
 way](design.md#own-copies-of-the-quic-and-tls-libraries)), and the default
 keep-alive went from 10 s to 25 s, which cuts the idle CPU by more than half:
 0.41 µs a device a second on AWS, measured on one core
@@ -298,8 +303,8 @@ alone, in brief; every figure and how it was measured is in
 For a million devices and a thousand calls, from the figures above, not a
 plan:
 
-- **Memory:** about 36 KB a device with a certificate on the current code, an
-  estimate from loopback, so about 36 GB, with the kernel's and the program's
+- **Memory:** about 34 KB a device with a certificate on the current code,
+  measured on loopback, so about 34 GB, with the kernel's and the program's
   own beside it; measured on AWS on older code, 65 KB and 62 GiB.
 - **Idle CPU:** at a 25 s keep-alive, about 0.4 cores.
 - **Voice:** 2,000 legs, a datagram every 20 ms each way, about 200,000

@@ -270,16 +270,21 @@ cost is measured: [Post-quantum key exchange](../running/relay/post-quantum.md).
 ## Own copies of the QUIC and TLS libraries
 
 **Chosen.** Three libraries are used as copies with changes:
-- `quinn-proto` with a fix that is upstream but in no release yet, and a
-  small change that lets rustls check a handshake more strictly;
-- `quinn` and `rustls` with changes of the project's own, which shrink what
-  they keep for each connection.
+- `quinn-proto` with a fix that is upstream but in no release yet, and three
+  small changes of the project's own: a stricter check of the handshake,
+  datagrams dropped once they are too old, and faster probing between relays;
+- `quinn`, changed so that one task drives all connections of an endpoint, in
+  place of a task for each, and hands the kernel many packets at a time;
+- `rustls`, changed to keep less for each connection.
 
-**Why.** The upstream fix saves about a fifth of the CPU of a connect. The
-changes in these copies, with others in the relay itself, halved the memory a
-device costs the relay: from 61 KB to 33 KB a device with a waiting
-subscription, on loopback. A new upstream release is taken by hand, with the
-changes carried over and measured before and after again. See
+**Why.** The upstream fix saves about a fifth of the CPU of a connect. One
+task for all connections of an endpoint, with one timer for all and many
+packets in one system call, saves between a tenth and a third of the CPU of a
+datagram: a full core carries 6,000 devices talking at once, and carried 4,000
+before. The other changes in these copies, with others in the relay itself,
+halved the memory a device costs the relay: from 61 KB to 31 KB a device with
+a waiting subscription, on loopback. A new upstream release is taken by hand,
+with the changes carried over and measured before and after again. See
 [vendor/README.md](../../vendor/README.md).
 
 ## Tested and measured, not argued

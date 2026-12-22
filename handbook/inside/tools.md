@@ -44,6 +44,7 @@ way; with `--drain` a drain instead.
 | `--subscribe` | 1 | A waiting subscription per device |
 | `--keepalive` | 25 | Seconds between keep-alives |
 | `--concurrency` | 8 | Connects at once |
+| `--sockets` | 64 | Sockets the devices share; with a few the load is slower than the relay |
 | `--reach` | 1000 | Devices reached each way |
 | `--auth` | 0 | 1: every device with its own certificate |
 | `--drain` | 0 | Drain at this many devices a second and measure the relay's CPU, instead of reaching devices; 0: no drain |
@@ -149,3 +150,5 @@ nothing).
 
 Bare QUIC with no MoQT: what idle connections and handshakes cost, over UDP
 buffer sizes, cores and sockets. `./run idle-cost` and `./run buffer-test`.
+One thread at a time serves a socket, so a side with one socket uses about one
+core for QUIC.

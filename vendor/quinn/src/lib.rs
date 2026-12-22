@@ -41,18 +41,17 @@
 #![warn(unreachable_pub)]
 #![warn(clippy::use_self)]
 
-use std::sync::Arc;
-
 mod connection;
 mod endpoint;
-// daphnis: the queue of events from the endpoint to each connection.
-mod events;
 mod incoming;
 mod mutex;
+// daphnis: the datagrams of many connections, read by one task.
+mod pool;
 mod recv_stream;
 mod runtime;
 mod send_stream;
-mod work_limiter;
+// daphnis: the timers of an endpoint's connections.
+mod wheel;
 
 #[cfg(not(wasm_browser))]
 pub(crate) use std::time::{Duration, Instant};
@@ -82,6 +81,7 @@ pub use crate::connection::{
 };
 pub use crate::endpoint::{Accept, Endpoint, EndpointStats};
 pub use crate::incoming::{Incoming, IncomingFuture, RetryError};
+pub use crate::pool::DatagramPool;
 pub use crate::recv_stream::{ReadError, ReadExactError, ReadToEndError, RecvStream, ResetError};
 #[cfg(feature = "runtime-async-std")]
 pub use crate::runtime::AsyncStdRuntime;
@@ -94,16 +94,6 @@ pub use crate::send_stream::{SendStream, StoppedError, WriteError};
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Debug)]
-enum ConnectionEvent {
-    Close {
-        error_code: VarInt,
-        reason: bytes::Bytes,
-    },
-    Proto(proto::ConnectionEvent),
-    Rebind(Arc<dyn AsyncUdpSocket>),
-}
 
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {
     udp::Transmit {
@@ -122,17 +112,3 @@ fn udp_ecn(ecn: proto::EcnCodepoint) -> udp::EcnCodepoint {
         proto::EcnCodepoint::Ce => udp::EcnCodepoint::Ce,
     }
 }
-
-/// Maximum number of datagrams processed in send/recv calls to make before moving on to other processing
-///
-/// This helps ensure we don't starve anything when the CPU is slower than the link.
-/// Value is selected by picking a low number which didn't degrade throughput in benchmarks.
-const IO_LOOP_BOUND: usize = 160;
-
-/// The maximum amount of time that should be spent in `recvmsg()` calls per endpoint iteration
-///
-/// 50us are chosen so that an endpoint iteration with a 50us sendmsg limit blocks
-/// the runtime for a maximum of about 100us.
-/// Going much lower does not yield any noticeable difference, since a single `recvmmsg`
-/// batch of size 32 was observed to take 30us on some systems.
-const RECV_TIME_BOUND: Duration = Duration::from_micros(50);

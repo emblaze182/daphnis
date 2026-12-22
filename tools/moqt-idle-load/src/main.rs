@@ -18,7 +18,7 @@
 //!                       [--relay-requests N] [--relay-streams N]
 //!                       [--relay-handshakes N]
 //!                       [--relay-handshakes-per-second N]
-//!                       [--relay-buffer BYTES]
+//!                       [--relay-buffer BYTES] [--sockets N]
 //!                       [--located 0|1] [--auth 0|1]
 //!                       [--key-exchange p256|hybrid-or-p256|hybrid]
 //!                       [--drain PACE [--drain-window S]]
@@ -38,7 +38,9 @@
 //! and its CPU is measured over `--drain-window` seconds of the drain.
 //! `--relay-buffer` is the relay's `--receive-buffer`; zero keeps the
 //! kernel's default. `relay_drops` counts the datagrams the kernel
-//! dropped at the relay's socket for a full buffer. A device that loses
+//! dropped at the relay's socket for a full buffer. `--sockets` is how
+//! many sockets the devices share: one thread at a time serves a socket,
+//! so with a few the load is slower than the relay. A device that loses
 //! its session before it has subscribed ends the run with an error that
 //! says how many, as does a wait for the subscriptions longer than
 //! `SUBSCRIBED_WITHIN`.
@@ -48,7 +50,7 @@
 //!
 //!     moqt-idle-load --part relay-host --control ADDRESS --listen ADDRESS
 //!     moqt-idle-load --part load --control ADDRESS --relay-ip IP
-//!                    [--cores N] [--sockets N] [--rate N] [--threads N]
+//!                    [--cores N] [--rate N] [--threads N]
 //!                    [--calls N,N,...] [--call-seconds S,S,...]
 //!                    [--restart kill|term,...] [--reconnect-start-ms MS]
 //!                    [--reconnect-max-ms MS] [--window-reset-after S]
@@ -135,12 +137,12 @@ struct Options {
     /// Devices sent away a second in a drain; zero for no drain.
     drain: u32,
     drain_window: u64,
-    /// Over a network: the relay's cores, the load's sockets, devices
-    /// connected a second (zero: as fast as `concurrency` allows) and the
-    /// load's threads (zero: one per CPU); the calls and restarts are in
-    /// `network::Plan`.
-    cores: usize,
+    /// The sockets the devices share.
     sockets: usize,
+    /// Over a network: the relay's cores, devices connected a second (zero:
+    /// as fast as `concurrency` allows) and the load's threads (zero: one
+    /// per CPU); the calls and restarts are in `network::Plan`.
+    cores: usize,
     rate: u64,
     threads: usize,
     /// What the devices offer for the key exchange.
@@ -794,12 +796,17 @@ async fn run(
         }
         None => client_config(roots, transport(1024, 1024, idle, keepalive)?)?,
     };
-    let endpoint = Endpoint::new(
-        EndpointConfig::default(),
-        None,
-        socket(options.buffer)?,
-        Arc::new(TokioRuntime),
-    )?;
+    // Several, as one thread at a time drives all connections of one.
+    let endpoints = (0..options.sockets)
+        .map(|_| {
+            Ok(Endpoint::new(
+                EndpointConfig::default(),
+                None,
+                socket(options.buffer)?,
+                Arc::new(TokioRuntime),
+            )?)
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
     let epoch = Instant::now();
 
     let memory_before = resident_bytes(relay_pid);
@@ -809,7 +816,7 @@ async fn run(
     let mut connecting = Vec::with_capacity(options.devices);
     for number in 0..options.devices {
         let permit = limit.clone().acquire_owned().await?;
-        let endpoint = endpoint.clone();
+        let endpoint = endpoints[number % endpoints.len()].clone();
         let certified = !device_configs.is_empty();
         let config = match device_configs.get(number) {
             Some(config) => config.clone(),
@@ -899,7 +906,7 @@ async fn run(
         0
     };
     let step = (options.devices / reach.max(1)).max(1);
-    let server = endpoint.connect_with(server_config, relay, "localhost")?;
+    let server = endpoints[0].connect_with(server_config, relay, "localhost")?;
     let server = Session::start(server.await?, Role::Client, vec![]).await?;
     let total = reach * options.rounds;
     let mut down = Vec::with_capacity(total);

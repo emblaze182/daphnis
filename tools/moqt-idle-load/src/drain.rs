@@ -245,6 +245,10 @@ impl quinn::AsyncUdpSocket for Deaf {
         self.0.try_send(transmit)
     }
 
+    fn try_send_many(&self, transmits: &[quinn::udp::Transmit]) -> std::io::Result<usize> {
+        self.0.try_send_many(transmits)
+    }
+
     fn poll_recv(
         &self,
         _: &mut std::task::Context,

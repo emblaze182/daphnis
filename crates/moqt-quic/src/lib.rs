@@ -130,6 +130,12 @@ fn code(value: u64) -> VarInt {
     VarInt::from_u64(value).unwrap_or(VarInt::MAX)
 }
 
+/// Whether a datagram is padding, which says nothing (11.5.2): for who
+/// reads a session's datagrams from a `quinn::DatagramPool`.
+pub fn is_padding(datagram: &[u8]) -> bool {
+    matches!(varint::get(datagram), Some((rules::PADDING_DATAGRAM, _)))
+}
+
 /// Polls a future once. `None` means it would have to wait.
 fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     let mut future = std::pin::pin!(future);
@@ -464,6 +470,7 @@ impl Session {
 
     /// Waits for the next object datagram, still encoded: read it with
     /// [`ObjectDatagram::decode`]. Padding datagrams are dropped (11.5.2).
+    /// Gets none once the connection's go to a `quinn::DatagramPool`.
     /// Cancel-safe.
     pub async fn read_datagram(&self) -> Result<Bytes, Error> {
         let shared = self.shared();
@@ -473,9 +480,8 @@ impl Session {
                 .read_datagram()
                 .await
                 .map_err(|_| shared.lost())?;
-            match varint::get(&datagram) {
-                Some((rules::PADDING_DATAGRAM, _)) => continue,
-                _ => return Ok(datagram),
+            if !is_padding(&datagram) {
+                return Ok(datagram);
             }
         }
     }

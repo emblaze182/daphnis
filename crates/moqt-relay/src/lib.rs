@@ -221,7 +221,7 @@ use rules::{Grants, Limited, RelayScopes, Rules, Serving, Want};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -2212,6 +2212,11 @@ struct Hub {
     /// for the end of its track ([`Arrivals`]).
     arrivals: ArrivalCounts,
     state: RefCell<State>,
+    /// The datagrams of all sessions, the sessions they come from, and
+    /// whether the task that passes them on has begun.
+    datagrams: quinn::DatagramPool,
+    passing: RefCell<HashMap<u64, Session>>,
+    passing_begun: Cell<bool>,
     sessions: Cell<u64>,
     datagrams_in: Cell<u64>,
     datagrams_out: Cell<u64>,
@@ -2628,6 +2633,7 @@ impl Relay {
         address: SocketAddr,
         server_name: &str,
     ) -> Result<(), Error> {
+        self.hub.begin_passing();
         let connection = endpoint
             .connect_with(config, address, server_name)
             .map_err(|error| Error::Closed(error.to_string()))?
@@ -2665,6 +2671,7 @@ impl Relay {
     /// ([`links`]). Must run inside a `tokio::task::LocalSet`.
     pub fn hold_links(&self, links: Vec<Link>, rules: HopRules) {
         let hub = &self.hub;
+        hub.begin_passing();
         let rules = Rc::new(rules);
         *hub.hop_rules.borrow_mut() = rules.clone();
         for link in links {
@@ -2683,6 +2690,7 @@ impl Relay {
     /// nothing to it. Must run inside a `tokio::task::LocalSet`.
     pub fn take_links_from_directors(&self, directed: Directed, rules: HopRules) {
         let hub = &self.hub;
+        hub.begin_passing();
         let rules = Rc::new(rules);
         *hub.hop_rules.borrow_mut() = rules.clone();
         hub.keep(spawn_local(judge_links(hub.clone(), rules.clone())));
@@ -2793,6 +2801,7 @@ impl Relay {
         if first {
             let (linked, links) = mpsc::unbounded_channel();
             *hub.peers_linked.borrow_mut() = Some(linked);
+            hub.begin_passing();
             hub.keep(spawn_local(serve_peers(hub.clone(), links)));
             hub.keep(spawn_local(follow_from_silent(hub.clone())));
         }
@@ -2833,6 +2842,7 @@ impl Relay {
     /// a `tokio::task::LocalSet`. The endpoint's server configuration comes
     /// from `moqt_quic::server_config`, so only the MoQT ALPN is accepted.
     pub async fn serve(&self, endpoint: quinn::Endpoint) {
+        self.hub.begin_passing();
         let mut stopped = self.hub.stopped.0.subscribe();
         loop {
             tokio::select! {
@@ -3818,6 +3828,10 @@ impl Hub {
     /// and not while it moves: a move finishes by itself. Gone, the track
     /// is looked for anew; ended, it ends.
     fn source_ended(self: &Rc<Self>, id: u64, uplink: (u64, u64), gone: bool) {
+        // What it sent last may have come together with its end.
+        let mut last = Vec::new();
+        self.datagrams.take(&mut last);
+        self.pass(&mut last);
         let ours = {
             let mut state = self.state.borrow_mut();
             let Some(mut track) = state.tracks.get_mut(&id) else {
@@ -4073,6 +4087,31 @@ const SETTLED_MARGIN: Duration = Duration::from_millis(100);
 const LINK_CHECK: Duration = Duration::from_millis(5);
 
 impl Hub {
+    /// Has the datagrams of all sessions passed on. Called by whatever
+    /// starts sessions, not by the sessions: those of a relay below have
+    /// a task set of their own ([`turns`]), which ends with it.
+    fn begin_passing(self: &Rc<Self>) {
+        if !self.passing_begun.replace(true) {
+            let pool = self.datagrams.clone();
+            self.keep(spawn_local(pass_datagrams(Rc::downgrade(self), pool)));
+        }
+    }
+
+    /// Passes on datagrams, each with the session it came from.
+    fn pass(&self, came: &mut Vec<(u64, Bytes)>) {
+        for (session_id, datagram) in came.drain(..) {
+            if moqt_quic::is_padding(&datagram) {
+                continue;
+            }
+            if let Err(error) = self.datagram(session_id, &datagram) {
+                if let Some(session) = self.passing.borrow().get(&session_id) {
+                    let close = Close::from(error);
+                    session.close(close.code, close.reason);
+                }
+            }
+        }
+    }
+
     /// Keeps a background task, to be aborted when the relay shuts down.
     /// Finished ones are let go now and then, so the list stays short.
     fn keep<T: 'static>(&self, task: tokio::task::JoinHandle<T>) {
@@ -6566,8 +6605,9 @@ fn reserved(namespace: &Namespace) -> bool {
             != Some(moqt_location::renewal::RELAY_NAMESPACE.as_bytes())
 }
 
-/// Serves one session until it ends: its datagrams, its requests and its
-/// subgroup streams. Every session runs here, the link to the relay above
+/// Serves one session until it ends: its requests and its subgroup
+/// streams. Its datagrams go to the hub's pool meanwhile ([`Passing`]).
+/// Every session runs here, the link to the relay above
 /// included. A device's limits rise only to the device maximums.
 async fn run_session(
     hub: &Rc<Hub>,
@@ -6590,16 +6630,9 @@ async fn run_session(
     connection.set_max_concurrent_bi_streams(requests.limit.into());
     let mut streams = Allowance::new(limits.streams_start, streams_max);
     connection.set_max_concurrent_uni_streams(streams.limit.into());
+    let _passing = Passing::begin(hub, session_id, session);
     loop {
         tokio::select! {
-            datagram = session.read_datagram() => {
-                let Ok(datagram) = datagram else { break };
-                if let Err(error) = hub.datagram(session_id, &datagram) {
-                    let close = Close::from(error);
-                    session.close(close.code, close.reason);
-                    break;
-                }
-            }
             // Each task is spawned as it is: a future wrapped in another
             // is held twice in the task.
             incoming = session.accept_request() => {
@@ -6626,6 +6659,41 @@ async fn run_session(
                 spawn_local(subgroup(hub.clone(), session_id, stream, open));
             }
         }
+    }
+}
+
+/// A session whose datagrams are passed on, while it is held.
+struct Passing<'a> {
+    hub: &'a Hub,
+    session_id: u64,
+}
+
+impl<'a> Passing<'a> {
+    /// The datagrams of all sessions go to one pool, read by one task: a
+    /// session's own is not woken for them.
+    fn begin(hub: &'a Hub, session_id: u64, session: &Session) -> Self {
+        debug_assert!(hub.passing_begun.get(), "nobody reads the pool");
+        hub.passing.borrow_mut().insert(session_id, session.clone());
+        session
+            .connection()
+            .pool_datagrams(&hub.datagrams, session_id);
+        Self { hub, session_id }
+    }
+}
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        self.hub.passing.borrow_mut().remove(&self.session_id);
+    }
+}
+
+/// Passes on the datagrams of all sessions, as many as came at a time.
+async fn pass_datagrams(hub: Weak<Hub>, pool: quinn::DatagramPool) {
+    let mut came = Vec::new();
+    loop {
+        pool.read(&mut came).await;
+        let Some(hub) = hub.upgrade() else { return };
+        hub.pass(&mut came);
     }
 }
 

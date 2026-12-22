@@ -100,12 +100,13 @@ async fn pair(
 #[tokio::test(flavor = "current_thread")]
 async fn an_idle_session_pair_keeps_little() {
     const SESSIONS: usize = 100;
-    // Measured 61,205 with the post-quantum hybrid our ends choose, steady
-    // within 15 bytes. It was 67,221 while rustls kept, on each side, its
+    // Measured 57,986 with the post-quantum hybrid our ends choose. It was
+    // 61,205 while each connection had a task, a timer and a socket handle
+    // of its own in quinn, and 67,221 while rustls kept, on each side, its
     // handshake input buffer (about 2,200 bytes with the hybrid), its list
     // of message spans (640) and its queue of messages to send (128). The
     // room left is less than the span list kept by either side.
-    const BOUND: isize = 61_800;
+    const BOUND: isize = 58_500;
 
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let certificate = CertificateDer::from(generated.cert.der().to_vec());

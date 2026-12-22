@@ -84,31 +84,61 @@ says.
 
 Licence: MIT OR Apache-2.0 (unchanged).
 
-Our own changes, not proposed upstream: they shrink what quinn keeps for
-each connection, which a relay with many idle connections pays once per
-connection. Find them with `grep -rn "daphnis:" vendor/quinn`. The copy
+Our own changes, not proposed upstream: one task drives all connections of
+an endpoint, in place of a task for each, and a connection at rest keeps
+little. Find them with `grep -rn "daphnis:" vendor/quinn`. The copy
 leaves out the crate's examples, benches and integration tests (its
 `examples/`, `benches/` and `tests/` folders), and its manifest no longer
 names them as targets. Its unit tests, `src/tests.rs`, are kept, with the
 dev-dependencies they need; they are not built with the workspace.
 
-- `src/connection.rs`: one send buffer per thread, shared by the
-  connections driven on it, in place of one per connection. A transmit is
-  built in it and sent at once; one that must wait for the socket is
-  copied into its connection until it went. A buffer per connection kept
-  the size of its largest burst, the handshake's, for the connection's
-  whole life.
-- `src/events.rs`, used in `src/endpoint.rs` and `src/connection.rs`: the
-  events the endpoint passes to a connection go through a queue of our
-  own, in place of an unbounded tokio channel, which took a block of 32
-  events, 6,688 bytes, at once for the connection's whole life. The queue
-  takes room as events come, and an emptied one keeps room for four. It
-  needs only `std`, so its tests run with the workspace, from
-  `crates/moqt-quic/tests/quinn_events.rs`. A connection's driver takes
-  at most 160 events at a time and then yields, as tokio's channel made
-  it do through the task's budget.
+- `src/endpoint.rs`, `EndpointDriver`: it takes turns. Each turn reads a
+  batch from the socket and gives the packets to their connections. Then it
+  looks once at each connection that got a packet, whose timer is due, or
+  that the application did something with: what it has to send, its timer,
+  what the application is to hear. Upstream, each connection is a task that
+  the endpoint wakes through a channel, with a timer and a handle on the
+  socket of its own. A turn looks at 256 connections at
+  most, and a connection stops sending after about 20 datagrams. All
+  connections of an endpoint are so served by one thread at a time, their
+  handshakes included: a program that wants several threads gives each an
+  endpoint of its own, as a relay does.
+- What the connections send in a turn is collected, 16 transmits at a
+  time, and handed to the socket together. What a full socket does not
+  take stays there and goes first; meanwhile packets are still read and
+  timers still run. Answers of the endpoint itself, such as a refusal or a
+  Retry, are sent at once, and dropped if the socket is full, as upstream.
+- `src/connection.rs` has no driver any more: whatever the application does
+  that the driver has to act on puts the connection on the driver's list,
+  once, and wakes the driver if it rests. The locks are taken in one order:
+  endpoint, connection, then the list or a pool.
+- `src/mutex.rs` and `EndpointInner::state`: a lock is taken also after a
+  panic of whoever held it. A panic in the driver so ends its connections;
+  a second one, while they are told, would end the process.
+- `src/wheel.rs`: the timers of all connections, in buckets of a
+  millisecond, 24 bytes a connection. It needs only `std`, so its tests run
+  with the workspace, from `crates/moqt-quic/tests/quinn_wheel.rs`.
+- `src/pool.rs`, `Connection::pool_datagrams`: the datagrams of many
+  connections go to one `DatagramPool`, each with the number its connection
+  was given, and one task reads them all. A pool nobody reads keeps 16,384
+  and drops what comes after. The tasks that streams wake may have their
+  turn before the reader: one that ends what datagrams belong to calls
+  `DatagramPool::take` first.
+- `src/runtime.rs`, `Runtime::come_back`: how a driver with more to do
+  lets others go first. With tokio it is `yield_now`: a task that wakes
+  itself is polled again up to 61 times before the thread's main future.
+- Gone with the task of each connection: its tracing span, `drive`, and
+  upstream's `src/work_limiter.rs`.
 - `src/connection.rs`: `send_datagram_until`, `set_probe_every`, `ping` and
   `awaits_answer` pass on what our `quinn-proto` offers.
+- `src/runtime.rs`, `AsyncUdpSocket::try_send_many`: many datagrams, to
+  any addresses, in one call. By itself it is a loop over `try_send`; on
+  Linux `src/runtime/tokio.rs` hands the kernel up to 64 at once
+  (`sendmmsg`, for which `libc` is a dependency there), with all that
+  quinn-udp's own send says of each. What the kernel refuses goes to
+  quinn-udp's send, whose handling of errors stays the only one: when
+  quinn-udp is updated, compare what its `prepare_msg` writes. Its tests are
+  in `crates/moqt-quic/tests/send_many.rs`.
 
 When quinn is updated, carry these changes over or drop them, and measure
 `crates/moqt-quic/tests/footprint.rs` before and after.

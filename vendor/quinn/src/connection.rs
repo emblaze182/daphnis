@@ -2,7 +2,6 @@ use std::{
     any::Any,
     fmt,
     future::Future,
-    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -16,21 +15,15 @@ use bytes::Bytes;
 use pin_project_lite::pin_project;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
-use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
-use tracing::{Instrument, Span, debug_span};
+use tokio::sync::{Notify, futures::Notified, oneshot};
 
 use crate::{
-    ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt,
-    events::EventReceiver,
-    mutex::Mutex,
-    recv_stream::RecvStream,
-    runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
-    send_stream::SendStream,
-    udp_transmit,
+    Duration, Instant, VarInt, endpoint::ToDriver, mutex::Mutex, pool::DatagramPool,
+    recv_stream::RecvStream, send_stream::SendStream,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId,
+    congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -42,42 +35,40 @@ pub struct Connecting {
 }
 
 impl Connecting {
+    /// daphnis: with the connection itself, for the endpoint's driver, which it has to be handed to
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: EventReceiver<ConnectionEvent>,
-        socket: Arc<dyn AsyncUdpSocket>,
-        runtime: Arc<dyn Runtime>,
-    ) -> Self {
+        to_driver: Arc<ToDriver>,
+    ) -> (Self, Arc<ConnectionInner>) {
         let (on_handshake_data_send, on_handshake_data_recv) = oneshot::channel();
         let (on_connected_send, on_connected_recv) = oneshot::channel();
-        let conn = ConnectionRef::new(
-            handle,
-            conn,
-            endpoint_events,
-            conn_events,
-            on_handshake_data_send,
-            on_connected_send,
-            socket,
-            runtime.clone(),
-        );
-
-        let driver = ConnectionDriver::new(conn.clone());
-        runtime.spawn(Box::pin(
-            async {
-                if let Err(e) = driver.await {
-                    tracing::error!("I/O error: {e}");
-                }
-            }
-            .instrument(Span::current()),
-        ));
-
-        Self {
-            conn: Some(conn),
+        let conn = Arc::new(ConnectionInner {
+            state: Mutex::new(State {
+                inner: conn,
+                handle,
+                queued: false,
+                to_driver,
+                pool: None,
+                on_handshake_data: Some(on_handshake_data_send),
+                on_connected: Some(on_connected_send),
+                connected: false,
+                blocked_writers: FxHashMap::default(),
+                blocked_readers: FxHashMap::default(),
+                stopped: FxHashMap::default(),
+                error: None,
+            }),
+            shared: Shared {
+                ref_count: AtomicUsize::new(1),
+                ..Shared::default()
+            },
+        });
+        let connecting = Self {
+            conn: Some(ConnectionRef(conn.clone())),
             connected: on_connected_recv,
             handshake_data_ready: Some(on_handshake_data_recv),
-        }
+        };
+        (connecting, conn)
     }
 
     /// Convert into a 0-RTT or 0.5-RTT connection at the cost of weakened security
@@ -226,71 +217,6 @@ impl Future for ZeroRttAccepted {
     }
 }
 
-/// A future that drives protocol logic for a connection
-///
-/// This future handles the protocol logic for a single connection, routing events from the
-/// `Connection` API object to the `Endpoint` task and the related stream-related interfaces.
-/// It also keeps track of outstanding timeouts for the `Connection`.
-///
-/// If the connection encounters an error condition, this future will yield an error. It will
-/// terminate (yielding `Ok(())`) if the connection was closed without error. Unlike other
-/// connection-related futures, this waits for the draining period to complete to ensure that
-/// packets still in flight from the peer are handled gracefully.
-#[must_use = "connection drivers must be spawned for their connections to function"]
-#[derive(Debug)]
-struct ConnectionDriver {
-    conn: ConnectionRef,
-    span: Span,
-}
-
-impl ConnectionDriver {
-    fn new(conn: ConnectionRef) -> Self {
-        let span = {
-            let conn = &mut conn.state.lock("poll");
-            debug_span!("drive", id = conn.handle.0)
-        };
-
-        Self { conn, span }
-    }
-}
-
-impl Future for ConnectionDriver {
-    type Output = Result<(), io::Error>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let conn = &mut *self.conn.state.lock("poll");
-        let _guard = self.span.enter();
-
-        let mut keep_going = match conn.process_conn_events(&self.conn.shared, cx) {
-            Ok(more) => more,
-            Err(e) => {
-                conn.terminate(e, &self.conn.shared);
-                return Poll::Ready(Ok(()));
-            }
-        };
-        keep_going |= conn.drive_transmit(cx)?;
-        // If a timer expires, there might be more to transmit. When we transmit something, we
-        // might need to reset a timer. Hence, we must loop until neither happens.
-        keep_going |= conn.drive_timer(cx);
-        conn.forward_endpoint_events();
-        conn.forward_app_events(&self.conn.shared);
-
-        if !conn.inner.is_drained() {
-            if keep_going {
-                // If the connection hasn't processed all tasks, schedule it again
-                cx.waker().wake_by_ref();
-            } else {
-                conn.driver = Some(cx.waker().clone());
-            }
-            return Poll::Pending;
-        }
-        if conn.error.is_none() {
-            unreachable!("drained connections always have an error");
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
 /// A QUIC connection.
 ///
 /// If all references to a connection (including every clone of the `Connection` handle, streams of
@@ -370,6 +296,14 @@ impl Connection {
             conn: &self.0,
             notify: self.0.shared.datagram_received.notified(),
         }
+    }
+
+    /// daphnis: from now on this connection's datagrams go to `pool`, each with `number`, and
+    /// [`read_datagram()`](Self::read_datagram) gets none; those that wait already go there too
+    pub fn pool_datagrams(&self, pool: &DatagramPool, number: u64) {
+        let conn = &mut *self.0.state.lock("pool_datagrams");
+        conn.pool = Some((pool.clone(), number));
+        conn.wake();
     }
 
     /// Wait for the connection to be closed for any reason
@@ -926,43 +860,6 @@ impl Future for SendDatagram<'_> {
 pub(crate) struct ConnectionRef(Arc<ConnectionInner>);
 
 impl ConnectionRef {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        handle: ConnectionHandle,
-        conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: EventReceiver<ConnectionEvent>,
-        on_handshake_data: oneshot::Sender<()>,
-        on_connected: oneshot::Sender<bool>,
-        socket: Arc<dyn AsyncUdpSocket>,
-        runtime: Arc<dyn Runtime>,
-    ) -> Self {
-        Self(Arc::new(ConnectionInner {
-            state: Mutex::new(State {
-                inner: conn,
-                driver: None,
-                handle,
-                on_handshake_data: Some(on_handshake_data),
-                on_connected: Some(on_connected),
-                connected: false,
-                timer: None,
-                timer_deadline: None,
-                conn_events,
-                endpoint_events,
-                blocked_writers: FxHashMap::default(),
-                blocked_readers: FxHashMap::default(),
-                stopped: FxHashMap::default(),
-                error: None,
-                io_poller: socket.clone().create_io_poller(),
-                socket,
-                runtime,
-                send_buffer: Vec::new(),
-                buffered_transmit: None,
-            }),
-            shared: Shared::default(),
-        }))
-    }
-
     fn stable_id(&self) -> usize {
         &*self.0 as *const _ as usize
     }
@@ -1020,173 +917,29 @@ pub(crate) struct Shared {
     ref_count: AtomicUsize,
 }
 
+/// daphnis: a connection's state has no task, timer or socket of its own: the endpoint's driver
+/// has them for all.
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
-    driver: Option<Waker>,
     handle: ConnectionHandle,
+    /// Whether the driver has it on its list: once is enough.
+    pub(crate) queued: bool,
+    to_driver: Arc<ToDriver>,
+    /// Where its datagrams go, and the number they carry there.
+    pub(crate) pool: Option<(DatagramPool, u64)>,
     on_handshake_data: Option<oneshot::Sender<()>>,
     on_connected: Option<oneshot::Sender<bool>>,
     connected: bool,
-    timer: Option<Pin<Box<dyn AsyncTimer>>>,
-    timer_deadline: Option<Instant>,
-    /// daphnis: our queue, which keeps little while idle, in place of an
-    /// unbounded tokio channel.
-    conn_events: EventReceiver<ConnectionEvent>,
-    endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
-    socket: Arc<dyn AsyncUdpSocket>,
-    io_poller: Pin<Box<dyn UdpPoller>>,
-    runtime: Arc<dyn Runtime>,
-    /// daphnis: the bytes of `buffered_transmit` only; empty, with no
-    /// capacity, otherwise. Transmits are built in `SEND_BUFFER`.
-    send_buffer: Vec<u8>,
-    /// We buffer a transmit when the underlying I/O would block
-    buffered_transmit: Option<proto::Transmit>,
-}
-
-thread_local! {
-    /// daphnis: one send buffer per thread, shared by the connections
-    /// driven on it. A transmit is built here and sent at once; only one
-    /// that must wait for the socket is copied into its connection. A
-    /// buffer per connection kept the size of its largest burst, the
-    /// handshake's, for the connection's whole life.
-    static SEND_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl State {
-    fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
-        let now = self.runtime.now();
-        let mut transmits = 0;
-
-        let max_datagrams = self
-            .socket
-            .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
-
-        loop {
-            // daphnis: a transmit that could not go before goes first,
-            // from the connection's own buffer, which is freed once it
-            // went.
-            if let Some(t) = self.buffered_transmit.take() {
-                let own = std::mem::take(&mut self.send_buffer);
-                if !self.send_transmit(cx, &t, &own[..t.size])? {
-                    self.send_buffer = own;
-                    self.buffered_transmit = Some(t);
-                    return Ok(false);
-                }
-            }
-
-            let sent = SEND_BUFFER.with_borrow_mut(|buffer| -> io::Result<Option<usize>> {
-                buffer.clear();
-                buffer.reserve(self.inner.current_mtu() as usize);
-                let Some(t) = self.inner.poll_transmit(now, max_datagrams, buffer) else {
-                    return Ok(None);
-                };
-                let count = match t.segment_size {
-                    None => 1,
-                    Some(s) => t.size.div_ceil(s), // round up
-                };
-                if !self.send_transmit(cx, &t, &buffer[..t.size])? {
-                    // daphnis: the socket cannot take it now; its bytes
-                    // wait in the connection, as the shared buffer is for
-                    // the next transmit, maybe another connection's.
-                    self.send_buffer = buffer[..t.size].to_vec();
-                    self.buffered_transmit = Some(t);
-                }
-                Ok(Some(count))
-            })?;
-            let Some(count) = sent else { break };
-            transmits += count;
-            if self.buffered_transmit.is_some() {
-                return Ok(false);
-            }
-
-            if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                // TODO: What isn't ideal here yet is that if we don't poll all
-                // datagrams that could be sent we don't go into the `app_limited`
-                // state and CWND continues to grow until we get here the next time.
-                // See https://github.com/quinn-rs/quinn/issues/1126
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// daphnis: sends one transmit. False when the socket cannot take it
-    /// now: a wakeup is then registered, and the caller keeps the
-    /// transmit.
-    fn send_transmit(
-        &mut self,
-        cx: &mut Context,
-        t: &proto::Transmit,
-        bytes: &[u8],
-    ) -> io::Result<bool> {
-        loop {
-            if self.io_poller.as_mut().poll_writable(cx)?.is_pending() {
-                return Ok(false);
-            }
-            match self.socket.try_send(&udp_transmit(t, bytes)) {
-                Ok(()) => return Ok(true),
-                // We thought the socket was writable, but it wasn't. Retry so that either another
-                // `poll_writable` call determines that the socket is indeed not writable and
-                // registers us for a wakeup, or the send succeeds if this really was just a
-                // transient failure.
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn forward_endpoint_events(&mut self) {
-        while let Some(event) = self.inner.poll_endpoint_events() {
-            // If the endpoint driver is gone, noop.
-            let _ = self.endpoint_events.send((self.handle, event));
-        }
-    }
-
-    /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
-    /// daphnis: true when it stopped at `IO_LOOP_BOUND` events, with more
-    /// perhaps left: the driver then yields and comes back, as tokio's
-    /// channel made it do through the task's budget; our queue has none.
-    fn process_conn_events(
-        &mut self,
-        shared: &Shared,
-        cx: &mut Context,
-    ) -> Result<bool, ConnectionError> {
-        for _ in 0..IO_LOOP_BOUND {
-            match self.conn_events.poll_recv(cx) {
-                Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
-                    self.socket = socket;
-                    self.io_poller = self.socket.clone().create_io_poller();
-                    self.inner.local_address_changed();
-                }
-                Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
-                    self.inner.handle_event(event);
-                }
-                Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
-                    self.close(error_code, reason, shared);
-                }
-                Poll::Ready(None) => {
-                    return Err(ConnectionError::TransportError(proto::TransportError {
-                        code: proto::TransportErrorCode::INTERNAL_ERROR,
-                        frame: None,
-                        reason: "endpoint driver future was dropped".to_string(),
-                    }));
-                }
-                Poll::Pending => {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn forward_app_events(&mut self, shared: &Shared) {
+    /// Tells the application what happened.
+    pub(crate) fn forward_app_events(&mut self, shared: &Shared) {
         while let Some(event) = self.inner.poll() {
             use proto::Event::*;
             match event {
@@ -1219,6 +972,8 @@ impl State {
                 Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
                     shared.stream_incoming[Dir::Bi as usize].notify_waiters();
                 }
+                // daphnis: the driver takes a pooled connection's datagrams itself.
+                DatagramReceived if self.pool.is_some() => {}
                 DatagramReceived => {
                     shared.datagram_received.notify_waiters();
                 }
@@ -1239,58 +994,15 @@ impl State {
         }
     }
 
-    fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.inner.poll_timeout() else {
-            self.timer_deadline = None;
-            return false;
-        };
-
-        // Use the clock rather than the async timer to detect expiry: Sleep::poll
-        // respects Tokio's cooperative budget and can return Pending for elapsed
-        // deadlines.
-        let now = self.runtime.now();
-        if now >= deadline {
-            self.inner.handle_timeout(now);
-            self.timer_deadline = None;
-            return true;
-        }
-
-        match &mut self.timer {
-            // Avoid resetting the timer when the deadline is unchanged.
-            Some(delay) if self.timer_deadline != Some(deadline) => {
-                delay.as_mut().reset(deadline);
-            }
-            None => {
-                self.timer = Some(self.runtime.new_timer(deadline));
-            }
-            _ => {}
-        }
-        self.timer_deadline = Some(deadline);
-
-        let delay = self
-            .timer
-            .as_mut()
-            .expect("timer must exist in this state")
-            .as_mut();
-        if delay.poll(cx).is_pending() {
-            return false;
-        }
-
-        // The deadline elapsed in the window between the clock check and poll.
-        self.inner.handle_timeout(self.runtime.now());
-        self.timer_deadline = None;
-        true
-    }
-
-    /// Wake up a blocked `Driver` task to process I/O
+    /// Has the endpoint's driver look at this connection.
     pub(crate) fn wake(&mut self) {
-        if let Some(x) = self.driver.take() {
-            x.wake();
+        if !std::mem::replace(&mut self.queued, true) {
+            self.to_driver.add(self.handle);
         }
     }
 
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
-    fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
+    pub(crate) fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
         self.error = Some(reason.clone());
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
@@ -1310,8 +1022,9 @@ impl State {
         shared.closed.notify_waiters();
     }
 
-    fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
-        self.inner.close(self.runtime.now(), error_code, reason);
+    pub(crate) fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
+        self.inner
+            .close(self.to_driver.runtime.now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }
@@ -1329,17 +1042,6 @@ impl State {
             Ok(())
         } else {
             Err(())
-        }
-    }
-}
-
-impl Drop for State {
-    fn drop(&mut self) {
-        if !self.inner.is_drained() {
-            // Ensure the endpoint can tidy up
-            let _ = self
-                .endpoint_events
-                .send((self.handle, proto::EndpointEvent::drained()));
         }
     }
 }
@@ -1391,16 +1093,3 @@ pub enum SendDatagramError {
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
 }
-
-/// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
-///
-/// This limits the amount of CPU resources consumed by datagram generation,
-/// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
-
-/// The maximum amount of datagrams that are sent in a single transmit
-///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;

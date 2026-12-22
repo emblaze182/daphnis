@@ -201,6 +201,10 @@ impl quinn::Runtime for Runtime {
     fn now(&self) -> std::time::Instant {
         quinn::TokioRuntime.now()
     }
+
+    fn come_back(&self, cx: &mut std::task::Context) {
+        quinn::TokioRuntime.come_back(cx);
+    }
 }
 
 /// One UDP socket per core, all on `address` (a port of 0 takes a free

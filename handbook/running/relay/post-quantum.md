@@ -176,7 +176,7 @@ certificates:
 
 The hybrid first cost 5.9 KB a device, kept for the session's life:
 buffers the larger handshake had filled. With our copies of quinn and
-rustls, which let them go after the handshake, it costs 0.09 KB
+rustls, which keep none of them after the handshake, it costs 0.09 KB
 ([below](#what-was-changed-to-make-it-cheap)). Devices that show a
 certificate each keep more: 37.0 KB on P-256 and 38.7 KB on the hybrid
 with a waiting SUBSCRIBE, measured before the change to rustls and not
@@ -277,8 +277,9 @@ rustls kept for the connection's whole life:
   about 2,200 bytes with the hybrid; its list of message spans (640
   bytes) and its queue of messages to send (128 bytes).
 
-Our copies of quinn and rustls let them go
-([vendor/README.md](../../../vendor/README.md)). They saved memory with
+Our copy of quinn has no send buffer for a connection any more: a few serve
+all connections of an endpoint. Our copy of rustls lets its own go after the
+handshake ([vendor/README.md](../../../vendor/README.md)). This saved memory with
 the classical exchange too: a device keeps 20 to 25 % less with the quinn
 changes (measured with X25519), and on P-256 1.3 KB less again with the
 rustls change.

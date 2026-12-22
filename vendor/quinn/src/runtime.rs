@@ -28,6 +28,10 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     fn now(&self) -> Instant {
         Instant::now()
     }
+    /// daphnis: have the task of `cx` polled again, after the others that are ready
+    fn come_back(&self, cx: &mut Context) {
+        cx.waker().wake_by_ref();
+    }
 }
 
 /// Abstract implementation of an async timer for runtime independence
@@ -57,6 +61,23 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
     /// If this returns [`io::ErrorKind::WouldBlock`], [`UdpPoller::poll_writable`] must be called
     /// to register the calling task to be woken when a send should be attempted again.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()>;
+
+    /// daphnis: Send many `transmits`, in order, with as few system calls as the socket can
+    ///
+    /// `Ok(n)` says that the first `n` are done with: sent, or dropped for an error that
+    /// [`Self::try_send`] drops them for too. Fewer than all are done only if the socket takes no
+    /// more for now. Its readiness is cleared then, as it is with [`io::ErrorKind::WouldBlock`],
+    /// which is returned only if none went.
+    fn try_send_many(&self, transmits: &[Transmit<'_>]) -> io::Result<usize> {
+        for (done, transmit) in transmits.iter().enumerate() {
+            match self.try_send(transmit) {
+                Ok(()) => {}
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => return Ok(done),
+            }
+        }
+        Ok(transmits.len())
+    }
 
     /// Receive UDP datagrams, or register to be woken if receiving may succeed in the future
     fn poll_recv(

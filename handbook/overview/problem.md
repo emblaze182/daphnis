@@ -116,11 +116,11 @@ Measured with the project's own load tools ([Capacity](capacity.md)):
 - **One server, a million devices:** a 16-vCPU server on AWS held a million
   devices, each with its own checked certificate, plus a thousand calls, on
   about four of its fifteen relay cores and half its memory.
-- **One core, 4,000 voices:** one relay core forwards voice for about 4,000
+- **One core, 6,000 voices:** one relay core forwards voice for about 6,000
   devices talking at once, on loopback on an Apple M4 Max. A core of the AWS
-  servers measured needs two to three times the CPU for the same.
+  servers measured needed two to four times the CPU, on older code.
 - **A million devices in a location server:** about 120 bytes each; one is
-  found in 92 to 101 ns, and one server answers about 390,000 lookups a second,
+  found in 92 to 101 ns, and one server answers about 570,000 lookups a second,
   64 of them waiting at once, on loopback.
 - **Maintenance:** a relay of 150,000 devices drained with calls running cut
   no device and lost no voice up to 600 calls.

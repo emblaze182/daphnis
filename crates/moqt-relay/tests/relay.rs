@@ -702,6 +702,44 @@ async fn a_track_the_publisher_ends_is_ended_for_its_subscribers() {
     .await
 }
 
+/// Voice sent just before the publisher ends its track is still passed on,
+/// also when both reach the relay in one packet.
+#[tokio::test]
+async fn the_last_voice_before_the_publisher_ends_a_track_is_passed_on() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let subscriber = fixture.client().await;
+        for call in 0..20 {
+            let subscribing =
+                subscriber.subscribe(device(1), b"voice".to_vec(), Parameters::default());
+            let accepting = accept_subscribe(&publisher, b"voice", call);
+            let (subscription, upstream) =
+                within(async { tokio::join!(subscribing, accepting) }).await;
+            let mut subscription = subscription.unwrap();
+            for group in 0..3 {
+                publisher
+                    .send_object(&voice(call, group, b"20 ms"))
+                    .unwrap();
+            }
+            upstream
+                .done(publish_done::TRACK_ENDED, 0, "call over")
+                .await
+                .unwrap();
+            for group in 0..3 {
+                let datagram = within(subscriber.read_datagram()).await.unwrap();
+                let object = ObjectDatagram::decode(&datagram).unwrap();
+                assert_eq!(object.group, group, "call {call}");
+            }
+            within(subscription.done()).await.unwrap();
+        }
+    })
+    .await
+}
+
 /// PUBLISH_DONE counts the publisher's subgroup streams (9.9) and may
 /// overtake the last of them on its way: the relay waits for them, so the
 /// subscriber gets every object and the count of what it got.

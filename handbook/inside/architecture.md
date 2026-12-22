@@ -24,7 +24,10 @@ A relay runs on one thread, inside a Tokio `LocalSet`, with all its state on
 that thread and no locks. Its state is one `Hub`: the sessions, the tracks
 and their subscribers, the waiting subscriptions, the rules, the links up,
 the peers, the counters. Every session is a task on the same thread; they
-share the hub through `Rc` and `RefCell`, never across threads.
+share the hub through `Rc` and `RefCell`, never across threads. A session's
+task sleeps while voice passes: one task of our `quinn` copy drives all
+connections of an endpoint, and one task of the relay passes the datagrams of
+all sessions on.
 
 `--cores N` runs N such relays, one a pinned thread, all on one UDP port. A
 small classic BPF program in the kernel hands each packet to its core by the
@@ -38,17 +41,23 @@ over QUIC, like another core relay; without lookups it does not reach them.
 
 ## What happens to a datagram
 
-1. quinn reads the UDP packet and gives the session its DATAGRAM frame.
-2. The relay reads the object datagram's header and finds the track by its
-   alias.
+1. quinn's driver reads a batch from the socket, gives each packet to its
+   connection, and puts the DATAGRAM frames of all of them in one pool, each
+   with its session's number.
+2. The relay's reader takes what is in the pool. For each it reads the object
+   datagram's header and finds the track by its alias. Before a track ends,
+   what still waits in the pool is passed on.
 3. It writes the header once with the alias its subscribers know (every
    subscriber of a track gets the same alias) and hands the same bytes to each
    live subscriber's connection, without waiting. What a connection cannot
    send yet waits in its send buffer, 1 MiB; when that is full, the oldest are
    dropped, and quinn does not say so, so they are not counted.
+4. The driver collects what all these connections have to send and hands it to
+   the kernel, on Linux up to 16 sends in one system call.
 
-That is about 4 to 5 µs of one busy core on a desktop machine, 7.5 to 13 µs on
-a cloud server's core ([Capacity](../overview/capacity.md)).
+That is about 3 to 5 µs of one busy core on a desktop machine, and was 7.5 to
+13 µs on a cloud server's core before one task drove all connections
+([Capacity](../overview/capacity.md)).
 
 Subgroup streams go one stream per subscriber, each object checked and passed
 on as sent. A subscriber that cannot take a stream at once loses that stream,
@@ -78,8 +87,8 @@ so it delays nobody else.
 Sizes of the structures kept per connection are asserted in tests
 (`crates/moqt-quic/tests/footprint.rs`): the pair of QUIC connections and
 sessions one device costs, client and server together, must stay under a
-bound, so a change that grows it fails a test. The relay keeps about 25 KB a
-device that holds no subscription and 33 KB with a waiting one, measured with
+bound, so a change that grows it fails a test. The relay keeps about 23.5 KB a
+device that holds no subscription and 31 KB with a waiting one, measured with
 10,000 devices. The structures held many times over (a relay's tracks and
 their subscribers, the location table's parts and entries) have their sizes
 asserted in the code as measured on 64 bits; a 32-bit build, smaller, is

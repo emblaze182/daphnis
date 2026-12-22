@@ -28,7 +28,7 @@ lines.
 |---|---|
 | `datagrams_in` | Datagrams received |
 | `datagrams_out` | Datagrams sent, counted per subscriber |
-| `datagrams_dropped` | Datagrams for no known track, too large for a subscriber's path, or for a connection already closed. Those pushed out of a slow subscriber's send buffer are not counted |
+| `datagrams_dropped` | Datagrams for no known track, too large for a subscriber's path, or for a connection already closed. Not counted: those pushed out of a slow subscriber's send buffer, or too old once they could be sent, and those that come while 16,384 already wait to be passed on |
 | `streams_in` | Subgroup streams received |
 | `streams_out` | Subgroup streams opened, counted per subscriber |
 | `streams_dropped` | Subgroup streams a subscriber had no free stream for within 2 s, or lost for being too far behind |

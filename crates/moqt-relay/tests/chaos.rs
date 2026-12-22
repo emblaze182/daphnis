@@ -133,6 +133,13 @@ impl quinn::AsyncUdpSocket for Silenceable {
         self.inner.try_send(transmit)
     }
 
+    fn try_send_many(&self, transmits: &[quinn::udp::Transmit]) -> std::io::Result<usize> {
+        if self.silent.load(Ordering::Relaxed) {
+            return Ok(transmits.len());
+        }
+        self.inner.try_send_many(transmits)
+    }
+
     fn poll_recv(
         &self,
         cx: &mut std::task::Context,
