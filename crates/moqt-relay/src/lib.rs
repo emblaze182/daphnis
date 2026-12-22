@@ -6838,9 +6838,16 @@ async fn request(
             if from_above {
                 let track_alias = hub.state.borrow_mut().next_id();
                 let active = || active_link(hub.clone(), session_id);
+                // Our own clock is the one that counts while it is
+                // synchronised, whatever a relay above says.
+                let told = if hub.limits.clock.synchronised() {
+                    None
+                } else {
+                    moqt_location::time_of(session.peer_setup())
+                };
                 return locations
                     .feed
-                    .serve(request, &session, track_alias, active)
+                    .serve(request, &session, track_alias, told, active)
                     .await;
             }
             let refused = refusal(request_error::UNAUTHORIZED, "only the relay above");

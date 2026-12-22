@@ -464,3 +464,94 @@ async fn a_relay_says_its_time_only_while_its_clock_is_synchronised() {
     })
     .await;
 }
+
+/// A relay above, played by hand, which gives `time` in its SETUP. `connect`
+/// is the relay below it: it gets the address and what to connect with.
+async fn above_with<Below: Future<Output = ()> + 'static>(
+    time: u64,
+    connect: impl FnOnce(quinn::ClientConfig, SocketAddr) -> Below,
+) -> Session {
+    let (endpoint, certificate) = location_endpoint();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let limits = transport(8, 8, Duration::from_secs(10), None).unwrap();
+    let config = client_config(roots, limits).unwrap();
+    spawn_local(connect(config, endpoint.local_addr().unwrap()));
+    let connection = within(endpoint.accept()).await.unwrap().await.unwrap();
+    let options = vec![
+        implementation_option(),
+        moqt::KeyValue::Int(moqt_location::TIME_OPTION, time),
+    ];
+    within(Session::start(connection, Role::Server, options))
+        .await
+        .unwrap()
+}
+
+/// Asks the relay `r1` below for its location feed: the number of its first
+/// group.
+async fn first_group(above: &Session) -> u64 {
+    let asking = above.subscribe(
+        moqt_location::track_namespace("r1"),
+        moqt_location::TRACK_NAME.to_vec(),
+        moqt::Parameters::default(),
+    );
+    let _subscription = within(asking).await.unwrap();
+    let stream = within(above.accept_subgroup()).await.unwrap();
+    stream.header.group
+}
+
+/// A relay below numbers its feed by its own clock while that is
+/// synchronised, or one relay above with a wrong clock could push its count
+/// ahead for good. While it is not, the time from above counts.
+#[tokio::test]
+async fn a_relay_below_numbers_its_feed_by_the_time_from_above_if_its_own_is_unsure() {
+    run(async {
+        for (clock, by_above) in [(Clock::Unsynchronised, true), (Clock::Synchronised, false)] {
+            let below = NamedRelay::start_with(Limits {
+                clock,
+                ..Limits::default()
+            });
+            let time = moqt_location::now_ms() + 100_000;
+            let (relay, endpoint) = (below.relay.clone(), below.endpoint.clone());
+            let above = above_with(time, |config, address| async move {
+                let _ = relay
+                    .connect_upstream(&endpoint, config, address, "localhost")
+                    .await;
+            })
+            .await;
+            let group = first_group(&above).await;
+            assert_eq!(group >= time, by_above, "{clock:?}: {group}, told {time}");
+        }
+    })
+    .await;
+}
+
+/// The feed of a link that becomes active later starts under what the time
+/// told has become by then.
+#[tokio::test]
+async fn the_time_from_above_goes_on_until_the_link_is_active() {
+    run(async {
+        const STANDBY: Duration = Duration::from_millis(300);
+        let time = moqt_location::now_ms() + 100_000;
+        let above = above_with(time, |config, address| async move {
+            let endpoint = Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+            let connecting = endpoint.connect_with(config, address, "localhost");
+            let connection = connecting.unwrap().await.unwrap();
+            let options = vec![implementation_option()];
+            let session = Session::start(connection, Role::Client, options);
+            let session = session.await.unwrap();
+            let asked = session.accept_request().await.unwrap();
+            let request = asked.request().await.unwrap().unwrap();
+            let told = moqt_location::time_of(session.peer_setup());
+            assert_eq!(told, Some(time));
+            let active = || tokio::time::sleep(STANDBY);
+            moqt_location::Feed::new()
+                .serve(request, &session, 1, told, active)
+                .await;
+        })
+        .await;
+        let group = first_group(&above).await;
+        assert!(group >= time + 300, "{group}, told {time}");
+    })
+    .await;
+}

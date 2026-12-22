@@ -4,11 +4,15 @@
 
 use moqt::session::Role;
 use moqt::{
-    KeyValue, Namespace, ObjectContent, Parameters, SubgroupHeader, SubgroupId, SubgroupObject,
+    KeyValue, Message, Namespace, ObjectContent, Parameters, SubgroupHeader, SubgroupId,
+    SubgroupObject,
 };
 use moqt_location::lookup::{self, LookupClient};
-use moqt_location::{device_options, Addresses, LocationServer};
-use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_location::{device_options, Addresses, Feed, LocationServer};
+use moqt_quic::{
+    client_config, implementation_option, server_config, transport, Request, Responder, Session,
+    SubgroupWriter,
+};
 use moqt_relay::links::{HopRules, Link};
 use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -931,6 +935,192 @@ async fn two_core_relays_that_send_each_other_for_a_device_find_it() {
         for subscribing in held {
             subscriptions.push(within(subscribing).await.unwrap().unwrap());
         }
+    })
+    .await;
+}
+
+/// The right time, 100 s ahead of this machine's clock. That one stands for
+/// the clock of the relay `l`, which is behind since it started again.
+fn right_time() -> u64 {
+    moqt_location::now_ms() + 100_000
+}
+
+/// The device at the relay `l` since it started again.
+const AT_L: &str = "xx/acme/site7/e";
+
+/// The relay `l`, played by hand, links to `above`, which asks it for its
+/// location feed.
+async fn link_of_l(pki: &Pki, above: &Named) -> (Session, Request) {
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(pki.client(), above.address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let mut options = moqt_location::relay_options(b"l", moqt_location::now_ms());
+    options.push(implementation_option());
+    let session = within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap();
+    let asked = within(session.accept_request()).await.unwrap();
+    let request = within(asked.request()).await.unwrap().unwrap();
+    (session, request)
+}
+
+/// `l` as it was before it started again, its feed numbered by the right
+/// time. It stands as long as what is returned.
+async fn l_before(pki: &Pki, above: &Named) -> (Session, Responder, SubgroupWriter) {
+    let (session, request) = link_of_l(pki, above).await;
+    let accepted = Message::SubscribeOk {
+        track_alias: 1,
+        parameters: Parameters::default(),
+        properties: Vec::new(),
+    };
+    let responder = request.accept(accepted).await.unwrap();
+    let header = SubgroupHeader {
+        track_alias: 1,
+        group: right_time(),
+        subgroup: SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: false,
+        first_object: true,
+    };
+    let mut writer = within(session.open_subgroup(header)).await.unwrap();
+    // A snapshot with no device in it so far.
+    let snapshot = [moqt_location::Kind::Snapshot as u8];
+    let object = SubgroupObject {
+        object: 0,
+        properties: None,
+        content: ObjectContent::Payload(&snapshot),
+    };
+    writer.write(&object).await.unwrap();
+    (session, responder, writer)
+}
+
+/// `l` started again, with a new feed that holds [`AT_L`]. The relay above
+/// gave it the right time.
+async fn l_again(pki: &Pki, above: &Named) -> Session {
+    let (session, request) = link_of_l(pki, above).await;
+    let serving = session.clone();
+    spawn_local(async move {
+        let feed = Feed::new();
+        feed.arrived(AT_L.as_bytes(), moqt_location::now_ms(), 1);
+        let active = || std::future::ready(());
+        feed.serve(request, &serving, 1, Some(right_time()), active)
+            .await;
+    });
+    session
+}
+
+/// The relay the location server has `l` at.
+fn l_at(locations: &Locations) -> Option<String> {
+    let found = locations.server.lookup(&moqt_location::relay_entry(b"l"));
+    found.map(|found| found.relay.to_string())
+}
+
+/// A relay below starts again, its clock behind, and links to another core
+/// relay before the first has noticed that it is gone. Once that one has,
+/// the location service has the relay at the second.
+#[tokio::test]
+async fn a_relay_back_with_its_clock_behind_is_found_at_another_core_relay() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, Some(&locations), "c1");
+        let c2 = relay(&pki, Some(&locations), "c2");
+        let before = l_before(&pki, &c1).await;
+        until(|| l_at(&locations).as_deref() == Some("c1")).await;
+        let _again = l_again(&pki, &c2).await;
+        until(|| locations.server.lookup(AT_L.as_bytes()).is_some()).await;
+
+        before.0.close(0, "gone");
+        until(|| c1.relay.stats().located == 0).await;
+        // Time enough for the location server to hear of it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(l_at(&locations).as_deref(), Some("c2"));
+    })
+    .await;
+}
+
+/// The same where it was below a relay in between, and is now at the core
+/// relay itself.
+#[tokio::test]
+async fn a_relay_back_with_its_clock_behind_is_found_above_the_relay_it_was_at() {
+    run(async {
+        let pki = Pki::new();
+        let locations = location_server(&pki);
+        let core = relay(&pki, Some(&locations), "c1");
+        let between = relay(&pki, None, "m");
+        link(&pki, &between, &core).await;
+        let before = l_before(&pki, &between).await;
+        until(|| l_at(&locations).as_deref() == Some("m")).await;
+        let _again = l_again(&pki, &core).await;
+        until(|| locations.server.lookup(AT_L.as_bytes()).is_some()).await;
+
+        before.0.close(0, "gone");
+        until(|| between.relay.stats().located == 0).await;
+        // Time enough for the location server to hear of it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(l_at(&locations).as_deref(), Some("c1"));
+    })
+    .await;
+}
+
+/// A core relay pushes to its region's location server, until the session
+/// returned is closed.
+async fn pushes(pki: &Pki, core: &Named, to: &Locations) -> Session {
+    let connection = Endpoint::client(loopback())
+        .unwrap()
+        .connect_with(pki.client(), to.pushed, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let options = vec![implementation_option()];
+    let session = within(Session::start(connection, Role::Client, options))
+        .await
+        .unwrap();
+    let (relay, pushing) = (core.relay.clone(), session.clone());
+    spawn_local(async move { relay.push_locations_on(&pushing).await });
+    session
+}
+
+/// The relay below starts again while its core relay is cut off from the
+/// location servers. Another region, which has it as last known meanwhile,
+/// is told all lines of the core relay anew, and has it still.
+#[tokio::test]
+async fn a_relay_back_with_its_clock_behind_is_known_in_another_region() {
+    run(async {
+        let pki = Pki::new();
+        let (west, east) = (location_server(&pki), location_server(&pki));
+        spawn_local(east.server.follow_regions(
+            Endpoint::client(loopback()).unwrap(),
+            pki.client(),
+            vec![vec![west.pushed]],
+            "localhost".to_string(),
+            WAIT,
+        ));
+        let core = relay(&pki, None, "c1");
+        let push = pushes(&pki, &core, &west).await;
+        let before = l_before(&pki, &core).await;
+        until(|| l_at(&east).as_deref() == Some("c1")).await;
+
+        push.close(0, "cut off");
+        until(|| l_at(&west).is_none()).await;
+        assert_eq!(l_at(&east).as_deref(), Some("c1"), "as last known");
+        let _again = l_again(&pki, &core).await;
+        // Its device and itself.
+        until(|| core.relay.stats().located == 2).await;
+        before.0.close(0, "gone");
+        until(|| core.relay.stats().sessions == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let _push = pushes(&pki, &core, &west).await;
+        until(|| east.server.lookup(AT_L.as_bytes()).is_some()).await;
+        // Time enough for the end of what is told anew.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(l_at(&west).as_deref(), Some("c1"));
+        assert_eq!(l_at(&east).as_deref(), Some("c1"));
     })
     .await;
 }

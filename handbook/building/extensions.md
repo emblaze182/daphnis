@@ -25,7 +25,7 @@ carries bytes. A peer that does not know an option ignores it.
 | `0x3F08` wants REACH | number, 1 | a relay below; any session that wants it | Asks the relay for [REACH](#reach-0x3f10) messages |
 | `0x3F0A` move | number, 1 | a device | This session moves the device make before break: what it publishes again moves over from the older session, which is ended once it carries no call. Without it a new session ends the older one at once, as after a crash. Both hold at one relay server; a session at another relay is the device's to close |
 | `0x3F0C` cores | number | a relay | How many cores the relay runs, all behind one port. Absent: one. A server that needs every core connects to each by naming it (see [Cores](#reaching-a-given-core)) |
-| `0x3F0E` time | number | a relay | Its clock, Unix milliseconds, sent only while its clock is synchronised (Linux only). A device without a clock of its own sets it from this, so its next connect count is right. The relay sends it before it checks the device's count, so a device it refuses has the time already |
+| `0x3F0E` time | number | a relay | Its clock, Unix milliseconds, sent only while its clock is synchronised (Linux only). A device without a clock of its own sets it from this, so its next connect count is right. The relay sends it before it checks the device's count, so a device it refuses has the time already. A relay below without a synchronised clock numbers its location feed by it |
 | `0x3F0F` addresses | bytes | a core relay, pushing to a location server | Where it is reached, internally and publicly (see [Pushes](location-protocol.md#pushes-core-relay-to-location-server-port-4460)) |
 
 Every end also sends the draft's `MOQT_IMPLEMENTATION` (`0x07`) as

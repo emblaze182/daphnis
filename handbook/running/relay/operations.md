@@ -40,6 +40,10 @@ reports it, so a relay on another system never sends its time. A relay whose
 clock is not synchronised leaves its time out; devices then hold
 their certificate renewal until another server gives them a time.
 
+A relay below whose own clock is not synchronised numbers its location
+feed by the time the relay above gives it. Started again with its clock
+behind, it is found where it is now, not where it was before.
+
 ## Certificate renewal
 
 A relay takes a renewed certificate while it runs:

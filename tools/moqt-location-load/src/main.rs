@@ -318,7 +318,7 @@ fn relay_thread(
                                 }
                             }
                         };
-                        feed.serve(request, &session, 1, active).await;
+                        feed.serve(request, &session, 1, None, active).await;
                     });
                 }
                 RelayCommand::Wait(address, count) => {

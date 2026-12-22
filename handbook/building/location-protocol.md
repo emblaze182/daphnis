@@ -121,7 +121,8 @@ device of a relay that was lost is still held to be there.
 A relay below with several links sends its track over the one that carries its
 traffic, and its first group there has as its number the relay's clock in
 milliseconds at the moment that link took over, always higher than at the last
-one. That number is the connect count of its own line, `relay:<name>`: so it is
+one. While the relay's own clock is not synchronised, the time the relay above
+gave in its SETUP counts, if that is later. That number is the connect count of its own line, `relay:<name>`: so it is
 found where it is, also when it takes a link it had opened before the one it
 leaves. Back on a link that carried the track before, as when the new one broke,
 it starts there again: a new group, a new number and a new snapshot. The relay

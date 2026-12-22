@@ -20,6 +20,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 /// Work over many devices is done in portions: a snapshot is written, and
 /// the lines of a link that closed are looked for, in whole parts until they
@@ -412,13 +413,21 @@ impl Feed {
     /// elsewhere, and will hear that it left there. So one link is active at
     /// a time: two that both were would start the track anew in turn for
     /// good.
+    ///
+    /// `told` is the time the relay above gave in its SETUP, for a relay
+    /// whose own clock is not to be relied on: no count is below it and what
+    /// has passed since. Started again with its clock behind, the relay
+    /// would else be taken to be where it was before.
     pub async fn serve<Active: Future<Output = ()>>(
         &self,
         request: Request,
         session: &Session,
         track_alias: u64,
+        told: Option<u64>,
         active: impl Fn() -> Active,
     ) {
+        // The relay above asks for the track right after its SETUP.
+        let since = Instant::now();
         let accepted = Message::SubscribeOk {
             track_alias,
             parameters: Parameters::default(),
@@ -434,7 +443,9 @@ impl Feed {
         loop {
             let (carried, mut last) = {
                 let last = &self.state.borrow().carried;
-                let carried = next_connect_count(*last.borrow());
+                let passed = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let above = told.map_or(0, |told| told.saturating_add(passed));
+                let carried = next_connect_count(*last.borrow()).max(above);
                 last.send_replace(carried);
                 (carried, last.subscribe())
             };
