@@ -8,7 +8,7 @@ use crate::codec::{Error, Reader};
 use crate::message::{setup_option, Message, Redirect, SetupOption};
 use crate::session_error as code;
 use crate::varint;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 /// Unidirectional stream type of a padding stream (11.5.1).
 pub const PADDING_STREAM: u64 = 0x132B_3E28;
@@ -17,13 +17,14 @@ pub const PADDING_DATAGRAM: u64 = 0x132B_3E29;
 /// Unidirectional stream type of a FETCH data stream (6.4.1).
 pub const FETCH_STREAM: u64 = 0x05;
 
-/// Request IDs seen ahead of a missing one. Streams may arrive out of
-/// order, but a peer that leaves this many gaps is not counting by two.
-/// A relay that sends thousands of requests at once over one link, as
-/// when a link fails over, saw them arrive more than 1,024 apart;
-/// a legitimate peer is never further ahead than the request streams it
-/// holds open. At this bound a peer that skips an ID costs a few MB.
-const MAX_REQUESTS_AHEAD: usize = 1 << 16;
+/// Gaps kept in the Request IDs seen. Streams arrive out of order, so an ID
+/// may still come; one whose request was given up before we read it never
+/// does, and leaves its gap for good. Past this many the oldest gap is
+/// closed: its IDs count as seen. A relay that sends thousands of requests
+/// at once over one link, as when a link fails over, saw them arrive more
+/// than 1,024 apart; no peer is further ahead than the request streams it
+/// holds open. At this bound a peer that skips IDs costs a few MB.
+const MAX_REQUEST_GAPS: usize = 1 << 16;
 
 /// Which side of the connection we are (6.4.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,10 +116,11 @@ pub enum Admission {
 pub struct State {
     role: Role,
     next_request: u64,
-    /// Every peer Request ID below this one has been seen.
-    peer_floor: u64,
-    /// Peer Request IDs seen above the floor.
-    peer_ahead: BTreeSet<u64>,
+    /// The peer's next Request ID, if it skips none.
+    peer_next: u64,
+    /// The peer's Request IDs below that one and not seen: the first of
+    /// each gap, and the first seen after it.
+    peer_gaps: BTreeMap<u64, u64>,
     setup_received: bool,
     goaway_received: bool,
     goaway_sent: bool,
@@ -131,8 +133,8 @@ impl State {
         State {
             role,
             next_request: role.parity(),
-            peer_floor: role.peer().parity(),
-            peer_ahead: BTreeSet::new(),
+            peer_next: role.peer().parity(),
+            peer_gaps: BTreeMap::new(),
             setup_received: false,
             goaway_received: false,
             goaway_sent: false,
@@ -168,14 +170,34 @@ impl State {
         if id & 1 != self.role.peer().parity() {
             return Err(invalid("request ID with the wrong parity"));
         }
-        if id < self.peer_floor || !self.peer_ahead.insert(id) {
+        let Some(next) = id.checked_add(2) else {
+            return Err(invalid("request ID without a next one"));
+        };
+        // The gap the ID lies in: up to it if it is ahead of all seen, and
+        // empty if it is the next one.
+        let gap = if id >= self.peer_next {
+            let start = std::mem::replace(&mut self.peer_next, next);
+            Some((start, id))
+        } else {
+            let before = self.peer_gaps.range(..=id).next_back();
+            before
+                .map(|(start, end)| (*start, *end))
+                .filter(|(_, end)| id < *end)
+        };
+        let Some((start, end)) = gap else {
             return Err(invalid("request ID used twice"));
+        };
+        if id < end {
+            self.peer_gaps.remove(&start);
+            if next < end {
+                self.peer_gaps.insert(next, end);
+            }
         }
-        while self.peer_ahead.remove(&self.peer_floor) {
-            self.peer_floor += 2;
+        if start < id {
+            self.peer_gaps.insert(start, id);
         }
-        if self.peer_ahead.len() > MAX_REQUESTS_AHEAD {
-            return Err(invalid("request IDs skipped"));
+        if self.peer_gaps.len() > MAX_REQUEST_GAPS {
+            self.peer_gaps.pop_first();
         }
         Ok(if self.goaway_sent {
             Admission::GoingAway

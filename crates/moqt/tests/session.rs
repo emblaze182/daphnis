@@ -54,17 +54,56 @@ fn peer_request_ids_need_the_peer_parity_and_no_repeat() {
 }
 
 #[test]
-fn a_peer_that_skips_request_ids_is_stopped() {
+fn a_request_id_that_never_comes_ends_nothing() {
+    // A request its sender gave up before we read it: its ID, 4, is never
+    // seen. The session goes on however many requests follow.
     let mut server = State::new(Role::Server);
-    // ID 0 never arrives, so everything waits above the floor.
-    let mut result = Ok(Admission::Process);
-    for id in (2..300_000).step_by(2) {
-        result = server.peer_request(id);
-        if result.is_err() {
-            break;
-        }
+    for id in (0..300_000).step_by(2).filter(|id| *id != 4) {
+        assert_eq!(server.peer_request(id), Ok(Admission::Process), "{id}");
     }
-    assert_eq!(result.unwrap_err().code, session_error::INVALID_REQUEST_ID);
+    for repeated in [0, 2, 6, 299_998] {
+        let error = server.peer_request(repeated).unwrap_err();
+        assert_eq!(error.code, session_error::INVALID_REQUEST_ID);
+    }
+    // Late, not repeated.
+    assert_eq!(server.peer_request(4), Ok(Admission::Process));
+    assert!(server.peer_request(4).is_err());
+}
+
+#[test]
+fn many_request_ids_that_never_come_end_nothing() {
+    // Every other request given up unread, for longer than gaps are kept.
+    let mut server = State::new(Role::Server);
+    for id in (0..1_200_000).step_by(4) {
+        assert_eq!(server.peer_request(id), Ok(Admission::Process), "{id}");
+    }
+    // The latest are still told apart.
+    assert!(server.peer_request(1_199_996).is_err());
+    assert_eq!(server.peer_request(1_199_994), Ok(Admission::Process));
+    assert!(server.peer_request(1_199_994).is_err());
+}
+
+#[test]
+fn a_gap_in_the_request_ids_fills_in_any_order() {
+    for order in [[2, 4, 6], [6, 4, 2], [4, 2, 6], [4, 6, 2]] {
+        let mut server = State::new(Role::Server);
+        assert_eq!(server.peer_request(0), Ok(Admission::Process));
+        assert_eq!(server.peer_request(8), Ok(Admission::Process));
+        for id in order {
+            assert_eq!(server.peer_request(id), Ok(Admission::Process), "{order:?}");
+            assert!(server.peer_request(id).is_err(), "{order:?}");
+        }
+        assert_eq!(server.peer_request(10), Ok(Admission::Process));
+    }
+}
+
+#[test]
+fn the_highest_request_id_is_no_trouble() {
+    let mut client = State::new(Role::Client);
+    assert!(client.peer_request(u64::MAX).is_err());
+    assert_eq!(client.peer_request(u64::MAX - 2), Ok(Admission::Process));
+    assert!(client.peer_request(u64::MAX - 2).is_err());
+    assert_eq!(client.peer_request(1), Ok(Admission::Process));
 }
 
 #[test]
