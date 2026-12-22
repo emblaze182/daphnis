@@ -91,7 +91,8 @@ pub(crate) struct Track<'a> {
     pub(crate) ending: Ending<'a>,
     /// The number of its first group.
     pub(crate) group: u64,
-    /// How long a change behind the snapshot waits for others.
+    /// How long changes behind the snapshot wait for others, where they fill
+    /// no payload.
     pub(crate) gather: Duration,
 }
 
@@ -101,8 +102,8 @@ pub(crate) struct Track<'a> {
 /// part to go on from, and after the last one says that the snapshot is
 /// complete; `put` writes one change.
 ///
-/// Everything else on the thread has its turn after each portion; with
-/// nothing else to do the next follows at once.
+/// Everything else on the thread has its turn after each portion and each
+/// full payload; with nothing else to do the next follows at once.
 pub(crate) async fn send<Line>(
     track: Track<'_>,
     listen: impl Fn() -> mpsc::Receiver<Line>,
@@ -154,13 +155,18 @@ pub(crate) async fn send<Line>(
                 // Dropped for being too far behind: a new group follows.
                 let Some(first) = first else { break };
                 put(first, &mut out);
-                if !gather.is_zero() {
-                    tokio::time::sleep(gather).await;
-                }
             }
-            let mut last = Ok(());
-            while out.bytes.len() < MAX_PAYLOAD && last.is_ok() {
-                last = changes.try_recv().map(|change| put(change, &mut out));
+            let mut take_waiting = |out: &mut Objects| {
+                let mut last = Ok(());
+                while out.bytes.len() < MAX_PAYLOAD && last.is_ok() {
+                    last = changes.try_recv().map(|change| put(change, out));
+                }
+                last
+            };
+            let last = take_waiting(&mut out);
+            if part == PARTS && !gather.is_zero() && out.bytes.len() < MAX_PAYLOAD {
+                tokio::time::sleep(gather).await;
+                let _ = take_waiting(&mut out);
             }
             if part < PARTS {
                 if last == Err(TryRecvError::Disconnected) {
@@ -172,7 +178,7 @@ pub(crate) async fn send<Line>(
             if out.write(&mut writer, &mut object).await.is_err() {
                 return;
             }
-            if part < PARTS {
+            if part < PARTS || out.bytes.len() >= MAX_PAYLOAD {
                 tokio::task::yield_now().await;
             }
         }

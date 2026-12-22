@@ -115,6 +115,24 @@ async fn every_region_knows_every_device() {
     .await;
 }
 
+/// Many devices that come at once are known in the other region as soon as
+/// the path takes them: only what fills no payload waits for more.
+#[tokio::test]
+async fn devices_that_come_at_once_are_not_held_up_on_the_way_to_another_region() {
+    run(async {
+        let two = Two::new().await;
+        // About 1 MB, 33 full payloads.
+        for number in 10_000..70_000 {
+            two.w1.feed.arrived(&device(number), 10, 1);
+        }
+        let came = std::time::Instant::now();
+        until(|| two.east.server.stats().devices == 62_000).await;
+        let took = came.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    })
+    .await;
+}
+
 /// A relay that pushes, and the core relays it was told of last, by name.
 struct Pushing {
     endpoint: Endpoint,
