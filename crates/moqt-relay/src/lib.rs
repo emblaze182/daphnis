@@ -2163,6 +2163,9 @@ struct Hub {
     streams_in: Cell<u64>,
     streams_out: Cell<u64>,
     streams_dropped: Cell<u64>,
+    /// How many subgroups wait for a free stream, by the subscriber's
+    /// connection ([`Hub::open_late`]); only those with any.
+    streams_late: RefCell<HashMap<usize, LateLoad>>,
     redirected: Cell<u64>,
     handshakes: Cell<u64>,
     handshakes_refused: Cell<u64>,
@@ -8048,6 +8051,7 @@ async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _op
         ..stream.header
     };
     let mut writers: Vec<SubgroupWriter> = Vec::with_capacity(targets.len());
+    let mut late: Vec<LateStream> = Vec::new();
     for (session, streams) in targets {
         match session.try_open_subgroup(header) {
             Ok(Some(writer)) => {
@@ -8055,12 +8059,16 @@ async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _op
                 add(&hub.streams_out, 1);
                 writers.push(writer);
             }
-            _ => add(&hub.streams_dropped, 1),
+            Ok(None) => match hub.open_late(session, header, streams) {
+                Some(stream) => late.push(stream),
+                None => add(&hub.streams_dropped, 1),
+            },
+            Err(_) => add(&hub.streams_dropped, 1),
         }
     }
     let group = stream.header.group;
     loop {
-        if writers.is_empty() {
+        if writers.is_empty() && late.is_empty() {
             // Nobody is left to take this subgroup.
             stream.stop(reset::CANCELLED);
             return;
@@ -8089,10 +8097,14 @@ async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _op
                         add(&hub.streams_dropped, 1);
                     }
                 }
+                late.retain(|stream| hub.keep_late(stream, received.raw));
             }
             Ok(None) => {
                 for writer in writers {
                     writer.finish();
+                }
+                for stream in late {
+                    stream.late.end.set(Some(LateEnd::Whole));
                 }
                 return;
             }
@@ -8104,7 +8116,179 @@ async fn subgroup(hub: Rc<Hub>, session_id: u64, mut stream: SubgroupStream, _op
                 for writer in writers {
                     writer.reset(code);
                 }
+                for stream in late {
+                    stream.late.end.set(Some(LateEnd::Reset(code)));
+                }
                 return;
+            }
+        }
+    }
+}
+
+/// How long a subgroup waits for a free stream to a subscriber. A session
+/// starts with few, and the other end allows twice as many each round trip
+/// while they are in use: a burst is through long before.
+const STREAM_WAIT: Duration = Duration::from_secs(2);
+/// How many subgroups may wait so for one session, and how many bytes of
+/// their objects: one of the largest, or a thousand small ones.
+const STREAMS_LATE: u32 = 1024;
+const LATE_BYTES: usize = moqt_quic::MAX_OBJECT_BYTES;
+
+/// What waits for free streams to one session.
+#[derive(Default)]
+struct LateLoad {
+    subgroups: u32,
+    bytes: usize,
+}
+
+/// A subgroup for a subscriber whose session had no free stream when it came.
+#[derive(Default)]
+struct Late {
+    /// What came of it and is not sent yet.
+    objects: RefCell<Vec<u8>>,
+    end: Cell<Option<LateEnd>>,
+    changed: Notify,
+}
+
+/// How a late subgroup ended.
+#[derive(Clone, Copy)]
+enum LateEnd {
+    /// Every object of it was kept or sent.
+    Whole,
+    /// Its publisher reset it, with a code.
+    Reset(u64),
+    /// Not all of it was kept.
+    GivenUp,
+}
+
+/// Where the objects of a late subgroup go. Dropped without an end, as when
+/// it is given up, its stream is reset.
+struct LateStream {
+    late: Rc<Late>,
+    /// The connection, in `Hub::streams_late`.
+    connection: usize,
+}
+
+impl Drop for LateStream {
+    fn drop(&mut self) {
+        let end = self.late.end.get().unwrap_or(LateEnd::GivenUp);
+        self.late.end.set(Some(end));
+        self.late.changed.notify_one();
+    }
+}
+
+impl Hub {
+    /// Sends a subgroup to a subscriber whose session has no free stream
+    /// now, once one is free, and counts it in `streams`. None if too many
+    /// wait there already.
+    fn open_late(
+        self: &Rc<Self>,
+        session: Session,
+        header: SubgroupHeader,
+        streams: Rc<Cell<u64>>,
+    ) -> Option<LateStream> {
+        let connection = session.connection().stable_id();
+        {
+            let mut loads = self.streams_late.borrow_mut();
+            let load = loads.entry(connection).or_default();
+            if load.subgroups >= STREAMS_LATE {
+                return None;
+            }
+            load.subgroups += 1;
+        }
+        streams.set(streams.get() + 1);
+        let late = Rc::new(Late::default());
+        let stream = LateStream {
+            late: late.clone(),
+            connection,
+        };
+        let hub = self.clone();
+        spawn_local(async move {
+            let nothing_to_send = async {
+                while !matches!(late.end.get(), Some(LateEnd::Reset(_) | LateEnd::GivenUp)) {
+                    late.changed.notified().await;
+                }
+            };
+            let opening = tokio::time::timeout(STREAM_WAIT, session.open_subgroup(header));
+            let opened = tokio::select! {
+                opened = opening => opened.ok().and_then(Result::ok),
+                () = nothing_to_send => None,
+            };
+            let sent = match opened {
+                Some(writer) => {
+                    add(&hub.streams_out, 1);
+                    hub.send_late(writer, &late, connection).await
+                }
+                None => {
+                    streams.set(streams.get() - 1);
+                    matches!(late.end.get(), Some(LateEnd::Reset(_)))
+                }
+            };
+            if !sent {
+                add(&hub.streams_dropped, 1);
+                late.end.set(Some(LateEnd::GivenUp));
+            }
+            let mut loads = hub.streams_late.borrow_mut();
+            if let Some(load) = loads.get_mut(&connection) {
+                load.bytes -= late.objects.borrow().len();
+                load.subgroups -= 1;
+                if load.subgroups == 0 {
+                    loads.remove(&connection);
+                }
+            }
+        });
+        Some(stream)
+    }
+
+    /// Keeps an object of a late subgroup until its stream is there. False
+    /// if the stream did not come, or too much waits for this session: what
+    /// was kept of it goes too.
+    fn keep_late(&self, stream: &LateStream, object: &[u8]) -> bool {
+        if stream.late.end.get().is_some() {
+            return false;
+        }
+        let mut loads = self.streams_late.borrow_mut();
+        let Some(load) = loads.get_mut(&stream.connection) else {
+            return false;
+        };
+        if load.bytes + object.len() > LATE_BYTES {
+            load.bytes -= stream.late.objects.take().len();
+            return false;
+        }
+        load.bytes += object.len();
+        stream.late.objects.borrow_mut().extend_from_slice(object);
+        stream.late.changed.notify_one();
+        true
+    }
+
+    /// Writes a late subgroup to its stream. False if not all of it was
+    /// kept, or the subscriber takes it too slowly or is gone.
+    async fn send_late(&self, mut writer: SubgroupWriter, late: &Late, connection: usize) -> bool {
+        loop {
+            let objects = late.objects.take();
+            if !objects.is_empty() {
+                if let Some(load) = self.streams_late.borrow_mut().get_mut(&connection) {
+                    load.bytes -= objects.len();
+                }
+                if !matches!(writer.try_write_raw(&objects), Ok(true)) {
+                    writer.reset(u64::from(reset::TOO_FAR_BEHIND));
+                    return false;
+                }
+            }
+            match late.end.get() {
+                None => late.changed.notified().await,
+                Some(LateEnd::Whole) => {
+                    writer.finish();
+                    return true;
+                }
+                Some(LateEnd::Reset(code)) => {
+                    writer.reset(code);
+                    return true;
+                }
+                Some(LateEnd::GivenUp) => {
+                    writer.reset(u64::from(reset::TOO_FAR_BEHIND));
+                    return false;
+                }
             }
         }
     }

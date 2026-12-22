@@ -1052,11 +1052,11 @@ async fn a_subscriber_that_cannot_keep_up_loses_its_stream_and_delays_nobody() {
         let ((), objects) = within(async { tokio::join!(sending, receiving) }).await;
         assert_eq!(objects, 200);
 
+        // Opened for the stuck and the healthy subscriber; lost by the stuck
+        // one, and later by the closed one, which had none free in time.
+        until(&fixture.relay, |stats| stats.streams_dropped == 2).await;
         let stats = fixture.relay.stats();
-        // Opened for the stuck and the healthy subscriber; refused by the
-        // closed one, and later lost by the stuck one.
         assert_eq!((stats.streams_in, stats.streams_out), (1, 2));
-        assert_eq!(stats.streams_dropped, 2);
         // The stuck subscriber's stream was reset, its session is still up.
         assert!(stuck.connection().close_reason().is_none());
         assert!(
@@ -1193,6 +1193,180 @@ async fn a_session_may_hold_more_subgroup_streams_as_it_uses_them() {
         groups.sort_unstable();
         assert_eq!(groups, (0..50).collect::<Vec<_>>());
         assert_eq!(fixture.relay.stats().streams_dropped, 0);
+    })
+    .await
+}
+
+/// A burst of signals, each a track of its own with one stream, to one
+/// subscriber that takes 8 at a time beside the relay's control stream: the
+/// relay sends each as soon as a stream is free, and drops none.
+#[tokio::test]
+async fn a_burst_of_streams_waits_for_free_ones() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let few = transport(8, 9, Duration::from_secs(10), None).unwrap();
+        let subscriber = fixture.client_with(few).await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 9);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _subscription = subscription.unwrap();
+        // One object each, and one of two objects that comes in parts.
+        let mut parts = within(publisher.open_subgroup(signal_header(9, 0)))
+            .await
+            .unwrap();
+        for group in 1..200 {
+            let mut writer = within(publisher.open_subgroup(signal_header(9, group)))
+                .await
+                .unwrap();
+            writer.write(&payload(0, b"signal")).await.unwrap();
+            writer.finish();
+        }
+        parts.write(&payload(0, b"signal")).await.unwrap();
+        parts.write(&payload(1, b"signal")).await.unwrap();
+        parts.finish();
+        let mut groups = Vec::new();
+        for _ in 0..200 {
+            let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+            let mut objects = 0;
+            while let Some(received) = within(stream.next()).await.unwrap() {
+                assert_eq!(received.object, payload(objects, b"signal"));
+                objects += 1;
+            }
+            let group = stream.header.group;
+            assert_eq!(objects, if group == 0 { 2 } else { 1 });
+            groups.push(group);
+        }
+        groups.sort_unstable();
+        assert_eq!(groups, (0..200).collect::<Vec<_>>());
+        let stats = fixture.relay.stats();
+        assert_eq!((stats.streams_out, stats.streams_dropped), (200, 0));
+    })
+    .await
+}
+
+/// A subgroup of many objects that waits for a stream arrives whole.
+#[tokio::test]
+async fn a_late_stream_of_many_objects_arrives_whole() {
+    a_late_stream(100, 6, true).await;
+}
+
+/// One of more bytes than are kept while it waits for a stream is not passed
+/// off as whole: its stream is reset.
+#[tokio::test]
+async fn a_late_stream_that_lost_objects_is_reset() {
+    a_late_stream(20, 60_000, false).await;
+}
+
+/// A subgroup of so many objects of so many bytes comes while the subscriber
+/// has no stream free, and then has one: it arrives whole, or is reset.
+async fn a_late_stream(objects: u64, bytes: usize, whole: bool) {
+    let object = vec![7; bytes];
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let few = transport(8, 2, Duration::from_secs(10), None).unwrap();
+        let subscriber = fixture.client_with(few).await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 9);
+        let (subscription, _upstream) =
+            within(async { tokio::join!(subscribing, accepting) }).await;
+        let _subscription = subscription.unwrap();
+        let mut first = within(publisher.open_subgroup(signal_header(9, 0)))
+            .await
+            .unwrap();
+        first.write(&payload(0, b"signal")).await.unwrap();
+        until(&fixture.relay, |stats| stats.streams_out == 1).await;
+        let mut long = within(publisher.open_subgroup(signal_header(9, 1)))
+            .await
+            .unwrap();
+        for at in 0..objects {
+            within(long.write(&payload(at, &object))).await.unwrap();
+        }
+        long.finish();
+        until(&fixture.relay, |stats| stats.streams_in == 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        first.finish();
+        let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+        while within(stream.next()).await.unwrap().is_some() {}
+        drop(stream);
+        // Reset before anything of it was read, it may not show at all.
+        let late = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut stream = subscriber.accept_subgroup().await.unwrap();
+            let mut came = 0;
+            loop {
+                match stream.next().await {
+                    Ok(Some(_)) => came += 1,
+                    Ok(None) => return Some(came),
+                    Err(_) => return None,
+                }
+            }
+        });
+        let came = late.await.unwrap_or(None);
+        assert_eq!(came, whole.then_some(objects));
+        let dropped = fixture.relay.stats().streams_dropped;
+        assert_eq!(dropped, u64::from(!whole));
+    })
+    .await
+}
+
+/// A subscriber that opens no stream again within the time one waits loses
+/// it; its session and the others' streams go on.
+#[tokio::test]
+async fn a_stream_waits_for_a_free_one_only_so_long() {
+    run(async {
+        let fixture = Fixture::start();
+        let publisher = fixture.client().await;
+        let _announcement = within(publisher.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let few = transport(8, 9, Duration::from_secs(10), None).unwrap();
+        let subscriber = fixture.client_with(few).await;
+        let subscribing =
+            subscriber.subscribe(device(1), b"signal".to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&publisher, b"signal", 9);
+        let (subscription, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        let mut subscription = subscription.unwrap();
+        // Eight stay open and take all there are; the ninth finds none.
+        let mut open = Vec::new();
+        for group in 0..9 {
+            let mut writer = within(publisher.open_subgroup(signal_header(9, group)))
+                .await
+                .unwrap();
+            writer.write(&payload(0, b"signal")).await.unwrap();
+            open.push(writer);
+        }
+        until(&fixture.relay, |stats| stats.streams_dropped == 1).await;
+        assert_eq!(fixture.relay.stats().streams_out, 8);
+        for writer in open {
+            writer.finish();
+        }
+        let mut writer = within(publisher.open_subgroup(signal_header(9, 9)))
+            .await
+            .unwrap();
+        writer.write(&payload(0, b"signal")).await.unwrap();
+        writer.finish();
+        let mut last = 0;
+        while last < 9 {
+            let mut stream = within(subscriber.accept_subgroup()).await.unwrap();
+            last = stream.header.group;
+            while within(stream.next()).await.unwrap().is_some() {}
+        }
+        // The subscriber waits for as many streams as the end names: not for
+        // the one that was never opened.
+        let ending = upstream.done(publish_done::TRACK_ENDED, 10, "over");
+        within(ending).await.unwrap();
+        let done = within(subscription.done()).await.unwrap();
+        assert_eq!(done.stream_count, 9);
     })
     .await
 }

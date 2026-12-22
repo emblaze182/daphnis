@@ -474,6 +474,32 @@ async fn a_stream_is_opened_without_waiting_when_there_is_room() {
     assert!(within(stream.next()).await.unwrap().is_none());
 }
 
+/// A stream its sender lets go of inside an object is reset. Ended there, it
+/// would break the protocol, and the receiver would close the session.
+#[tokio::test]
+async fn a_stream_dropped_before_its_end_is_reset() {
+    let (client, server, _endpoints) = pair().await;
+    let header = SubgroupHeader {
+        track_alias: 2,
+        group: 4,
+        subgroup: SubgroupId::Zero,
+        priority: None,
+        has_properties: false,
+        end_of_group: false,
+        first_object: true,
+    };
+    let mut writer = server.try_open_subgroup(header).unwrap().expect("room");
+    assert!(writer
+        .try_write_raw(&[0, 2, b'h', b'i', 0, 2, b'h'])
+        .unwrap());
+    let mut stream = within(client.accept_subgroup()).await.unwrap();
+    assert!(within(stream.next()).await.unwrap().is_some());
+    drop(writer);
+    let ended = within(stream.next()).await;
+    assert!(matches!(ended, Err(Error::Reset(_))), "{ended:?}");
+    assert!(client.connection().close_reason().is_none());
+}
+
 /// Writes a request by hand and reads the answer's first message.
 async fn raw_request(client: &Connection, bytes: &[u8]) -> (quinn::SendStream, Message) {
     let (mut send, mut recv) = client.open_bi().await.unwrap();

@@ -800,6 +800,13 @@ impl Region {
     /// The device `serial` renews on core `core` of the first relay: what it
     /// gets.
     async fn renewal(&self, serial: &str, core: usize) -> Result<Vec<u8>, String> {
+        let (session, name, sealed) = self.device(serial, core).await;
+        issuer::renew_over(&session, name, &sealed).await
+    }
+
+    /// The device `serial` on core `core` of the first relay: its session,
+    /// its namespace and its request for a new certificate.
+    async fn device(&self, serial: &str, core: usize) -> (Session, Namespace, Vec<u8>) {
         use quinn::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let name = format!("xx/acme/{serial}");
         let request = |key: &rcgen::KeyPair| {
@@ -856,7 +863,7 @@ impl Region {
             })
             .unwrap()
         };
-        issuer::renew_over(&session, ns(&name), &sealed).await
+        (session, ns(&name), sealed)
     }
 }
 
@@ -873,6 +880,31 @@ async fn a_renewal_the_issuer_hears_by_several_ways_gets_its_certificate() {
         for number in 0..30 {
             let got = region.renewal(&format!("{number:012}"), number % 2).await;
             refused.extend(got.err().map(|why| (number, why)));
+        }
+        assert!(refused.is_empty(), "{refused:?}");
+    })
+    .await;
+}
+
+/// The issuer hears each of them first through the second relay, so the
+/// answers go from there to the first, over the one link between the two.
+#[tokio::test]
+async fn devices_that_renew_at_the_same_moment_get_answers_from_another_relay() {
+    run(async {
+        let region = Region::new().await;
+        let mut devices = Vec::new();
+        for number in 0..300 {
+            devices.push(region.device(&format!("{number:012}"), number % 2).await);
+        }
+        let renewing: Vec<_> = devices
+            .into_iter()
+            .map(|(session, name, sealed)| {
+                spawn_local(async move { issuer::renew_over(&session, name, &sealed).await })
+            })
+            .collect();
+        let mut refused = Vec::new();
+        for (number, renewal) in renewing.into_iter().enumerate() {
+            refused.extend(renewal.await.unwrap().err().map(|why| (number, why)));
         }
         assert!(refused.is_empty(), "{refused:?}");
     })

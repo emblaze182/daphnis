@@ -98,9 +98,12 @@ impl SubgroupStream {
     }
 }
 
-/// A subgroup stream we opened.
+/// A subgroup stream we opened. Dropped before [`SubgroupWriter::finish`] it
+/// is reset: ended there, the receiver would take it for whole, or for one
+/// that breaks the protocol inside its header or an object.
 pub struct SubgroupWriter {
     send: SendStream,
+    ended: bool,
     header: SubgroupHeader,
     writer: SubgroupReader,
     scratch: Vec<u8>,
@@ -110,6 +113,7 @@ impl SubgroupWriter {
     pub(crate) fn new(send: SendStream, header: SubgroupHeader) -> SubgroupWriter {
         SubgroupWriter {
             send,
+            ended: false,
             header,
             writer: SubgroupReader::new(header),
             scratch: Vec::new(),
@@ -150,11 +154,21 @@ impl SubgroupWriter {
 
     /// Ends the stream: every object of the subgroup was written (11.3.2).
     pub fn finish(mut self) {
+        self.ended = true;
         let _ = self.send.finish();
     }
 
     /// Gives the stream up before all objects were written (11.3.2).
     pub fn reset(mut self, error_code: u64) {
+        self.ended = true;
         let _ = self.send.reset(code(error_code));
+    }
+}
+
+impl Drop for SubgroupWriter {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.send.reset(code(u64::from(reset::CANCELLED)));
+        }
     }
 }
