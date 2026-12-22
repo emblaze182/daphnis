@@ -15,7 +15,9 @@
 //! is waited for. With one, the lookup is answered once the device is
 //! reached somewhere else, as when it moves or its relay moves below
 //! another, and at the end of the wait with where it is then: an asker
-//! that sends a device's tracks there follows it so.
+//! that sends a device's tracks there follows it so. A lookup without a
+//! device's name, under the number of one that waits, gives that one up:
+//! neither is answered.
 //! An answer is the number, a status, and for a device found its connect
 //! count, the relay where others reach it (the top of its chain),
 //! its own relay when that is a different one (empty otherwise), and the
@@ -484,7 +486,8 @@ impl LocationServer {
         let mut output = Vec::new();
         // The waiting lookups of this stream: when the asker is gone, so
         // are they, not kept for as long as each would wait.
-        let mut waits: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        // By their numbers, as the asker may give one up.
+        let mut waits: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
         'reading: while let Ok(Some(read)) = receive.read(&mut chunk).await {
             input.extend_from_slice(&chunk[..read]);
             let mut used = 0;
@@ -495,6 +498,12 @@ impl LocationServer {
                     Err(()) => break 'reading,
                 };
                 used += lookup.length;
+                if lookup.device.is_empty() {
+                    if let Some(given_up) = waits.remove(&lookup.id) {
+                        given_up.abort();
+                        continue;
+                    }
+                }
                 let located = self.locate(lookup.device);
                 let answered = match lookup.away_from {
                     _ if located.is_none() && self.filling() => true,
@@ -508,19 +517,20 @@ impl LocationServer {
                 } else if waiting.get() >= max_waiting {
                     put_answer(&mut output, lookup.id, &Answer::Busy);
                 } else {
+                    // Counted down however it ends, also when it is given up
+                    // before its task first runs.
                     waiting.set(waiting.get() + 1);
-                    let (server, waiting, answers) =
-                        (self.clone(), waiting.clone(), answers.clone());
+                    let counted = Countdown(waiting.clone());
+                    let (server, answers) = (self.clone(), answers.clone());
                     let (id, wait, device) = (lookup.id, lookup.wait, lookup.device.to_vec());
                     let away_from = lookup
                         .away_from
                         .map(|(relay, core)| (relay.to_string(), core));
                     if waits.len() >= 64 && waits.len().is_power_of_two() {
-                        waits.retain(|wait| !wait.is_finished());
+                        waits.retain(|_, wait| !wait.is_finished());
                     }
-                    waits.push(tokio::task::spawn_local(async move {
-                        // Counted down however it ends, answered or not.
-                        let _counted = Countdown(waiting);
+                    let waiting = tokio::task::spawn_local(async move {
+                        let _counted = counted;
                         let located = match &away_from {
                             Some((relay, core)) => {
                                 server.wait_away(&device, (relay, *core), wait).await
@@ -533,7 +543,11 @@ impl LocationServer {
                         let mut answer = Vec::new();
                         put_answer(&mut answer, id, &server.answer_of(located));
                         let _ = answers.send(answer);
-                    }));
+                    });
+                    // Numbers are the asker's: one used twice is its loss.
+                    if let Some(before) = waits.insert(id, waiting) {
+                        before.abort();
+                    }
                 }
             }
             input.drain(..used);
@@ -541,7 +555,7 @@ impl LocationServer {
                 let _ = answers.send(std::mem::take(&mut output));
             }
         }
-        for wait in waits {
+        for wait in waits.values() {
             wait.abort();
         }
         drop(answers);
@@ -672,7 +686,7 @@ impl LookupClient {
         from: Place<'_>,
     ) -> Result<Answer, LookupError> {
         if from.0.is_empty() {
-            return self.lookup(device, Duration::ZERO).await;
+            return self.lookup(device, wait).await;
         }
         self.ask(device, wait, Some(from)).await
     }
@@ -800,39 +814,78 @@ impl Server {
 
 impl Link {
     /// Sends one lookup and waits for its answer, up to `limit`. Without
-    /// one the link is given up.
-    async fn ask(&self, id: u64, request: &[u8], limit: Duration) -> Result<Answer, LookupError> {
+    /// one the link is given up. Dropped before, only the lookup is, here and
+    /// at the server.
+    async fn ask(
+        self: &Arc<Self>,
+        id: u64,
+        request: &[u8],
+        limit: Duration,
+    ) -> Result<Answer, LookupError> {
         let (sender, answer) = oneshot::channel();
+        self.waiters().insert(id, sender);
+        let mut asked = Asked {
+            link: self,
+            id,
+            sent: false,
+        };
+        let asking = async {
+            self.write(request).await?;
+            asked.sent = true;
+            answer.await.map_err(|_| LookupError::Unavailable)
+        };
+        let answered = tokio::time::timeout(limit, asking).await;
+        answered
+            .unwrap_or(Err(LookupError::Unavailable))
+            .inspect_err(|_| {
+                self.alive.store(false, Ordering::Relaxed);
+            })
+    }
+
+    async fn write(&self, request: &[u8]) -> Result<(), LookupError> {
+        let mut send = self.send.lock().await;
+        // A write cut short before ours leaves the stream broken.
+        if !self.alive.load(Ordering::Relaxed) {
+            return Err(LookupError::Unavailable);
+        }
+        // So also when this lookup is dropped inside the write.
+        let cut = CutShort(&self.alive);
+        if send.write_all(request).await.is_err() {
+            return Err(LookupError::Unavailable);
+        }
+        std::mem::forget(cut);
+        Ok(())
+    }
+
+    fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
         self.waiters
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .insert(id, sender);
-        let asking = async {
-            {
-                let mut send = self.send.lock().await;
-                // A write cut short before ours leaves the stream broken.
-                if !self.alive.load(Ordering::Relaxed) {
-                    return Err(LookupError::Unavailable);
-                }
-                // So also when this lookup is dropped inside the write.
-                let cut = CutShort(&self.alive);
-                if send.write_all(request).await.is_err() {
-                    return Err(LookupError::Unavailable);
-                }
-                std::mem::forget(cut);
-            }
-            answer.await.map_err(|_| LookupError::Unavailable)
-        };
-        match tokio::time::timeout(limit, asking).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) | Err(_) => {
-                self.alive.store(false, Ordering::Relaxed);
-                self.waiters
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .remove(&id);
-                Err(LookupError::Unavailable)
-            }
+    }
+}
+
+/// A lookup under way. Dropped without its answer, as when nobody waits for
+/// the device any more, it is forgotten here and the server told, which would
+/// keep it for as long as it was to wait.
+struct Asked<'a> {
+    link: &'a Arc<Link>,
+    id: u64,
+    sent: bool,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        let waited = self.link.waiters().remove(&self.id).is_some();
+        if !waited || !self.sent || !self.link.alive.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut given_up = Vec::with_capacity(16);
+        put_lookup(&mut given_up, self.id, Duration::ZERO, b"", None);
+        let link = self.link.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = link.write(&given_up).await;
+            });
         }
     }
 }

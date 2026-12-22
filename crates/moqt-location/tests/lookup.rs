@@ -286,6 +286,73 @@ async fn an_askers_waiting_lookups_end_with_it() {
     .await;
 }
 
+/// A lookup given up by its asker ends at the server too, and leaves the
+/// others on the same link waiting: it was kept for as long as it was to
+/// wait, and counted against the asker's limit.
+#[tokio::test]
+async fn a_lookup_given_up_ends_at_the_server() {
+    run(async {
+        let setup = setup(2, vec![]).await;
+        let wait = Duration::from_secs(60);
+        let kept = setup.asker.clone();
+        let kept = spawn_local(async move { kept.lookup(b"xx/kept", wait).await });
+        until(|| setup.server.waiting() == 1).await;
+        for _ in 0..5 {
+            let asked = async { until(|| setup.server.waiting() == 2).await };
+            tokio::select! {
+                answer = setup.asker.lookup(b"xx/given-up", wait) => panic!("{answer:?}"),
+                () = asked => {}
+            }
+            until(|| setup.server.waiting() == 1).await;
+        }
+        // A name of no length was, and is, a device that is nowhere.
+        let nowhere = within(setup.asker.lookup(b"", Duration::ZERO)).await;
+        assert_eq!(nowhere, Ok(Answer::NotFound));
+        assert!(!kept.is_finished());
+    })
+    .await;
+}
+
+/// Lookups given up before they began to wait, as both came at once, are
+/// counted down too: each took one from the asker's limit for good, until
+/// every waiting lookup on its link was answered busy.
+#[tokio::test]
+async fn a_lookup_given_up_at_once_is_counted_no_longer() {
+    run(async {
+        let (endpoint, config) = lookup_end();
+        let address = endpoint.local_addr().unwrap();
+        let server = LocationServer::new();
+        {
+            let server = server.clone();
+            spawn_local(async move { server.serve_lookups(endpoint, 2).await });
+        }
+        let client = Endpoint::client(loopback()).unwrap();
+        let connecting = client.connect_with(config, address, "localhost").unwrap();
+        let connection = within(connecting).await.unwrap();
+        let (mut send, mut receive) = connection.open_bi().await.unwrap();
+        let mut answer = [0; 2];
+
+        let mut asked = Vec::new();
+        for id in 0..2 {
+            lookup::put_lookup(&mut asked, id, WAIT, b"xx/given-up", None);
+            lookup::put_lookup(&mut asked, id, Duration::ZERO, b"", None);
+        }
+        // Its answer says that those before it are done with.
+        lookup::put_lookup(&mut asked, 2, Duration::ZERO, b"xx/now", None);
+        send.write_all(&asked).await.unwrap();
+        within(receive.read_exact(&mut answer)).await.unwrap();
+        assert_eq!(answer, [2, lookup::status::NOT_FOUND]);
+
+        let mut asked = Vec::new();
+        let wait = Duration::from_millis(50);
+        lookup::put_lookup(&mut asked, 3, wait, b"xx/waits", None);
+        send.write_all(&asked).await.unwrap();
+        within(receive.read_exact(&mut answer)).await.unwrap();
+        assert_eq!(answer, [3, lookup::status::NOT_FOUND]);
+    })
+    .await;
+}
+
 /// A certificate for `localhost`, the lookup endpoint that shows it, and
 /// an asker's configuration that trusts it.
 fn lookup_end() -> (Endpoint, quinn::ClientConfig) {

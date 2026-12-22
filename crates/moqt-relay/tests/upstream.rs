@@ -14,9 +14,12 @@ use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::Endpoint;
+use std::cell::Cell;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 use tokio::task::{spawn_local, LocalSet};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -742,6 +745,158 @@ async fn requests_end_while_the_relay_above_is_silent() {
             }
         })
         .await;
+    })
+    .await;
+}
+
+/// The session here that announced a track's namespace goes. The subscriber
+/// here that asked to wait waits above from then on: the track was
+/// forgotten if it was let go before the announcement was.
+#[tokio::test]
+async fn a_track_whose_announcer_left_is_looked_for_above() {
+    run(async {
+        let (core, local) = tiers().await;
+        let mut listeners = Vec::new();
+        for number in 0..8 {
+            let publisher = local.client().await;
+            // The announcement is the session's second request.
+            let other = publisher.publish_namespace(device(90 + number), Parameters::default());
+            let _other = within(other).await.unwrap();
+            let announcing = publisher.publish_namespace(device(number), Parameters::default());
+            let _announced = within(announcing).await.unwrap();
+            let listener = local.client().await;
+            let subscribing = listener.subscribe(device(number), b"t".to_vec(), waiting());
+            let answering = async {
+                let incoming = within(publisher.accept_request()).await.unwrap();
+                let request = within(incoming.request()).await.unwrap().unwrap();
+                let accepted = Message::SubscribeOk {
+                    track_alias: 5,
+                    parameters: Parameters::default(),
+                    properties: properties(),
+                };
+                request.accept(accepted).await.unwrap()
+            };
+            let (subscription, _responder) =
+                within(async { tokio::join!(subscribing, answering) }).await;
+            listeners.push((subscription.unwrap(), listener));
+            publisher.close(0, "gone");
+            until(|| core.relay.stats().waiting == listeners.len() as u64).await;
+        }
+    })
+    .await;
+}
+
+/// A path to the relay above, its address, for as long as the task runs:
+/// UDP passed through. While the cell says so, what goes up is held back,
+/// and goes on in its order after that.
+fn path_up(to: SocketAddr) -> (SocketAddr, Rc<Cell<bool>>) {
+    let bind = || {
+        let socket = std::net::UdpSocket::bind(loopback()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Rc::new(UdpSocket::from_std(socket).unwrap())
+    };
+    let (front, back) = (bind(), bind());
+    let address = front.local_addr().unwrap();
+    let held = Rc::new(Cell::new(false));
+    let below = Rc::new(Cell::new(None));
+    {
+        let (front, back) = (front.clone(), back.clone());
+        let (held, below) = (held.clone(), below.clone());
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, from)) = front.recv_from(&mut buffer).await {
+                below.set(Some(from));
+                while held.get() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let _ = back.send_to(&buffer[..length], to).await;
+            }
+        });
+    }
+    spawn_local(async move {
+        let mut buffer = vec![0; 65536];
+        while let Ok((length, _)) = back.recv_from(&mut buffer).await {
+            if let Some(below) = below.get() {
+                let _ = front.send_to(&buffer[..length], below).await;
+            }
+        }
+    });
+    (address, held)
+}
+
+/// A device leaves the relay below, which asks above for its track, and
+/// before that is known above, a subscriber there makes the relay above ask
+/// below. Each then waits for the other: nobody looked for the device,
+/// until the relay above gave up after 10 s and refused its subscriber.
+#[tokio::test]
+async fn two_relays_that_ask_each_other_find_the_device_where_it_is_now() {
+    run(async {
+        let core = Fixture::start();
+        let local = Fixture::start();
+        let (up, held) = path_up(core.address);
+        {
+            let relay = local.relay.clone();
+            let config = core.client_config();
+            spawn_local(async move {
+                let endpoint = Endpoint::client(loopback()).unwrap();
+                let _ = relay
+                    .connect_upstream(&endpoint, config, up, "localhost")
+                    .await;
+            });
+        }
+        until(|| local.relay.upstream_connected()).await;
+        let answer = |session: Session| async move {
+            let incoming = within(session.accept_request()).await.unwrap();
+            let request = within(incoming.request()).await.unwrap().unwrap();
+            let Message::Subscribe { name, .. } = &request.message else {
+                panic!("not a SUBSCRIBE: {:?}", request.message)
+            };
+            assert_eq!(name, b"t");
+            let accepted = Message::SubscribeOk {
+                track_alias: 5,
+                parameters: Parameters::default(),
+                properties: properties(),
+            };
+            request.accept(accepted).await.unwrap()
+        };
+
+        // The device is below, and a listener there has its track.
+        let before = local.client().await;
+        let _before = within(before.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let below = local.client().await;
+        let subscribing = below.subscribe(device(1), b"t".to_vec(), waiting());
+        let (subscription, _responder) =
+            within(async { tokio::join!(subscribing, answer(before.clone())) }).await;
+        let _below = subscription.unwrap();
+        until(|| core.relay.stats().namespaces == 1).await;
+
+        // It leaves, and what the relay below says of it is on its way up
+        // when somebody above subscribes.
+        held.set(true);
+        before.close(0, "gone");
+        until(|| local.relay.stats().namespaces == 0).await;
+        let above = core.client().await;
+        let subscribing = {
+            let above = above.clone();
+            spawn_local(async move { above.subscribe(device(1), b"t".to_vec(), waiting()).await })
+        };
+        until(|| core.relay.stats().tracks == 1).await;
+        assert_eq!(core.relay.stats().namespaces, 1);
+        held.set(false);
+        until(|| core.relay.stats().namespaces == 0).await;
+
+        // The device comes to the relay above, and both hear it.
+        let now = core.client().await;
+        let _now = within(now.publish_namespace(device(1), Parameters::default()))
+            .await
+            .unwrap();
+        let _responder = answer(now.clone()).await;
+        let _above = within(subscribing).await.unwrap().unwrap();
+        signal(&now, 5, b"here now").await;
+        assert_eq!(received(&above).await, b"here now");
+        assert_eq!(received(&below).await, b"here now");
     })
     .await;
 }

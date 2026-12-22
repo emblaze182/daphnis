@@ -870,3 +870,67 @@ async fn a_relay_that_returns_to_the_link_it_left_is_placed_there_again() {
     })
     .await;
 }
+
+/// Two core relays are each told that a device is at the other, by location
+/// servers that have not heard yet where it went. Neither waits for the
+/// other's answer, which would wait for its own: both find the device where
+/// it appears. Many tracks, as only one that both ask for at once is at stake.
+#[tokio::test]
+async fn two_core_relays_that_send_each_other_for_a_device_find_it() {
+    run(async {
+        let pki = Pki::new();
+        let name = "xx/acme/site7/d";
+        let (c1, c2) = (relay(&pki, None, "c1"), relay(&pki, None, "c2"));
+        let (mut known, mut old) = (Vec::new(), Vec::new());
+        for (asks, other, called) in [(&c1, &c2, "c2"), (&c2, &c1, "c1")] {
+            let locations = location_server(&pki);
+            // What is left of the time when the device was there.
+            let before = relay_at(&pki, Some(&locations), called, |_| Addresses {
+                internal: vec![other.address],
+                public: Vec::new(),
+            });
+            let was = device(&pki, &before, name).await;
+            until(|| locations.server.lookup(name.as_bytes()).is_some()).await;
+            locator(&pki, &locations, asks);
+            known.push(locations);
+            old.push((before, was));
+        }
+        const TRACKS: u8 = 20;
+        let (mut sessions, mut held) = (Vec::new(), Vec::new());
+        for at in [&c1, &c2] {
+            let session = device(&pki, at, "xx/acme/site7/a").await;
+            for track in 0..TRACKS {
+                let session = session.clone();
+                held.push(spawn_local(async move {
+                    session.subscribe(ns(name), vec![track], waiting()).await
+                }));
+            }
+            sessions.push(session);
+        }
+        // Time enough for each to have asked the other.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let c3 = relay(&pki, None, "c3");
+        let addresses = Addresses {
+            internal: vec![c3.address],
+            public: Vec::new(),
+        };
+        let pushed: Vec<SocketAddr> = known.iter().map(|locations| locations.pushed).collect();
+        let endpoint = Endpoint::client(loopback()).unwrap();
+        c3.relay
+            .push_locations(endpoint, pki.client(), &pushed, "localhost", addresses);
+        let now = device(&pki, &c3, name).await;
+        until(|| c3.relay.stats().waiting == u64::from(TRACKS)).await;
+        let mut published = Vec::new();
+        for track in 0..TRACKS {
+            let alias = 6 + u64::from(track);
+            let publishing =
+                now.publish(ns(name), vec![track], alias, Parameters::default(), vec![]);
+            published.push(within(publishing).await.unwrap());
+        }
+        let mut subscriptions = Vec::new();
+        for subscribing in held {
+            subscriptions.push(within(subscribing).await.unwrap().unwrap());
+        }
+    })
+    .await;
+}

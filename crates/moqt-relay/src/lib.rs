@@ -232,6 +232,14 @@ use tokio::time::Instant;
 /// our PUBLISH.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a subscriber waits for a publisher, whatever it asks: a time
+/// this far ahead can still be reckoned with.
+const LONGEST_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// How much longer than a subscriber waits the answer of another relay, which
+/// waits as long, may take.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
+
 /// The longest retry interval of a publisher that we wait for on behalf of
 /// subscribers: milliseconds plus one, as REQUEST_ERROR carries it (9.4.1).
 const BUSY_MAX: u64 = UPSTREAM_TIMEOUT.as_millis() as u64 + 1;
@@ -1028,12 +1036,12 @@ struct Downstream {
 const _: () = assert!(std::mem::size_of::<Downstream>() == 40);
 #[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<Downstream>() <= 40);
-// One for each track a relay holds: on 64 bits 16 bytes more since a
-// track knows whether it is held, 384 before.
+// One for each track a relay holds: on 64 bits 24 bytes more since a
+// track knows until when it is looked for and by whom, 400 before.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Track>() == 400);
+const _: () = assert!(std::mem::size_of::<Track>() == 424);
 #[cfg(not(target_pointer_width = "64"))]
-const _: () = assert!(std::mem::size_of::<Track>() <= 400);
+const _: () = assert!(std::mem::size_of::<Track>() <= 424);
 
 struct Track {
     name: TrackName,
@@ -1060,6 +1068,11 @@ struct Track {
     /// The longest that a subscriber asked to wait for a publisher; none if
     /// none did. Whether one that did is still there, each says itself.
     wait: Option<Duration>,
+    /// Until when a publisher is looked for: `wait` after the last such
+    /// subscriber came, or after the track lost its publisher.
+    until: Option<Instant>,
+    /// Looks for the track's device elsewhere, while it waits here.
+    search: Option<Search>,
     /// While the track moves to another session: the new uplink,
     /// which becomes the track's at its first object.
     incoming: Option<(u64, u64)>,
@@ -1089,6 +1102,16 @@ struct Track {
     /// Told when `held` changes, to the subscriptions that serve the track
     /// ([`Hub::done`]); made by the first of them.
     held_changed: Option<Rc<Notify>>,
+}
+
+/// The task of a search ([`locate`]). It ends when this is dropped: with
+/// its track, and once that has a source.
+struct Search(tokio::task::AbortHandle);
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Voice on a track, as its datagrams are counted: the track carries a
@@ -1159,11 +1182,14 @@ impl Track {
     /// (3.1.4). A relay, which passes on a publication it has from
     /// elsewhere, may have it over a slower path than the source that
     /// went away: what passed is still skipped (`Hub::source_gone`). The
-    /// publisher itself starts a publication of its own, taken as it comes.
+    /// publisher itself starts a publication of its own, taken as it comes,
+    /// and so does the very source that went away, back under its alias.
     fn answered(&mut self, uplink: (u64, u64), largest: Option<Location>, relayed: bool) {
         self.uplink = Some(uplink);
         self.largest = largest;
-        if !relayed {
+        self.search = None;
+        let again = |retired: &Retired| retired.uplink == uplink;
+        if !relayed || self.retired.as_ref().is_some_and(again) {
             self.retired = None;
         }
     }
@@ -1799,13 +1825,23 @@ impl State {
         self.next_id
     }
 
-    /// The publisher for a namespace: the longest announced prefix of it,
-    /// and among its announcers the latest.
-    fn publisher_for(&self, namespace: &Namespace) -> Option<(u64, Session)> {
+    /// The publisher for a namespace: the longest prefix of it announced by a
+    /// session that is open, and among its announcers the latest; `but` only
+    /// if there is no other.
+    fn publisher_for(&self, namespace: &Namespace, but: Option<u64>) -> Option<(u64, Session)> {
         let fields = namespace.fields();
         (1..=fields.len()).rev().find_map(|length| {
             let prefix = Namespace(fields[..length].to_vec());
-            let publisher = self.published.get(&prefix)?.last()?;
+            let open =
+                |publisher: &&Publisher| publisher.session.connection().close_reason().is_none();
+            let mut publishers = self.published.get(&prefix)?.iter().rev().filter(open);
+            let latest = publishers.next()?;
+            let publisher = match but {
+                Some(but) if latest.session_id == but => publishers
+                    .find(|publisher| publisher.session_id != but)
+                    .unwrap_or(latest),
+                _ => latest,
+            };
             Some((publisher.session_id, publisher.session.clone()))
         })
     }
@@ -1841,6 +1877,8 @@ impl State {
                 datagram_wait: u32::MAX,
                 source: None,
                 wait: None,
+                until: None,
+                search: None,
                 incoming: None,
                 moving: None,
                 retired: None,
@@ -3238,25 +3276,50 @@ impl Hub {
         downstream: Downstream,
         wait: Duration,
     ) -> Result<(u64, watch::Receiver<Status>), RequestError> {
-        let upstream = self.upstream_for(downstream.session_id);
         let requester = downstream.session_id;
         let mut state = self.state.borrow_mut();
         // A peer looks for the device here only because the location
         // service named us; if it has left, the peer is sent away to look
-        // again, not kept waiting where the device will not appear.
-        let sent_away = self.peer_sessions.borrow().contains(&requester)
-            && state.publisher_for(&name.0).is_none()
-            && (state.waiting.contains(&name) || !state.by_name.contains_key(&name))
-            && !self.holds(&name.0);
+        // again, not kept waiting where the device will not appear. So is
+        // another relay whose answer we wait for ourselves: neither has the
+        // track, and each would wait for the other. A peer may ask over
+        // another session than ours to it, or through a third.
+        let peer = self.peer_sessions.borrow().contains(&requester);
+        let track = state.by_name.get(&name);
+        let track = track.and_then(|id| state.tracks.get(id));
+        let asked = track.filter(|track| track.uplink.is_none());
+        let sent_away = state.publisher_for(&name.0, None).is_none()
+            && match asked.and_then(|track| track.source) {
+                Some(from) if self.routes_itself(from) => peer || from == requester,
+                _ => {
+                    let waits = track.is_none() || state.waiting.contains(&name);
+                    peer && waits && !self.holds(&name.0)
+                }
+            };
         if sent_away {
             return Err(going_away());
         }
-        if let Some(&id) = state.by_name.get(&name) {
+        let id = match state.by_name.get(&name) {
+            Some(id) => *id,
+            None => {
+                let asked = state.publisher_for(&name.0, None).is_some()
+                    || self.upstream_for(requester).is_some();
+                if !asked && wait.is_zero() {
+                    return Err(refusal(
+                        request_error::DOES_NOT_EXIST,
+                        "no publisher for this track",
+                    ));
+                }
+                state.waiting.insert(name.clone());
+                state.add_track(name, Status::Waiting)
+            }
+        };
+        let status = {
             let mut track = state.tracks.get_mut(&id).expect("named tracks exist");
             let twice = track
                 .subscribers
                 .iter()
-                .any(|other| other.session_id == downstream.session_id);
+                .any(|other| other.session_id == requester);
             if twice {
                 return Err(RequestError {
                     // Milliseconds plus one.
@@ -3268,54 +3331,14 @@ impl Hub {
                 });
             }
             track.subscribers.push(downstream);
-            track.wait = track.wait.max((!wait.is_zero()).then_some(wait));
-            return Ok((id, track.status.subscribe()));
-        }
-        let local = state.publisher_for(&name.0);
-        // Above, a waiting subscription waits as long as asked.
-        let wait_above = (local.is_none() && !wait.is_zero()).then_some(wait);
-        let publisher = local.or(upstream);
-        if publisher.is_none() && wait.is_zero() {
-            return Err(refusal(
-                request_error::DOES_NOT_EXIST,
-                "no publisher for this track",
-            ));
-        }
-        let status = match publisher {
-            Some(_) => Status::Pending,
-            None => Status::Waiting,
-        };
-        let id = state.add_track(name.clone(), status);
-        let (status, cancel) = {
-            let mut track = state.tracks.get_mut(&id).expect("just added");
-            track.subscribers.push(downstream);
-            track.wait = (!wait.is_zero()).then_some(wait);
-            track.source = publisher.as_ref().map(|(publisher_id, _)| *publisher_id);
-            (track.status.subscribe(), track.cancel.clone())
-        };
-        match publisher {
-            Some((publisher_id, publisher)) => {
-                drop(state);
-                let upstream = Upstream {
-                    hub: self.clone(),
-                    id,
-                    publisher_id,
-                };
-                spawn_local(upstream.run(publisher, name, cancel, wait_above));
+            if !wait.is_zero() {
+                track.wait = track.wait.max(Some(wait));
+                track.until = track.until.max(Some(Instant::now() + wait));
             }
-            None => {
-                state.waiting.insert(name.clone());
-                drop(state);
-                // Nobody here or above serves it: a core relay with a
-                // locator looks for the device elsewhere, unless the
-                // request came from a peer core relay.
-                let locating = self.locator.borrow().is_some()
-                    && !self.peer_sessions.borrow().contains(&requester);
-                if locating {
-                    self.keep(spawn_local(locate(self.clone(), id, name, wait, None)));
-                }
-            }
-        }
+            track.status.subscribe()
+        };
+        drop(state);
+        self.look(id, None, None);
         Ok((id, status))
     }
 
@@ -3592,81 +3615,137 @@ impl Hub {
 }
 
 impl Hub {
-    /// A namespace was announced: the tracks under it whose subscribers
-    /// wait for a publisher are now subscribed to at its publisher (7.7).
-    fn stop_waiting(self: &Rc<Self>, namespace: &Namespace) {
-        let mut state = self.state.borrow_mut();
-        let found: Vec<TrackName> = state.waiting.under(namespace).cloned().collect();
-        for name in found {
-            let Some((publisher_id, publisher)) = state.publisher_for(&name.0) else {
-                continue;
-            };
-            state.waiting.remove(&name);
-            let Some(&id) = state.by_name.get(&name) else {
-                continue;
-            };
-            let Some(mut track) = state.tracks.get_mut(&id) else {
-                continue;
-            };
-            track.source = Some(publisher_id);
-            track.status.send_replace(Status::Pending);
-            let cancel = track.cancel.clone();
-            let upstream = Upstream {
-                hub: self.clone(),
-                id,
-                publisher_id,
-            };
-            spawn_local(upstream.run(publisher, name, cancel, None));
-        }
-    }
-
-    /// The relay above is (back): every track that waits here for a
-    /// publisher, and that no local session serves, is asked for above,
-    /// to wait there as long as its subscribers asked.
-    fn resume_waiting(self: &Rc<Self>) {
-        let names: Vec<TrackName> = self.state.borrow().waiting.iter().cloned().collect();
-        for name in names {
-            self.go_up(name);
-        }
-    }
-
-    /// Asks the relay above for one track that waits here, if no local
-    /// session serves it, to wait there as long as its subscribers asked.
-    fn go_up(self: &Rc<Self>, name: TrackName) {
-        let Some((above_id, above)) = self.upstream.borrow().clone() else {
-            return;
-        };
-        // A link that closed and is not yet replaced, or that the relay
-        // above told GOAWAY, which refuses every new request: the track
-        // goes up when the next link takes over.
-        if above.connection().close_reason().is_some() || above.goaway().is_some() {
-            return;
-        }
-        let mut state = self.state.borrow_mut();
-        if state.publisher_for(&name.0).is_some() {
-            return;
-        }
-        let Some(&id) = state.by_name.get(&name) else {
-            return;
-        };
-        let (wait, cancel) = {
-            let Some(mut track) = state.tracks.get_mut(&id) else {
+    /// Looks for a publisher of a track that waits here: a session here that
+    /// announced its namespace (7.7), else the relay above, else, at a core
+    /// relay that finds devices, where its device is. Every search begins
+    /// here, and goes on for as long as a subscriber waits; one that runs
+    /// is not begun again.
+    ///
+    /// `gone` just let the track go: it is not asked again while its
+    /// announcement stands, only once it says when, or announces anew, and
+    /// nor is the relay above, as the track may still come from here.
+    /// `avoid` is the peer that just sent the track away. The relay above
+    /// and other relays are asked for subscribers of our own only: another
+    /// relay looks there itself.
+    fn look(self: &Rc<Self>, id: u64, gone: Option<u64>, avoid: Option<Place>) {
+        let above = self.upstream.borrow().clone();
+        let (here, own, searched) = {
+            let state = self.state.borrow();
+            let Some(track) = state.tracks.get(&id) else {
                 return;
             };
-            let Some(wait) = track.wait else {
+            if !state.waiting.contains(&track.name) {
                 return;
-            };
-            track.source = Some(above_id);
-            track.status.send_replace(Status::Pending);
-            (wait, track.cancel.clone())
+            }
+            let mut subscribers = track.subscribers.iter();
+            (
+                state.publisher_for(&track.name.0, gone),
+                subscribers.any(|subscriber| !self.routes_itself(subscriber.session_id)),
+                track
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| !search.0.is_finished()),
+            )
         };
-        state.waiting.remove(&name);
+        // Two relays that ask each other would keep each other waiting.
+        let asks_us = |above_id: u64| self.subscribes(id, above_id);
+        let from = match here {
+            Some(here) => Some(here).filter(|(here_id, _)| Some(*here_id) != gone),
+            // Not a link that closed and is not yet replaced, nor one told
+            // GOAWAY, which refuses every new request: the track goes up
+            // when the next link takes over.
+            None => above.filter(|(above_id, above)| {
+                let open = above.goaway().is_none() && above.connection().close_reason().is_none();
+                own && open && !asks_us(*above_id)
+            }),
+        };
+        if let Some(from) = from {
+            let mut state = self.state.borrow_mut();
+            let state = &mut *state;
+            if let Some(mut track) = state.tracks.get_mut(&id) {
+                state.waiting.remove(&track.name);
+                self.ask(id, &mut track, from);
+            }
+            return;
+        }
+        if !own || searched || self.locator.borrow().is_none() {
+            return;
+        }
+        let searching = spawn_local(locate(self.clone(), id, avoid));
+        if let Some(mut track) = self.state.borrow_mut().tracks.get_mut(&id) {
+            track.search = Some(Search(searching.abort_handle()));
+        }
+        self.keep(searching);
+    }
+
+    /// Subscribes to a track, which no longer waits here, at a session;
+    /// another relay is asked to wait for a publisher as long as the track's
+    /// subscribers still do.
+    fn ask(self: &Rc<Self>, id: u64, track: &mut Track, from: (u64, Session)) {
+        let (publisher_id, publisher) = from;
+        let wait = track
+            .until
+            .filter(|_| self.routes_itself(publisher_id))
+            .map(|until| until.saturating_duration_since(Instant::now()));
+        track.source = Some(publisher_id);
+        track.search = None;
+        track.status.send_replace(Status::Pending);
         let upstream = Upstream {
             hub: self.clone(),
             id,
-            publisher_id: above_id,
+            publisher_id,
         };
-        spawn_local(upstream.run(above, name, cancel, Some(wait)));
+        spawn_local(upstream.run(publisher, track.name.clone(), track.cancel.clone(), wait));
+    }
+
+    /// How long a publisher of a track is still looked for; none if no
+    /// longer.
+    fn time_left(&self, id: u64) -> Option<Duration> {
+        let until = self.state.borrow().tracks.get(&id)?.until?;
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Until when a subscriber that waits until `deadline` for a publisher
+    /// is kept: another relay asked waits so long itself, and its answer
+    /// takes a round trip more. None while a session here is asked, which has
+    /// `UPSTREAM_TIMEOUT` to answer.
+    fn kept_until(&self, id: u64, deadline: Instant) -> Option<Instant> {
+        match self.state.borrow().tracks.get(&id)?.source {
+            None => Some(deadline),
+            Some(source) if self.routes_itself(source) => Some(deadline + ANSWER_MARGIN),
+            Some(_) => None,
+        }
+    }
+
+    /// Looks for the tracks that wait here under a namespace: it was
+    /// announced, or an announcement of it ended.
+    fn look_under(self: &Rc<Self>, namespace: &Namespace) {
+        let found: Vec<u64> = {
+            let state = self.state.borrow();
+            let waiting = state.waiting.under(namespace);
+            waiting
+                .filter_map(|name| state.by_name.get(name).copied())
+                .collect()
+        };
+        for id in found {
+            self.look(id, None, None);
+        }
+    }
+
+    /// The relay above is (back): every track that waits here is looked for
+    /// there, unless a session here serves it.
+    fn resume_waiting(self: &Rc<Self>) {
+        let found: Vec<u64> = {
+            let state = self.state.borrow();
+            let waiting = state.waiting.iter();
+            waiting
+                .filter_map(|name| state.by_name.get(name).copied())
+                .collect()
+        };
+        for id in found {
+            self.look(id, None, None);
+        }
     }
 }
 
@@ -3809,6 +3888,10 @@ impl Hub {
             // Whatever still serves the old source stops.
             std::mem::replace(&mut track.cancel, Rc::new(Notify::new())).notify_one();
             let waits = track.subscribers.iter().any(|subscriber| subscriber.waits);
+            // It had a publisher until now: the wait for the next one begins.
+            if uplink.is_some() {
+                track.until = track.wait.map(|wait| Instant::now() + wait);
+            }
             // Kept for those that wait, what passed is remembered for the
             // drain time, as when a track moves: the source found next may
             // be behind this one, another core of ours or a peer that has
@@ -3842,36 +3925,21 @@ impl Hub {
             if waits {
                 track.status.send_replace(Status::Waiting);
             }
-            let (name, wait) = (track.name.clone(), track.wait.unwrap_or_default());
+            let name = track.name.clone();
             drop(track);
-            let rerouted = if waits {
-                state.waiting.insert(name.clone());
-                let avoid = left.and_then(|left| self.peer_place(left));
-                Some((name, wait, avoid, left))
-            } else {
-                if let Some(track) = state.remove_track(id) {
-                    track.status.send_replace(Status::Gone);
-                }
-                None
-            };
-            (told, rerouted)
+            if waits {
+                state.waiting.insert(name);
+            } else if let Some(track) = state.remove_track(id) {
+                track.status.send_replace(Status::Gone);
+            }
+            (told, waits.then_some(left))
         };
         for evicted in told {
             evicted.notify_one();
         }
-        let Some((name, wait, avoid, left)) = rerouted else {
-            return;
-        };
-        add(&self.rerouted, 1);
-        // Announced here meanwhile, as by a relay below over its new link
-        // while it moves: served from here at once, as the announcement
-        // came already and will not come again.
-        if self.serve_here(id, &name, left) {
-            return;
-        }
-        self.go_up(name.clone());
-        if self.locator.borrow().is_some() {
-            self.keep(spawn_local(locate(self.clone(), id, name, wait, avoid)));
+        if let Some(left) = rerouted {
+            add(&self.rerouted, 1);
+            self.look(id, left, left.and_then(|left| self.peer_place(left)));
         }
     }
 
@@ -3905,35 +3973,6 @@ impl Hub {
             !routes
         });
         told
-    }
-
-    /// Serves a waiting track from a session here that announced its
-    /// namespace, other than `gone` and still open. Returns whether it did.
-    fn serve_here(self: &Rc<Self>, id: u64, name: &TrackName, gone: Option<u64>) -> bool {
-        let mut state = self.state.borrow_mut();
-        let Some((publisher_id, publisher)) = state.publisher_for(&name.0) else {
-            return false;
-        };
-        if Some(publisher_id) == gone || publisher.connection().close_reason().is_some() {
-            return false;
-        }
-        let cancel = {
-            let Some(mut track) = state.tracks.get_mut(&id) else {
-                return false;
-            };
-            track.source = Some(publisher_id);
-            track.status.send_replace(Status::Pending);
-            track.cancel.clone()
-        };
-        state.waiting.remove(name);
-        drop(state);
-        let upstream = Upstream {
-            hub: self.clone(),
-            id,
-            publisher_id,
-        };
-        spawn_local(upstream.run(publisher, name.clone(), cancel, None));
-        true
     }
 
     /// A device left this relay and everything below it. Peers and
@@ -3990,16 +4029,14 @@ impl Hub {
     /// still waits here.
     async fn look_again(self: Rc<Self>, id: u64) {
         tokio::time::sleep(LEFT_GRACE).await;
-        let found = {
+        let waits = {
             let state = self.state.borrow();
-            state.tracks.get(&id).and_then(|track| {
-                let waits = track.source.is_none() && state.waiting.contains(&track.name);
-                waits.then(|| (track.name.clone(), track.wait.unwrap_or_default()))
-            })
+            let track = state.tracks.get(&id);
+            track.is_some_and(|track| state.waiting.contains(&track.name))
         };
-        if let Some((name, wait)) = found {
+        if waits {
             add(&self.rerouted, 1);
-            locate(self, id, name, wait, None).await;
+            self.look(id, None, None);
         }
     }
 }
@@ -4595,19 +4632,7 @@ impl Hub {
                 // old answer, when it comes, is no longer wanted.
                 let old = std::mem::replace(&mut track.cancel, Rc::new(Notify::new()));
                 old.notify_one();
-                track.source = Some(to.0);
-                let upstream = Upstream {
-                    hub: self.clone(),
-                    id,
-                    publisher_id: to.0,
-                };
-                let run = upstream.run(
-                    to.1.clone(),
-                    track.name.clone(),
-                    track.cancel.clone(),
-                    track.wait,
-                );
-                spawn_local(run);
+                self.ask(id, &mut track, to.clone());
                 continue;
             }
             let (done, receiver) = oneshot::channel();
@@ -4761,7 +4786,10 @@ impl Hub {
             .retired
             .as_ref()
             .is_some_and(|retired| state.uplinks.contains_key(&retired.uplink));
-        if track.incoming.is_some() || track.moving.is_some() || taken {
+        // Nor one that lost its source while its move waited: it is looked
+        // for anew.
+        let sourced = track.uplink.is_some();
+        if !sourced || track.incoming.is_some() || track.moving.is_some() || taken {
             return None;
         }
         let switch = Rc::new(Notify::new());
@@ -4798,7 +4826,7 @@ impl Move {
             let mut state = hub.state.borrow_mut();
             let state = &mut *state;
             let Some(mut track) = state.tracks.get_mut(&self.id) else {
-                return;
+                return self.old_cancel.notify_one();
             };
             let incoming = track.incoming.take();
             track.moving = None;
@@ -4821,6 +4849,7 @@ impl Move {
         let mut state = hub.state.borrow_mut();
         let state = &mut *state;
         let Some(mut track) = state.tracks.get_mut(&self.id) else {
+            self.old_cancel.notify_one();
             return false;
         };
         track.incoming = Some(uplink);
@@ -4889,7 +4918,7 @@ impl Move {
         // From now on it comes from a relay that others can ask themselves.
         let told = match hub.state.borrow_mut().tracks.get_mut(&self.id) {
             Some(mut track) => hub.take_routers(&mut track),
-            None => return false,
+            None => Vec::new(),
         };
         for evicted in told {
             evicted.notify_one();
@@ -5053,8 +5082,16 @@ impl Upstream {
         // all are ([`Hub::done`]).
         let parameters = Parameters {
             rendezvous_timeout: wait
-                .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+                .map(|wait| u64::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u64::MAX)),
             ..Parameters::default()
+        };
+        // Another relay waited as long as it was asked to, or for a good
+        // while, and a subscriber that waits longer came meanwhile.
+        let asked = Instant::now();
+        let waits_on = || {
+            let waited = wait.map(|wait| wait.min(Duration::from_secs(1)));
+            waited.is_some_and(|waited| asked.elapsed() >= waited)
+                && self.hub.time_left(self.id).is_some()
         };
         let unanswered = Unanswered::new(&self.hub, self.publisher_id);
         let subscribing = tokio::time::timeout(
@@ -5090,14 +5127,16 @@ impl Upstream {
                     return self.gone();
                 }
                 // A session here: the track waits, for another one too.
-                let name = match self.hub.state.borrow().tracks.get(&self.id) {
-                    Some(track) => track.name.clone(),
-                    None => return,
-                };
                 self.gone();
                 tokio::time::sleep(again).await;
-                return self.hub.stop_waiting(&name.0);
+                return self.hub.look(self.id, None, None);
             }
+            Ok(Err(Error::Refused(error)))
+                if error.code == request_error::TIMEOUT && waits_on() =>
+            {
+                return self.gone();
+            }
+            Err(_) if waits_on() => return self.gone(),
             Ok(Err(Error::Refused(error))) => return self.end(Status::Failed(error)),
             // The publisher's session went away before it answered, or
             // the relay above while the subscription waited there: looked
@@ -5359,42 +5398,35 @@ fn line_allowed(limited: &Limited, relay: &[u8], change: &moqt_location::Change)
 const RELAY_ENTRY: &[u8] = b"relay:";
 
 /// Looks for the device of a waiting track elsewhere and, found at
-/// another core relay, subscribes there, waiting for what is left of the
-/// subscribers' wait. Found here, the track keeps waiting for it below.
+/// another core relay, subscribes there, for as long as the track's
+/// subscribers wait: a later one that waits longer keeps the search going.
+/// Found here, the track keeps waiting for it below. Begun by [`Hub::look`],
+/// and ended with the track or once it has a source.
 ///
 /// An answer it cannot use is asked again after a wait that doubles up to
-/// a second, for as long as the track waits: none, as no location server
+/// a second: none, as no location server
 /// could be reached or it holds too many waiting lookups; one naming this relay while
 /// the device is not here, or a relay it has no address of, as the location
 /// service has not yet heard of a move or sees a chain broken for a
 /// moment; or a peer it cannot reach now. One naming `avoid`, the peer
 /// that just sent the track away, is asked again a few times, then taken:
 /// that peer sends it away again if the device is not there.
-async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: Option<Place>) {
+async fn locate(hub: Rc<Hub>, id: u64, avoid: Option<Place>) {
     let Some(locator) = hub.locator.borrow().clone() else {
         return;
+    };
+    let namespace = match hub.state.borrow().tracks.get(&id) {
+        Some(track) => track.name.0.clone(),
+        None => return,
     };
     let own = hub
         .locations
         .as_ref()
         .map(|locations| locations.name.clone());
-    let device = name.0.fields().join(&b'/');
-    let started = tokio::time::Instant::now();
+    let device = namespace.fields().join(&b'/');
     let mut backoff = AVOID_BACKOFF;
     let mut avoided = 0;
-    let still_waiting = || {
-        let state = hub.state.borrow();
-        state.waiting.contains(&name)
-            && state
-                .tracks
-                .get(&id)
-                .is_some_and(|track| track.source.is_none())
-    };
-    let (peer_id, peer) = loop {
-        let left = wait.saturating_sub(started.elapsed());
-        if left.is_zero() || !still_waiting() {
-            return;
-        }
+    while let Some(left) = hub.time_left(id) {
         let answer = locator.lookups.lookup(&device, left).await;
         let (relay, core) = match answer {
             Ok(moqt_location::lookup::Answer::Found {
@@ -5406,11 +5438,9 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
                 hub.reached_at(&relay, addresses);
                 (relay, core)
             }
-            // Not found within the wait: the subscribers wait here on.
-            Ok(moqt_location::lookup::Answer::NotFound) => return,
-            // No location server reachable, or too many lookups waiting
-            // there: asked again, as below.
-            Ok(moqt_location::lookup::Answer::Busy)
+            // Not found within that wait, no location server reachable, or
+            // too many lookups waiting there: asked again, as below.
+            Ok(moqt_location::lookup::Answer::NotFound | moqt_location::lookup::Answer::Busy)
             | Err(moqt_location::lookup::LookupError::Unavailable) => (String::new(), None),
             Err(moqt_location::lookup::LookupError::TooLong) => return,
         };
@@ -5426,46 +5456,24 @@ async fn locate(hub: Rc<Hub>, id: u64, name: TrackName, wait: Duration, avoid: O
         let relay = &place.0;
         if relay.is_empty() {
         } else if own.as_ref() == Some(relay) && here {
-            if hub.holds(&name.0) {
+            if hub.holds(&namespace) {
                 // Here: the track will come from below.
                 return;
             }
         } else if avoid.as_ref() == Some(&place) && avoided < AVOID_TRIES {
             avoided += 1;
         } else if let Some(found) = hub.peer(&locator, relay, core, own.clone()).await {
-            break found;
+            let mut state = hub.state.borrow_mut();
+            let state = &mut *state;
+            if let Some(mut track) = state.tracks.get_mut(&id) {
+                state.waiting.remove(&track.name);
+                hub.ask(id, &mut track, found);
+            }
+            return;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
-    };
-    let remaining = wait.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return;
     }
-    let cancel = {
-        let mut state = hub.state.borrow_mut();
-        let state = &mut *state;
-        if !state.waiting.contains(&name) {
-            return;
-        }
-        let Some(mut track) = state.tracks.get_mut(&id) else {
-            return;
-        };
-        if track.source.is_some() {
-            return;
-        }
-        track.source = Some(peer_id);
-        track.status.send_replace(Status::Pending);
-        let cancel = track.cancel.clone();
-        state.waiting.remove(&name);
-        cancel
-    };
-    let upstream = Upstream {
-        hub: hub.clone(),
-        id,
-        publisher_id: peer_id,
-    };
-    spawn_local(upstream.run(peer, name, cancel, Some(remaining)));
 }
 
 impl Hub {
@@ -6958,7 +6966,7 @@ async fn subscribe(
     }
     // How long this subscriber waits for a publisher (9.19.6).
     let wait = Duration::from_millis(parameters.rendezvous_timeout.unwrap_or(0));
-    let wait = wait.min(hub.limits.wait_max);
+    let wait = wait.min(hub.limits.wait_max).min(LONGEST_WAIT);
     let streams = Rc::new(Cell::new(0));
     let evicted = Rc::new(Notify::new());
     let downstream = Downstream {
@@ -6982,9 +6990,10 @@ async fn subscribe(
 
     // The draft wants the upstream subscription established before
     // SUBSCRIBE_OK goes downstream (7.5). Until then the subscriber may
-    // give up, and a track without a publisher is waited for only so long.
-    let deadline = tokio::time::sleep(wait);
-    tokio::pin!(deadline);
+    // give up, and a track without a publisher is waited for only so long:
+    // as this subscriber asked, whatever others that take the track did.
+    // Another relay that waits for one answers that it found none itself.
+    let deadline = Instant::now() + wait;
     let properties = loop {
         let current = status.borrow_and_update().clone();
         let refused = match current {
@@ -6996,22 +7005,27 @@ async fn subscribe(
                 request_error::DOES_NOT_EXIST,
                 "no publisher for this track",
             )),
-            waiting @ (Status::Waiting | Status::Pending) => tokio::select! {
-                // Gone without a word: only a publisher ends a track.
-                changed = status.changed() => match changed {
-                    Ok(()) => continue,
-                    Err(_) => Some(going_away()),
-                },
-                _ = &mut deadline, if matches!(waiting, Status::Waiting) => {
-                    Some(refusal(request_error::TIMEOUT, "no publisher appeared"))
+            Status::Waiting | Status::Pending => {
+                let until = hub
+                    .kept_until(track_id, deadline)
+                    .filter(|_| !wait.is_zero());
+                tokio::select! {
+                    // Gone without a word: only a publisher ends a track.
+                    changed = status.changed() => match changed {
+                        Ok(()) => continue,
+                        Err(_) => Some(going_away()),
+                    },
+                    () = tokio::time::sleep_until(until.unwrap_or(deadline)), if until.is_some() => {
+                        Some(refusal(request_error::TIMEOUT, "no publisher appeared"))
+                    }
+                    _ = request.cancelled() => None,
+                    _ = guard.lost() => {
+                        add(&hub.requests_revoked, 1);
+                        Some(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
+                    }
+                    _ = evicted.notified() => Some(going_away()),
                 }
-                _ = request.cancelled() => None,
-                _ = guard.lost() => {
-                    add(&hub.requests_revoked, 1);
-                    Some(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
-                }
-                _ = evicted.notified() => Some(going_away()),
-            },
+            }
         };
         hub.leave(track_id, session_id);
         if let Some(error) = refused {
@@ -7037,7 +7051,7 @@ async fn subscribe(
         end = responder.serve(|update| hub.update(track_id, session_id, update)) => {
             Ending::Peer(end)
         }
-        over = track_over(&mut status) => over,
+        over = track_over(&mut status, wait) => over,
         _ = guard.lost() => Ending::Revoked,
         _ = evicted.notified() => Ending::Gone,
     };
@@ -7083,11 +7097,9 @@ enum Ending {
     Revoked,
 }
 
-/// Resolves once the track is over for its subscribers: ended by its
-/// publisher, or gone with it.
 /// A device a track published here is sent after: its name, where it
-/// is reached, and the session to the peer core relay there, unless that
-/// is here.
+/// is reached, with an empty name if that is not known yet, and the session
+/// to the peer core relay there, unless that is here or not reached now.
 struct Following {
     device: Vec<u8>,
     place: Place,
@@ -7117,10 +7129,11 @@ impl Hub {
     /// Where a PUBLISH into `namespace` from `session_id` is sent besides
     /// the sessions here, at a core relay that finds devices: after the
     /// device of the namespace, from where it is reached now. None for the
-    /// device itself, for a device reached through the publisher's own
+    /// device itself, and for a device reached through the publisher's own
     /// link (the relay below delivers there, and its devices' own tracks
-    /// come that way), for a device found nowhere, and for one at a relay
-    /// that is not reached.
+    /// come that way). A device found nowhere now, and one at a relay that is
+    /// not reached now, may be a moment later: the track, if others take it,
+    /// is sent after it then.
     async fn where_to_send(
         self: &Rc<Self>,
         session_id: u64,
@@ -7152,14 +7165,21 @@ impl Hub {
             });
         }
         let answer = locator.lookups.lookup(&device, Duration::ZERO).await;
-        let Ok(moqt_location::lookup::Answer::Found {
-            relay,
-            core,
-            addresses,
-            ..
-        }) = answer
-        else {
-            return None;
+        let (relay, core, addresses) = match answer {
+            Ok(moqt_location::lookup::Answer::Found {
+                relay,
+                core,
+                addresses,
+                ..
+            }) => (relay, core, addresses),
+            Err(moqt_location::lookup::LookupError::TooLong) => return None,
+            Ok(_) | Err(moqt_location::lookup::LookupError::Unavailable) => {
+                return Some(Following {
+                    device,
+                    place: Place::default(),
+                    peer: None,
+                });
+            }
         };
         self.reached_at(&relay, addresses);
         let place = (relay, core);
@@ -7172,11 +7192,11 @@ impl Hub {
         }
         let peer = self
             .peer(&locator, &place.0, place.1, Some(own.0.clone()))
-            .await?;
+            .await;
         Some(Following {
             device,
             place,
-            peer: Some(peer),
+            peer,
         })
     }
 
@@ -7262,7 +7282,8 @@ fn kept_for_device(state: &State, track_id: u64) -> bool {
 /// device, for as long as the track lasts. Where the device is reached,
 /// the track is offered until taken there, again after 50 ms doubling to
 /// 1 s while the device has not asked for it; `placed` is the answer to
-/// the first offer. Taken, a lookup waits for the device to be reached
+/// the first offer, if one was made. While its place is not known, a lookup
+/// waits for the device to appear. Taken, a lookup waits for the device to be reached
 /// elsewhere, as when it moves or its relay below moves, and the track is
 /// offered there. The place before lets it go once the device's session
 /// there ends; a device that comes here takes it as any subscriber does.
@@ -7298,19 +7319,20 @@ async fn follow_device(
         track.status.subscribe()
     };
     let mut status = status;
+    // Whether the lookup has said where the device is since the last offer:
+    // only there is the track offered again, and only after the wait.
+    let mut confirmed = placed.is_none();
     let mut taken = match placed {
         Some(answer) => tokio::select! {
             taken = answer => taken.unwrap_or(true),
-            _ = track_over(&mut status) => return,
+            _ = track_over(&mut status, Duration::ZERO) => return,
         },
-        None => true,
+        None => place.0.is_empty() || hub.own_place().as_ref() == Some(&place),
     };
     let mut wait = ASK_AGAIN;
-    // Since when nobody takes the track, while it is kept; and whether the
-    // lookup has said where the device is since, as only there is the
-    // track offered again.
+    let mut last_offer = tokio::time::Instant::now();
+    // Since when nobody takes the track, while it is kept.
     let mut alone_since: Option<tokio::time::Instant> = None;
-    let mut confirmed = true;
     loop {
         if alone_since.is_some() && !hub.is_alone(track_id) {
             alone_since = None;
@@ -7318,8 +7340,10 @@ async fn follow_device(
         if !taken && confirmed {
             taken = hub.own_place().as_ref() == Some(&place) || {
                 add(&hub.offered_after, 1);
+                last_offer = tokio::time::Instant::now();
                 hub.offer_to_peer(&locator, track_id, &place).await
             };
+            confirmed = false;
         }
         // Taken, the lookup waits long for a move; not yet, it looks
         // again soon, and the track is offered again.
@@ -7330,7 +7354,7 @@ async fn follow_device(
         let held = alone_since.map(|since| since + hub.limits.follow_hold);
         let answer = tokio::select! {
             answer = asking => answer,
-            _ = track_over(&mut status) => return,
+            _ = track_over(&mut status, Duration::ZERO) => return,
             () = alone.notified() => {
                 if !hub.is_followed_by(track_id, &alone) {
                     return;
@@ -7342,7 +7366,10 @@ async fn follow_device(
                 if taken && (alone_now || !hub.reaches(track_id, &place)) {
                     taken = false;
                     confirmed = false;
-                    wait = ASK_AGAIN;
+                    // Refused just now, it was not taken: the wait goes on.
+                    if last_offer.elapsed() > ASK_AGAIN_MAX {
+                        wait = ASK_AGAIN;
+                    }
                 }
                 continue;
             }
@@ -7368,7 +7395,7 @@ async fn follow_device(
                     place = found;
                     taken = false;
                     wait = ASK_AGAIN;
-                } else if !taken && confirmed {
+                } else if !taken {
                     wait = (wait * 2).min(ASK_AGAIN_MAX);
                 }
                 confirmed = true;
@@ -7388,7 +7415,7 @@ async fn follow_device(
 async fn paused(status: &mut watch::Receiver<Status>, wait: &mut Duration) -> bool {
     let over = tokio::select! {
         () = tokio::time::sleep(*wait) => false,
-        _ = track_over(status) => true,
+        _ = track_over(status, Duration::ZERO) => true,
     };
     *wait = (*wait * 2).min(ASK_AGAIN_MAX);
     over
@@ -7514,7 +7541,7 @@ async fn follow_away(hub: Rc<Hub>, id: u64, source: u64, place: Place) {
             .lookup_away(&device, FOLLOW_WAIT, (&place.0, place.1));
         let answer = tokio::select! {
             answer = asking => answer,
-            _ = track_over(&mut status) => return,
+            _ = track_over(&mut status, Duration::ZERO) => return,
         };
         if let Ok(moqt_location::lookup::Answer::Found {
             relay,
@@ -7573,14 +7600,31 @@ impl Hub {
     }
 }
 
-async fn track_over(status: &mut watch::Receiver<Status>) -> Ending {
-    let over = status
-        .wait_for(|status| matches!(status, Status::Ended | Status::Failed(_) | Status::Gone))
-        .await;
-    // Gone without a word: only a publisher ends a track.
-    match over.as_deref() {
-        Ok(Status::Ended | Status::Failed(_)) => Ending::TrackOver,
-        _ => Ending::Gone,
+/// Resolves once the track is over for its subscribers: ended by its
+/// publisher, or gone with it. For one that asked to wait `wait` for a
+/// publisher, if at all, also once the track lost its publisher and has had
+/// none for so long.
+async fn track_over(status: &mut watch::Receiver<Status>, wait: Duration) -> Ending {
+    let mut until = None;
+    loop {
+        match &*status.borrow_and_update() {
+            Status::Ended | Status::Failed(_) => return Ending::TrackOver,
+            Status::Gone => return Ending::Gone,
+            Status::Live(_) => until = None,
+            Status::Waiting | Status::Pending => {
+                let from_now = (!wait.is_zero()).then(|| Instant::now() + wait);
+                until = until.or(from_now);
+            }
+        }
+        tokio::select! {
+            // Gone without a word: only a publisher ends a track.
+            changed = status.changed() => if changed.is_err() {
+                return Ending::Gone;
+            },
+            () = tokio::time::sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {
+                return Ending::Gone;
+            }
+        }
     }
 }
 
@@ -7655,10 +7699,15 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
         })
     };
     if let Some((id, stands_by)) = moving {
-        if !stands_by && (below && hub.siblings(session_id).is_empty() || after_device) {
-            add(&hub.taken_over, 1);
+        hub.settled(id).await;
+        // Not one that lost its source meanwhile: it is looked for, and
+        // taken below like any other.
+        if let Some(moving) = hub.begin_move(id) {
+            if !stands_by && (below && hub.siblings(session_id).is_empty() || after_device) {
+                add(&hub.taken_over, 1);
+            }
+            return take_over_publish(hub, moving, uplink, stands_by, request).await;
         }
-        return take_over_publish(hub, id, uplink, stands_by, request).await;
     }
 
     // Into the namespace of a device other than the publisher: also to
@@ -7791,7 +7840,8 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
             // Not ended by its publisher: as below.
             hub.source_ended(track_id, uplink, true);
         } else {
-            hub.end(track_id, Status::Ended);
+            // Not one that has another source by now.
+            hub.source_ended(track_id, uplink, false);
         }
         let _ = request.reject(refused).await;
         return;
@@ -7879,9 +7929,17 @@ async fn offer(
                 }
             }
             Ok(Err(error)) => {
-                refused_settled = !matches!(
+                // Not when it is wanted there later, or the answer was no
+                // word on the track: its session broke, or drains.
+                refused_settled = matches!(
                     &error,
-                    Error::Refused(refused) if refused.code == request_error::UNINTERESTED
+                    Error::Refused(refused) if !matches!(
+                        refused.code,
+                        request_error::UNINTERESTED
+                            | request_error::GOING_AWAY
+                            | request_error::UNAVAILABLE
+                            | request_error::TIMEOUT
+                    )
                 );
                 break None;
             }
@@ -7929,7 +7987,7 @@ async fn offer(
         end = publication.serve(|update| hub.update(track_id, session_id, update)) => {
             Ending::Peer(end)
         }
-        over = track_over(&mut status) => over,
+        over = track_over(&mut status, Duration::ZERO) => over,
         _ = guard.lost() => Ending::Revoked,
         _ = evicted.notified() => Ending::Gone,
     };
@@ -8449,7 +8507,7 @@ async fn announce(
         }
     }
     if let Ok(mut responder) = request.accept(request_ok()).await {
-        hub.stop_waiting(&namespace);
+        hub.look_under(&namespace);
         hub.take_over(session_id, &session, &namespace);
         // Announced above too, for as long as it stands here, so that
         // subscriptions there for this namespace come down to us; again
@@ -8501,6 +8559,9 @@ async fn announce(
         state.published.remove(&namespace);
         state.notify(&namespace, false);
     }
+    drop(state);
+    // Those it let go before are looked for elsewhere now.
+    hub.look_under(&namespace);
 }
 
 /// A SUBSCRIBE_NAMESPACE, for as long as it lasts.
@@ -9266,20 +9327,11 @@ async fn active_link(hub: Rc<Hub>, session_id: u64) {
 /// only once the old uplink lets go (`Move::stand_by`).
 async fn take_over_publish(
     hub: Rc<Hub>,
-    id: u64,
+    moving: Move,
     uplink: (u64, u64),
     stands_by: bool,
     request: Request,
 ) {
-    hub.settled(id).await;
-    let Some(moving) = hub.begin_move(id) else {
-        let busy = refusal(
-            request_error::NOT_SUPPORTED,
-            "track already has a publisher",
-        );
-        let _ = request.reject(busy).await;
-        return;
-    };
     // Expected before the answer: the publisher may send right after it.
     let arrivals = Arrivals::count(&hub, uplink);
     if !stands_by {
@@ -9291,8 +9343,8 @@ async fn take_over_publish(
     // While it came from a peer it was offered to no other. Now it is this
     // relay's own, and those that watch here are to have it from here.
     let routed = hub.routes_itself(uplink.0);
-    let targets = hub.state.borrow().targets(id, uplink.0, routed);
-    hub.offer(id, &subscription.properties, targets);
+    let targets = hub.state.borrow().targets(moving.id, uplink.0, routed);
+    hub.offer(moving.id, &subscription.properties, targets);
     if stands_by && !moving.stand_by(&hub, uplink, &mut subscription).await {
         return;
     }
@@ -10056,6 +10108,35 @@ mod tests {
         track.answered(uplink, largest, true);
         drop(track);
         state.uplinks.insert(uplink, id);
+    }
+
+    /// A relay offers a track again on the session it just took it back on,
+    /// under the same alias, within the drain time: it is heard. Its first
+    /// object was taken for the point where the old source stops, and as
+    /// that was the same one, it and all after it were dropped.
+    #[tokio::test]
+    async fn a_track_offered_again_by_the_same_session_is_heard() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (session, _other) = session_pair().await;
+                let relay = Relay::new();
+                let hub = &relay.hub;
+                let source = (1, 7);
+                let id = waiting_call(hub, source, session);
+                let passed: RefCell<BTreeMap<u64, u32>> = RefCell::default();
+                for group in 0..5 {
+                    bring(hub, &passed, source, group);
+                }
+                hub.source_ended(id, source, true);
+                answered(hub, id, source, Some(4));
+                for group in 5..10 {
+                    bring(hub, &passed, source, group);
+                }
+                let passed = passed.borrow();
+                let once: BTreeMap<u64, u32> = (0..10).map(|group| (group, 1)).collect();
+                assert_eq!(*passed, once);
+            })
+            .await;
     }
 
     /// A track whose source went away is looked for anew, and the source

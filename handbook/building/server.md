@@ -44,13 +44,19 @@ any relay of the network. Without it, a track that is not live at this relay
 is refused at once (DOES_NOT_EXIST, "no publisher for this track"), wherever
 the device is.
 
+The time counts anew when a device you hear is lost: the subscription stands
+while the relay looks for the device, and goes on when it is back within that
+time. After it, the subscription ends (PUBLISH_DONE GOING_AWAY, "publisher
+went away"): subscribe again if you still want the device.
+
 ## Sending to a device
 
 PUBLISH a track in the device's namespace (`xx/acme/site1/d7`, `in`) at a core
 relay. The relay offers it wherever the device holds a subscription for it,
 at this core relay or another, and follows the device when it moves. If
 nobody takes it, the PUBLISH is refused (UNINTERESTED, "nobody listens"):
-offer it again later. A track the device took and then lost, as when its
+offer it again later. If others take it while the device cannot be found, it
+goes to the device once it is. A track the device took and then lost, as when its
 relay died, is kept for up to 6 minutes while the relay looks for the device,
 then ended. What is sent meanwhile is lost; only the track is kept.
 

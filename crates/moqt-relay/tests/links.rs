@@ -2007,3 +2007,136 @@ async fn a_relay_below_back_with_its_clock_behind_is_found_over_its_new_link() {
     })
     .await;
 }
+
+/// A relay below offers a track over a third link while the core relay
+/// still takes what the move from the first to the second one left, and the
+/// second one ends meanwhile. It is taken, as nobody else has the track: the
+/// relay below would not offer it again.
+#[tokio::test]
+async fn an_offer_whose_track_lost_its_source_meanwhile_is_taken() {
+    run(async {
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let link = |count: u64| {
+            let connecting = Endpoint::client(loopback())
+                .unwrap()
+                .connect_with(pki.client(WAIT / 5), core.address, "localhost")
+                .unwrap();
+            async move {
+                let mut options = vec![implementation_option()];
+                options.extend(moqt_location::relay_options(b"l", count));
+                let connection = connecting.await.unwrap();
+                within(Session::start(connection, Role::Client, options))
+                    .await
+                    .unwrap()
+            }
+        };
+        let publish = |link: &Session, alias: u64| {
+            let link = link.clone();
+            async move {
+                let name = (device(1), b"talk".to_vec());
+                let none = Parameters::default();
+                within(link.publish(name.0, name.1, alias, none, properties())).await
+            }
+        };
+        let (first, second, third) = (link(1).await, link(2).await, link(3).await);
+        let listener = client(&pki, &core).await;
+        let asking = listener.clone();
+        spawn_local(async move {
+            let _held = asking
+                .subscribe(device(1), b"talk".to_vec(), waiting())
+                .await;
+            std::future::pending::<()>().await
+        });
+        until(|| core.relay.stats().waiting == 1).await;
+        let _first = publish(&first, 1).await.unwrap();
+        let _second = publish(&second, 2).await.unwrap();
+        // Voice over the second link: the track is there now, and what the
+        // first one still brings is taken for the drain time.
+        let heard = listen(&listener);
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&second, 2, stop.clone());
+        until(|| !heard.borrow().is_empty()).await;
+        let offered = spawn_local(publish(&third, 3));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!offered.is_finished(), "it waits its turn");
+        stop.set(true);
+        speaking.await.unwrap();
+        second.close(0, "gone");
+        let _third = within(offered).await.unwrap().unwrap();
+        let before = heard.borrow().len();
+        let speaking = speak(&third, 3, Rc::new(Cell::new(false)));
+        until(|| heard.borrow().len() > before).await;
+        speaking.abort();
+    })
+    .await;
+}
+
+/// A relay below hops to its second link, which breaks while the core relay
+/// still takes what the first one brings, and goes on to the third. The core
+/// relay hears of the break only after the offer over the third. The call
+/// goes on there: the offer used to be refused, and the relay below makes it
+/// once.
+#[tokio::test]
+async fn a_hop_that_goes_on_to_a_third_link_keeps_its_calls() {
+    run(async {
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        // Longer than the core relay takes to notice the break.
+        let slow = HopRules {
+            drain: Duration::from_secs(1),
+            cut_off_after: WAIT,
+            ..rules()
+        };
+        core.relay.hold_links(Vec::new(), slow);
+        let local = relay(&pki, "l");
+        let (one, two, three) = (path(core.address), path(core.address), path(core.address));
+        // The slowest, so not the one gone back to.
+        one.delay.set(Duration::from_millis(20));
+        two.cut.set(true);
+        three.cut.set(true);
+        let brief = pki.client_idle(Duration::from_millis(400), Duration::from_millis(50));
+        let second = Link {
+            config: brief,
+            ..link(&pki, "two", &two)
+        };
+        let links = vec![link(&pki, "one", &one), second, link(&pki, "three", &three)];
+        local.relay.hold_links(links, rules());
+        until(|| active(&local.relay).as_deref() == Some("one")).await;
+        two.cut.set(false);
+        three.cut.set(false);
+        until(|| both_up(&local.relay)).await;
+
+        let listener = client(&pki, &core).await;
+        let asking = listener.clone();
+        spawn_local(async move {
+            let _held = asking
+                .subscribe(device(1), b"talk".to_vec(), waiting())
+                .await;
+            std::future::pending::<()>().await
+        });
+        until(|| core.relay.stats().waiting == 1).await;
+        let speaker = client(&pki, &local).await;
+        let none = Parameters::default();
+        let publishing = speaker.publish(device(1), b"talk".to_vec(), 5, none, properties());
+        let mut publication = within(publishing).await.unwrap();
+        let heard = listen(&listener);
+        let speaking = speak(&speaker, 5, Rc::new(Cell::new(false)));
+        until(|| !heard.borrow().is_empty()).await;
+
+        assert!(local.relay.hop_to("two"));
+        until(|| active(&local.relay).as_deref() == Some("two")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        two.cut.set(true);
+        assert!(local.relay.close_link("two"));
+        until(|| active(&local.relay).as_deref() == Some("three")).await;
+
+        // Past the core relay's drain time, and well after it.
+        let ended = tokio::time::timeout(Duration::from_secs(3), publication.ended()).await;
+        assert!(ended.is_err(), "the relay below let the call go");
+        let before = heard.borrow().len();
+        until(|| heard.borrow().len() > before + 10).await;
+        speaking.abort();
+    })
+    .await;
+}

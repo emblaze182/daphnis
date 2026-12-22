@@ -344,7 +344,7 @@ pub(crate) async fn fetch(hub: Rc<Hub>, session_id: u64, mut request: Request, m
 /// Where a FETCH goes: the session here that announced the namespace, else
 /// the relay above; never back to the session that asked.
 fn source(hub: &Hub, namespace: &Namespace, requester: u64) -> Option<(u64, Session)> {
-    let local = hub.state.borrow().publisher_for(namespace);
+    let local = hub.state.borrow().publisher_for(namespace, None);
     local
         .filter(|(id, _)| *id != requester)
         .or_else(|| hub.upstream_for(requester))

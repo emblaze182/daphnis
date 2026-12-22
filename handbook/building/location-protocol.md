@@ -341,6 +341,10 @@ fail, and takes the first that answers with the right certificate.
   follow a device that moved, without asking again and again.
 - A connection holds at most `--max-waiting` (10,000) waiting lookups; one
   more is answered "busy".
+- An asker gives a waiting lookup up with one of the same `id`, `wait_ms` 0
+  and an empty name (`device_len` 0). Neither is answered then, unless the
+  answer was on its way already. Without it the lookup is held to the end of
+  its wait.
 - A server that is being filled, or has not heard of every other region yet,
   answers "busy" at once for a device it does not know, whatever the wait: the
   device may be connected all the same.
