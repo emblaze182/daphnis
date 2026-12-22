@@ -416,7 +416,10 @@ impl LocationServer {
         });
     }
 
-    /// Applies what a relay reports, and passes on what it changed.
+    /// Applies what a relay reports, and passes on what it changed. A
+    /// departure is passed on whatever it changed here: where this server
+    /// has the device elsewhere since, another region may not have heard of
+    /// that, and has it at the old relay still.
     fn apply(&self, relay: u32, changes: Vec<Change>) {
         let mut directory = self.inner.directory.borrow_mut();
         directory.set_count_limit(crate::count_limit(crate::COUNT_AHEAD_MAX));
@@ -425,7 +428,7 @@ impl LocationServer {
             if applied == Applied::Here {
                 self.wake(&change.device);
             }
-            if applied != Applied::Nothing {
+            if applied != Applied::Nothing || !change.here {
                 let source = relay;
                 self.pass_on(|| Record::Line { source, change });
             }

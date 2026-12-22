@@ -783,3 +783,26 @@ fn measure_one_more_core_relay() {
         }));
     });
 }
+
+/// A device moves from one region to a second, which a third is cut off
+/// from, and leaves. The third hears from the first that the device is not
+/// there any more: the first kept that to itself, as it had the device in
+/// the second by then.
+#[tokio::test]
+async fn a_region_that_missed_a_move_hears_that_the_device_left() {
+    run(async {
+        let two = Two::new().await;
+        let mut south = Server::start(&two.network, "south", &[], LONG);
+        let s1 = Relay::new(&two.network, "s1");
+        s1.push(&south).await;
+        follow(&mut south, &two.network, &[&[two.west.pushed]], LONG);
+        until(|| south.knows(5) == at("w1", 10)).await;
+        two.e1.feed.arrived(&device(5), 20, 1);
+        until(|| two.west.knows(5) == at("e1", 20)).await;
+        two.w1.feed.departed(&device(5), 1);
+        until(|| south.knows(5).is_none()).await;
+        assert_eq!(two.west.knows(5), at("e1", 20));
+        assert_eq!(two.east.knows(5), at("e1", 20));
+    })
+    .await;
+}
