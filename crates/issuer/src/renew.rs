@@ -133,6 +133,9 @@ pub async fn serve_renewals(
                     },
                     None => [&[1u8][..], b"namespace is no name"].concat(),
                 };
+                // Given back before the answer goes out: another request may
+                // need it.
+                drop(stream);
                 answer(&session, namespace, &reply, &next_alias).await;
             });
         }
@@ -202,6 +205,12 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// A watch that lasted this long stood.
 const STOOD: Duration = Duration::from_secs(10);
+/// How many requests a core may hand over at once: the others wait there.
+const REQUESTS: u32 = 8;
+/// How many streams it may have open. Each request brings one, and a relay
+/// drops what finds none free and tells nobody. So more than the requests:
+/// a stream may still be read when the request it came for is over.
+const STREAMS: u32 = 64;
 
 /// A core relay the issuer service watches, shared by the tasks that watch
 /// its cores.
@@ -302,8 +311,13 @@ async fn connect(relay: &Watched, server_name: &str, core: usize) -> Result<Sess
             issuer.der().to_vec(),
         ))
         .map_err(|error| error.to_string())?;
-    let limits = moqt_quic::transport(8, 8, Duration::from_secs(30), Some(Duration::from_secs(5)))
-        .map_err(|error| error.to_string())?;
+    let limits = moqt_quic::transport(
+        REQUESTS,
+        STREAMS,
+        Duration::from_secs(30),
+        Some(Duration::from_secs(5)),
+    )
+    .map_err(|error| error.to_string())?;
     let mut config = moqt_quic::server_client_config(roots, limits, certificate, key)
         .map_err(|error| error.to_string())?;
     moqt_quic::shared_port::to_core(&mut config, core);

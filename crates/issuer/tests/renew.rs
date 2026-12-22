@@ -3,12 +3,11 @@
 //! on `cert`, from the issuer service watching at the core relay. Over
 //! real QUIC on loopback, with every certificate checked.
 
-use issuer::{renew_over, serve_renewals, watch_relay, Authority, Enrollment, Rules};
+use issuer::{renew_over, watch_relay, Authority, Enrollment, Rules};
 use moqt::session::Role;
 use moqt::{KeyValue, Namespace};
 use moqt_quic::{
-    device_client_config, device_server_config, implementation_option, server_client_config,
-    transport, Session,
+    device_client_config, device_server_config, implementation_option, transport, Session,
 };
 use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -94,16 +93,9 @@ async fn start(test: &str) -> Net {
     let endpoint = Endpoint::server(config, loopback()).unwrap();
     let relay_address = endpoint.local_addr().unwrap();
     let relay = Relay::with_device_certificates(Limits::default(), "c1");
-    spawn_local(async move { relay.serve(endpoint).await });
+    let serving = relay.clone();
+    spawn_local(async move { serving.serve(endpoint).await });
 
-    let (service_certificate, service_key) = issuer
-        .server_certificate(
-            device_auth::ServerRole::Enroll,
-            "e1",
-            &["localhost".to_string()],
-            7,
-        )
-        .unwrap();
     let rules = Rules {
         birth_name: "xx/acme/{serial}".to_string(),
         ..Rules::default()
@@ -114,26 +106,19 @@ async fn start(test: &str) -> Net {
         rules,
         dir.clone(),
     ));
-    let config = server_client_config(
-        roots.clone(),
-        transport(64, 64, Duration::from_secs(10), None).unwrap(),
-        service_certificate,
-        service_key,
-    )
-    .unwrap();
-    let connection = Endpoint::client(loopback())
-        .unwrap()
-        .connect_with(config, relay_address, "localhost")
-        .unwrap()
-        .await
-        .unwrap();
-    let session = Session::start(connection, Role::Client, vec![implementation_option()])
-        .await
-        .unwrap();
-    let serving = enrollment.clone();
-    spawn_local(async move {
-        let _ = serve_renewals(session, vec![Namespace::new(["xx"])], serving, "c1".into()).await;
-    });
+    spawn_local(watch_relay(
+        enrollment.clone(),
+        "e1".into(),
+        "c1".into(),
+        relay_address,
+        vec![Namespace::new(["xx"])],
+    ));
+    within(async {
+        while relay.stats().sessions == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     // Its watch reaches the relay before the first request.
     tokio::time::sleep(Duration::from_millis(100)).await;
     Net {
@@ -206,6 +191,36 @@ async fn a_device_renews_through_the_relay() {
             log.contains("renewal xx/acme/0000000000a1 from c1"),
             "{log}"
         );
+    })
+    .await;
+}
+
+/// A relay drops an object that finds no free stream at the issuer, and
+/// tells nobody.
+#[tokio::test]
+async fn devices_that_renew_at_the_same_moment_all_get_their_certificate() {
+    run(async {
+        let net = start("at-once").await;
+        let mut devices = Vec::new();
+        for number in 0..100 {
+            let serial = format!("{number:012}");
+            let (session, key, certificate) = device(&net, &serial).await;
+            let new_key = KeyPair::generate().unwrap();
+            let asks = request(&format!("xx/acme/{serial}"), &new_key);
+            let sealed = sealed(now(), &certificate, &key.serialize_der(), &asks);
+            devices.push((session, own(&serial), sealed));
+        }
+        let renewing: Vec<_> = devices
+            .into_iter()
+            .map(|(session, name, sealed)| {
+                spawn_local(async move { renew_over(&session, name, &sealed).await })
+            })
+            .collect();
+        let mut refused = Vec::new();
+        for (number, renewal) in renewing.into_iter().enumerate() {
+            refused.extend(renewal.await.unwrap().err().map(|why| (number, why)));
+        }
+        assert!(refused.is_empty(), "{refused:?}");
     })
     .await;
 }
