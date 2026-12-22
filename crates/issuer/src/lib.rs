@@ -323,6 +323,8 @@ pub struct Enrollment {
     /// one. In memory: after a restart, the first renewal of a name is not
     /// checked against its key.
     keys: Mutex<HashMap<String, Vec<u8>>>,
+    /// The renewal requests heard lately, by their SHA-256, and when.
+    heard: Mutex<HashMap<[u8; 32], Instant>>,
     /// Signs enrollment codes: kept in `codes.key`, made there on
     /// first start.
     code_key: ring::hmac::Key,
@@ -356,6 +358,7 @@ impl Enrollment {
             recent: Mutex::new(HashMap::new()),
             renewed: Mutex::new(HashMap::new()),
             keys: Mutex::new(HashMap::new()),
+            heard: Mutex::new(HashMap::new()),
             code_key: code_key(&dir),
             used: Mutex::new(HashMap::new()),
             list_unread: Mutex::new(None),
@@ -431,6 +434,22 @@ impl Enrollment {
         }
         self.not_a_clone(&self.recent, &name, place)?;
         self.sign(request, &name, key, "birth", place)
+    }
+
+    /// Whether this very request was heard already, by another way, in the
+    /// time a requester waits for its answer. It has that answer coming: a
+    /// second one could only refuse the key just given a certificate, and
+    /// might arrive first.
+    fn heard_before(&self, envelope: &[u8]) -> bool {
+        let digest = ring::digest::digest(&ring::digest::SHA256, envelope);
+        let digest: [u8; 32] = digest.as_ref().try_into().expect("32 bytes");
+        let mut heard = self
+            .heard
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = Instant::now();
+        heard.retain(|_, at| now.duration_since(*at) < moqt_location::renewal::WAIT);
+        heard.insert(digest, now).is_some()
     }
 
     /// Renewal over MoQT: `name` is the namespace the request came

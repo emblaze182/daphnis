@@ -5,7 +5,9 @@
 //! track `cert-request` of its own namespace, and waits on `cert` of the same
 //! namespace for one object: 0 and the certificate, or 1 and the reason.
 //! The issuer service watches its prefixes at a core relay for the
-//! `cert-request` tracks alone.
+//! `cert-request` tracks alone. Relays that find devices through location
+//! servers pass a watch on to each other, core by core, so one request may
+//! be heard at each of them: the first hearing is answered, no other.
 
 use crate::Enrollment;
 use moqt::{publish_done, request_error, Message, Namespace, ObjectContent, Parameters};
@@ -115,6 +117,9 @@ pub async fn serve_renewals(
                 let ObjectContent::Payload(request) = received.object.content else {
                     return;
                 };
+                if enrollment.heard_before(request) {
+                    return;
+                }
                 let reply = match name_of(&namespace) {
                     Some(name) => match renew(&enrollment, &name, request, &place) {
                         Ok(issued) => {

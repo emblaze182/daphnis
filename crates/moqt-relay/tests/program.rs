@@ -678,6 +678,207 @@ async fn the_issuer_service_watches_every_core_of_a_relay() {
     .await;
 }
 
+/// A way to `to` on which each datagram takes `delay` longer, back too.
+async fn slow_way(to: SocketAddr, delay: Duration) -> SocketAddr {
+    use std::collections::hash_map::{Entry, HashMap};
+    let near = Rc::new(tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+    let at = near.local_addr().unwrap();
+    spawn_local(async move {
+        let mut ways: HashMap<SocketAddr, Rc<tokio::net::UdpSocket>> = Default::default();
+        let mut buffer = [0; 2048];
+        while let Ok((length, from)) = near.recv_from(&mut buffer).await {
+            if let Entry::Vacant(way) = ways.entry(from) {
+                let far = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+                far.connect(to).await.unwrap();
+                let far = Rc::new(far);
+                way.insert(far.clone());
+                let near = near.clone();
+                spawn_local(async move {
+                    let mut buffer = [0; 2048];
+                    while let Ok(length) = far.recv(&mut buffer).await {
+                        let (near, datagram) = (near.clone(), buffer[..length].to_vec());
+                        spawn_local(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = near.send_to(&datagram, from).await;
+                        });
+                    }
+                });
+            }
+            let (far, datagram) = (ways[&from].clone(), buffer[..length].to_vec());
+            spawn_local(async move {
+                tokio::time::sleep(delay).await;
+                let _ = far.send(&datagram).await;
+            });
+        }
+    });
+    at
+}
+
+/// Two core relays of a region with two cores each, which find devices
+/// through a location server, and the issuer service watching both, the
+/// first one over a slower way.
+struct Region {
+    relays: Vec<Program>,
+    factory: issuer::Authority,
+    enrollment: std::sync::Arc<issuer::Enrollment>,
+    dir: std::path::PathBuf,
+    _locations: Locations,
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Region {
+    async fn new() -> Region {
+        let dir = temporary("region");
+        std::fs::create_dir_all(&dir).unwrap();
+        let factory = issuer::Authority::new("test factory CA", 30).unwrap();
+        let rules = issuer::Rules {
+            birth_name: "xx/acme/{serial}".to_string(),
+            ..issuer::Rules::default()
+        };
+        let enrollment = std::sync::Arc::new(issuer::Enrollment::new(
+            issuer::Authority::new("test issuer", 20).unwrap(),
+            factory.der().to_vec(),
+            rules,
+            dir.clone(),
+        ));
+        let file = |name: String, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let trust = file("issuer.der".into(), enrollment.issuer().der());
+        let issued = |role: device_auth::ServerRole, name: &str| {
+            enrollment
+                .issue_server(role, name, &["localhost".to_string()], &[], &[])
+                .unwrap()
+        };
+        let role = device_auth::ServerRole::LocationServer;
+        let (certificate, key) = issued(role, "ls1");
+        let locations = locations_showing(Ipv4Addr::LOCALHOST.into(), &certificate, key);
+        let locations_name = device_auth::server_name(role, "ls1");
+        let mut relays = Vec::new();
+        for name in ["c1", "c2"] {
+            let (certificate, key) = issued(device_auth::ServerRole::CoreRelay, name);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+            command
+                .args(["--network", device_auth::DEFAULT_NETWORK, "--cores", "2"])
+                .args(["--listen", "127.0.0.1:0", "--name", name])
+                .args(["--cert", &file(format!("{name}.der"), &certificate)])
+                .args(["--key", &file(format!("{name}.key"), &key)])
+                .args(["--device-issuer", &trust, "--peer-trust", &trust])
+                .args(["--location-server", &locations.pushes])
+                .args(["--location-trust", &trust, "--location-server-name"])
+                .args([&locations_name, "--lookup", &locations.lookups])
+                .args(["--lookup-trust", &trust, "--lookup-name", &locations_name]);
+            let relay = launch(command).await;
+            spawn_local(issuer::watch_relay(
+                enrollment.clone(),
+                "e1".into(),
+                name.into(),
+                match name {
+                    "c1" => slow_way(relay.address, Duration::from_millis(30)).await,
+                    _ => relay.address,
+                },
+                vec![ns(issuer::RELAY_NAMESPACE), ns("xx")],
+            ));
+            relays.push(relay);
+        }
+        Region {
+            relays,
+            factory,
+            enrollment,
+            dir,
+            _locations: locations,
+        }
+    }
+
+    /// The device `serial` renews on core `core` of the first relay: what it
+    /// gets.
+    async fn renewal(&self, serial: &str, core: usize) -> Result<Vec<u8>, String> {
+        use quinn::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let name = format!("xx/acme/{serial}");
+        let request = |key: &rcgen::KeyPair| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name.clone());
+            params.serialize_request(key).unwrap().der().to_vec()
+        };
+        let (birth, _) = self.factory.birth_certificate(serial, None, 20).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let working = self
+            .enrollment
+            .birth(&birth, &request(&key), "192.0.2.1")
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                self.enrollment.issuer().der().to_vec(),
+            ))
+            .unwrap();
+        let mut config = moqt_quic::device_client_config(
+            roots,
+            transport(64, 64, WAIT, None).unwrap(),
+            Some((
+                CertificateDer::from(working.certificate.clone()),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )),
+            moqt_quic::KeyExchange::P256,
+        )
+        .unwrap();
+        moqt_quic::shared_port::to_core(&mut config, core);
+        let connection = Endpoint::client(([127, 0, 0, 1], 0).into())
+            .unwrap()
+            .connect_with(config, self.relays[0].address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let options = vec![
+            implementation_option(),
+            moqt::KeyValue::Int(
+                moqt_location::CONNECT_COUNT_OPTION,
+                moqt_location::next_connect_count(0),
+            ),
+        ];
+        let session = within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap();
+        let asks = request(&rcgen::KeyPair::generate().unwrap());
+        let sealed = {
+            use moqt_location::envelope;
+            envelope::build(envelope::now(), &working.certificate, &asks, |message| {
+                envelope::sign_pkcs8(&key.serialize_der(), message)
+            })
+            .unwrap()
+        };
+        issuer::renew_over(&session, ns(&name), &sealed).await
+    }
+}
+
+/// Every core of every core relay passes the request on to the issuer, which
+/// so hears it several times, and not first from where the device is. The
+/// device gets its certificate, not what a later hearing would be told.
+#[tokio::test]
+async fn a_renewal_the_issuer_hears_by_several_ways_gets_its_certificate() {
+    run(async {
+        let region = Region::new().await;
+        // By then the relays and their cores have asked each other.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut refused = Vec::new();
+        for number in 0..30 {
+            let got = region.renewal(&format!("{number:012}"), number % 2).await;
+            refused.extend(got.err().map(|why| (number, why)));
+        }
+        assert!(refused.is_empty(), "{refused:?}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_new_relay_enrolls_with_its_code_once() {
     run(async {
@@ -1256,8 +1457,13 @@ impl Drop for Locations {
 /// Must be called inside a `LocalSet`.
 fn locations(ip: IpAddr) -> Locations {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let certificate = CertificateDer::from(generated.cert.der().to_vec());
-    let key_der = generated.key_pair.serialize_der();
+    let certificate = generated.cert.der().to_vec();
+    locations_showing(ip, &certificate, generated.key_pair.serialize_der())
+}
+
+/// [`locations`] with this certificate and its key (PKCS#8).
+fn locations_showing(ip: IpAddr, certificate: &[u8], key_der: Vec<u8>) -> Locations {
+    let certificate = CertificateDer::from(certificate.to_vec());
     let key = || {
         quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(
             quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()),

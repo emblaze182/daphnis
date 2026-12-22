@@ -19,7 +19,8 @@ anyone's help. Nothing needs to reach the issuer's door for it.
    namespace it came in.
 2. The request goes up to the core relay.
 3. The issuer, connected to every core relay, watches for requests and
-   answers each. It gives a certificate for the new key only when the
+   answers each once, also when it hears it through several relays. It
+   gives a certificate for the new key only when the
    current certificate is its own and still valid, names the same device
    or server as the request and is not blocked, the signature holds, the
    time is within 10 minutes of its own clock, and the key is new; at most
