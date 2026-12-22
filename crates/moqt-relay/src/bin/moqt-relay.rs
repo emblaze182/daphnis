@@ -345,6 +345,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+use moqt_location::renewal::read_files;
 use moqt_location::{Addresses, MAX_ADDRESSES};
 use moqt_quic::{relay_server_config_from, say, transport};
 use moqt_relay::rules::{RelayScopes, Rules};
@@ -744,7 +745,7 @@ fn main() -> Result<(), Failure> {
         else {
             return Err("--enroll-code needs --cert, --key, --device-issuer and --name".into());
         };
-        if !std::path::Path::new(certificate).exists() {
+        if read_files(certificate.as_ref(), key.as_ref())?.is_none() {
             let at = enroll_at.ok_or("--enroll-code needs --enroll-at ADDRESS")?;
             let door = enroll_name
                 .clone()
@@ -787,7 +788,8 @@ fn main() -> Result<(), Failure> {
             std::fs::write(&file, &certificate)?;
             (certificate, generated.key_pair.serialize_der())
         }
-        (None, Some(certificate), Some(key)) => (std::fs::read(certificate)?, std::fs::read(key)?),
+        (None, Some(certificate), Some(key)) => read_files(certificate.as_ref(), key.as_ref())?
+            .ok_or_else(|| format!("{certificate}: no such file"))?,
         _ => return Err("give --self-signed FILE, or --cert FILE and --key FILE".into()),
     };
 

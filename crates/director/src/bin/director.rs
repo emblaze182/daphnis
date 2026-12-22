@@ -68,6 +68,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use director::{Director, Plan};
+use moqt_location::renewal::read_files;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -168,7 +169,7 @@ fn main() -> Result<(), Failure> {
 
     // A new director enrolls once with its code.
     if let Some(code_file) = &enroll_code {
-        if !certificate_file.exists() {
+        if read_files(&certificate_file, &key_file)?.is_none() {
             let at = enroll_at.ok_or("--enroll-code needs --enroll-at")?;
             let door = enroll_name
                 .clone()
@@ -192,8 +193,8 @@ fn main() -> Result<(), Failure> {
             moqt_quic::say!("enrolled with a code as {common_name}");
         }
     }
-    let certificate = read(Some(certificate_file.clone()), "--cert")?;
-    let key = read(Some(key_file.clone()), "--key")?;
+    let (certificate, key) = read_files(&certificate_file, &key_file)?
+        .ok_or_else(|| format!("{}: no such file", certificate_file.display()))?;
     let own_name = match device_auth::identity(&certificate) {
         Some(device_auth::Identity::Server {
             role: role @ device_auth::ServerRole::Director,

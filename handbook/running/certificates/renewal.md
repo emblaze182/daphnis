@@ -73,6 +73,18 @@ cores tells the issuer how many it has, and the issuer watches each core.
 `SECONDS` is how soon a failed try is retried. All three write the new
 certificate into their `--cert` and `--key` files.
 
+They write both beside these first, as `FILE.new`, and then put them in
+their place. A server stopped in between, or whose disk is full, starts
+again with the pair it had or the new one. So the server must be allowed
+to write in the files' folder (where a file is a link, in the folder it
+leads to), and in a container the folder is mounted, not the single files.
+
+The new files keep the group and the mode of those they replace, and belong
+to the user the server runs as. If that user is not in the group, the group
+cannot be kept: it may not read the new files unless everyone may, and the
+server says so on stderr. A server's first key is readable by its owner
+alone.
+
 ## The deployment automation
 
 The provisioner's certificate is renewed at the door, not over the
@@ -86,5 +98,5 @@ issuer renew --network relay-net --at 10.0.0.20:17443 \
 
 Once a third of its life has passed, or at once with `--force yes`, it
 makes a new key, asks with its current certificate, and writes the new
-key to `--key`, then the certificate to `--cert`. Before then it prints
-when it is due.
+key to `--key`, then the certificate to `--cert`, as a server does.
+Before then it prints when it is due.

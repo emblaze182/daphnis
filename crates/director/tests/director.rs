@@ -741,6 +741,41 @@ fn the_program_takes_only_the_key_exchange_it_is_told_to() {
     });
 }
 
+/// A director stopped while it wrote its first certificate has used up its
+/// code: started again, it takes the pair it had written beside its files.
+#[test]
+fn a_director_stopped_while_it_wrote_its_certificate_starts() {
+    use std::io::{BufRead, BufReader};
+    let (mut first, _, dir) = program("cut-off", &[]);
+    let _ = first.kill();
+    let _ = first.wait();
+    let certificate = std::fs::read(dir.join("director.der")).unwrap();
+    for file in ["director.der", "director.key"] {
+        std::fs::rename(dir.join(file), dir.join(format!("{file}.new"))).unwrap();
+    }
+    let mut again = std::process::Command::new(env!("CARGO_BIN_EXE_director"))
+        .current_dir(&dir)
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--announce", "203.0.113.2:17443"])
+        .args(["--cert", "director.der", "--key", "director.key"])
+        .args(["--name", "d1", "--enroll-code", "used-up"])
+        .args(["--issuer", "issuer.der", "--factory", "factory.der"])
+        .args(["--plan", "plan.txt"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = BufReader::new(again.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("director listening on"));
+    let _ = again.kill();
+    let _ = again.wait();
+    let taken = std::fs::read(dir.join("director.der"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(started, "the director did not start");
+    assert_eq!(taken.unwrap(), certificate);
+}
+
 #[test]
 fn an_asker_gets_the_key_exchange_it_offers_and_each_is_counted() {
     run(async {

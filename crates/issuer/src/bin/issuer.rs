@@ -134,6 +134,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use issuer::{serial_ok, write_private, Authority, Enrollment, Rules};
+use moqt_location::renewal::{read_files, write_files};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -444,9 +445,9 @@ fn code(args: &[String]) -> Result<(), Failure> {
     roots.add(quinn::rustls::pki_types::CertificateDer::from(
         std::fs::read(need("--trust")?)?,
     ))?;
-    let certificate =
-        quinn::rustls::pki_types::CertificateDer::from(std::fs::read(need("--cert")?)?);
-    let key = quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(std::fs::read(need("--key")?)?.into());
+    let certificate_file = need("--cert")?;
+    let (certificate, key) = read_files(certificate_file.as_ref(), need("--key")?.as_ref())?
+        .ok_or_else(|| format!("{certificate_file}: no such file"))?;
     let role = device_auth::ServerRole::from_label(&need("--role")?).ok_or("unknown --role")?;
     let name = need("--name")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -456,7 +457,10 @@ fn code(args: &[String]) -> Result<(), Failure> {
         at,
         &door,
         roots,
-        (certificate, key),
+        (
+            quinn::rustls::pki_types::CertificateDer::from(certificate),
+            quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
+        ),
         role,
         &name,
     ))?;
@@ -548,7 +552,8 @@ fn renew(args: &[String]) -> Result<(), Failure> {
         PathBuf::from(need("--cert")?),
         PathBuf::from(need("--key")?),
     );
-    let current = std::fs::read(&cert_file)?;
+    let (current, current_key) = read_files(&cert_file, &key_file)?
+        .ok_or_else(|| format!("{}: no such file", cert_file.display()))?;
     let (born, ends) = device_auth::validity(&current).ok_or("the certificate is unreadable")?;
     let due = born + (ends - born) / 3;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -566,7 +571,7 @@ fn renew(args: &[String]) -> Result<(), Failure> {
     ))?;
     let shown = (
         quinn::rustls::pki_types::CertificateDer::from(current.clone()),
-        quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(std::fs::read(&key_file)?.into()),
+        quinn::rustls::pki_types::PrivateKeyDer::Pkcs8(current_key.into()),
     );
     let name = device_auth::subject_common_name(&current).ok_or("the certificate has no name")?;
     let key = rcgen::KeyPair::generate()?;
@@ -584,8 +589,7 @@ fn renew(args: &[String]) -> Result<(), Failure> {
     if device_auth::identity(&certificate) != device_auth::identity(&current) {
         return Err("the new certificate names another server".into());
     }
-    write_private(&key_file, &key.serialize_der())?;
-    std::fs::write(&cert_file, &certificate)?;
+    write_files(&cert_file, &key_file, &certificate, &key.serialize_der())?;
     let ends = device_auth::validity(&certificate).map_or(0, |(_, ends)| ends);
     writeln!(
         std::io::stdout(),

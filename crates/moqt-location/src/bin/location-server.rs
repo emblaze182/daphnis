@@ -89,6 +89,7 @@
 // nobody reads it any more.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+use moqt_location::renewal::read_files;
 use moqt_location::LocationServer;
 use moqt_quic::{server_config_from, transport, Credentials};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -178,7 +179,7 @@ fn main() -> Result<(), Failure> {
     if let (Some(code_file), Some(certificate), Some(key)) =
         (&enroll_code, &certificate_file, &key_file)
     {
-        if !std::path::Path::new(certificate).exists() {
+        if read_files(certificate.as_ref(), key.as_ref())?.is_none() {
             let issuer = issuer.clone().ok_or("--enroll-code needs --issuer")?;
             let at = enroll_at.ok_or("--enroll-code needs --enroll-at")?;
             let door = enroll_name
@@ -214,7 +215,8 @@ fn main() -> Result<(), Failure> {
             std::fs::write(&file, &certificate)?;
             (certificate, generated.key_pair.serialize_der())
         }
-        (None, Some(certificate), Some(key)) => (std::fs::read(certificate)?, std::fs::read(key)?),
+        (None, Some(certificate), Some(key)) => read_files(certificate.as_ref(), key.as_ref())?
+            .ok_or_else(|| format!("{certificate}: no such file"))?,
         _ => return Err("give --self-signed FILE, or --cert FILE and --key FILE".into()),
     };
     let credentials = Credentials::new(

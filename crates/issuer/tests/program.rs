@@ -224,6 +224,12 @@ fn the_automation_gets_a_code_from_the_door_with_its_certificate() {
     let forced = renew(true);
     let after = std::fs::read(dir.join("out/automation.der")).unwrap();
     let after_key = std::fs::read(dir.join("out/automation.key.der")).unwrap();
+    // Stopped after the key took its place and before the certificate did:
+    // the next command goes on with the new pair.
+    std::fs::rename(&cert, format!("{cert}.new")).unwrap();
+    std::fs::write(&cert, &before).unwrap();
+    let asked_after = ask("l1");
+    let finished = std::fs::read(dir.join("out/automation.der")).unwrap();
     let _ = serving.kill();
     let _ = serving.wait();
     assert!(early.status.success(), "{early:?}");
@@ -238,6 +244,12 @@ fn the_automation_gets_a_code_from_the_door_with_its_certificate() {
         device_auth::identity(&before),
         device_auth::identity(&after)
     );
+    assert!(
+        asked_after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&asked_after.stderr)
+    );
+    assert_eq!(finished, after);
     // The key on disk is the new certificate's.
     let key = rcgen::KeyPair::try_from(after_key.as_slice()).unwrap();
     let (_, parsed) = x509_parser::parse_x509_certificate(&after).unwrap();

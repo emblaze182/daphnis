@@ -313,6 +313,42 @@ async fn the_location_server_takes_its_options_from_a_file() {
     assert!(started, "the location server did not start from its file");
 }
 
+/// A location server stopped while it wrote its first certificate has used
+/// up its code: started again, it takes the pair it had written beside its
+/// files.
+#[test]
+fn a_location_server_stopped_while_it_wrote_its_certificate_starts() {
+    let role = device_auth::ServerRole::LocationServer;
+    let issuer = device_auth::pki::Issuer::new("test issuer").unwrap();
+    let host = device_auth::server_name(role, "ls1");
+    let leaf = issuer.server_role(role, "ls1", &host).unwrap();
+    let dir = std::env::temp_dir().join(format!("location-cut-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ls1.der.new"), &leaf.certificate).unwrap();
+    std::fs::write(dir.join("ls1.key.new"), &leaf.key).unwrap();
+    std::fs::write(dir.join("issuer.der"), issuer.certificate()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_location-server"))
+        .current_dir(&dir)
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--lookup-listen", "127.0.0.1:0"])
+        .args(["--name", "ls1", "--enroll-code", "used-up"])
+        .args(["--cert", "ls1.der", "--key", "ls1.key"])
+        .args(["--issuer", "issuer.der"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("lookups on"));
+    let _ = child.kill();
+    let _ = child.wait();
+    let certificate = std::fs::read(dir.join("ls1.der"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(started, "the location server did not start");
+    assert_eq!(certificate.unwrap(), leaf.certificate.to_vec());
+}
+
 /// Location servers as programs, two of them told of the first, as the
 /// region's other one and as another region's: each has the devices though
 /// the relay pushes to the first alone.

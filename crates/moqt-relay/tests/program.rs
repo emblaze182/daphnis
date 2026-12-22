@@ -779,6 +779,42 @@ async fn a_new_relay_enrolls_with_its_code_once() {
     .await;
 }
 
+/// A relay stopped while it wrote its first certificate has used up its
+/// code: started again, it takes the pair it had written beside its files.
+#[tokio::test]
+async fn a_new_relay_stopped_while_it_wrote_its_certificate_starts() {
+    let role = device_auth::ServerRole::CoreRelay;
+    let issuer = device_auth::pki::Issuer::new("test issuer").unwrap();
+    let host = device_auth::server_name(role, "c1");
+    let leaf = issuer.server_role(role, "c1", &host).unwrap();
+    let files = [
+        temporary("c1.der"),
+        temporary("c1.key"),
+        temporary("issuer"),
+    ];
+    std::fs::write(files[0].with_extension("der.new"), &leaf.certificate).unwrap();
+    std::fs::write(files[1].with_extension("key.new"), &leaf.key).unwrap();
+    std::fs::write(&files[2], issuer.certificate()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_moqt-relay"));
+    command
+        .args(["--network", device_auth::DEFAULT_NETWORK])
+        .args(["--listen", "127.0.0.1:0", "--name", "c1"])
+        .args(["--enroll-code", "used-up", "--cert"])
+        .arg(&files[0])
+        .arg("--key")
+        .arg(&files[1])
+        .arg("--device-issuer")
+        .arg(&files[2]);
+    let _program = launch(command).await;
+    let certificate = std::fs::read(&files[0]);
+    let key = std::fs::read(&files[1]);
+    for file in &files {
+        let _ = std::fs::remove_file(file);
+    }
+    assert_eq!(certificate.unwrap(), leaf.certificate.to_vec());
+    assert_eq!(key.unwrap(), leaf.key);
+}
+
 #[test]
 fn the_longest_call_is_an_option() {
     // A value that is no number is refused, so the option is read.
