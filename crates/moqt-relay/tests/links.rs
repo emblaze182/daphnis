@@ -826,6 +826,100 @@ async fn a_hop_to_a_link_that_just_closed_leaves_the_relay_with_a_link() {
     .await;
 }
 
+/// Voice from the server to the listener for as long as `during` runs; how
+/// many packets were lost, and how many sent.
+async fn lost_while<F: Future>(server: &Session, listener: &Session, during: F) -> (usize, u64) {
+    let heard = listen(listener);
+    let stop = Rc::new(Cell::new(false));
+    let speaking = speak(server, 1, stop.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    during.await;
+    stop.set(true);
+    let sent = within(speaking).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let heard = heard.borrow();
+    ((0..sent).filter(|at| !heard.contains_key(at)).count(), sent)
+}
+
+/// The link hopped to is lost while the hop still waits: the relay falls
+/// back to the link it had, and that one stays. The hop closed it.
+#[tokio::test]
+async fn a_hop_whose_new_link_is_lost_keeps_the_old_one() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let (server, listener, _publication, _subscription) = call(&net, 1).await;
+        let relay = net.local.relay.clone();
+        let hop = async {
+            assert!(relay.hop_to("b"));
+            until(|| active(&relay).as_deref() == Some("b")).await;
+            assert!(relay.close_link("b"));
+            net.b.cut.set(true);
+            until(|| active(&relay).as_deref() == Some("a")).await;
+            // Past the settle and the drain time.
+            let until = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < until {
+                assert_eq!(active(&relay).as_deref(), Some("a"));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let (lost, sent) = lost_while(&server, &listener, hop).await;
+        // What was on its way over the lost link at most.
+        assert!(lost <= 40, "lost {lost} of {sent}");
+    })
+    .await;
+}
+
+/// A call, and the relay that all links of the local one go to drains: the
+/// hop to a link told to go as well moves nothing, so the call stays where
+/// it is until the drain ends. The hop closed that link too.
+#[tokio::test]
+async fn a_drain_of_the_relay_all_links_go_to_leaves_the_calls() {
+    run(async {
+        let net = setup(false, Duration::ZERO).await;
+        let (server, listener, _publication, _subscription) = call(&net, 1).await;
+        let core = net.core.relay.clone();
+        let drain = async {
+            let plan = Drain {
+                elsewhere: b"moqt://127.0.0.1:9".to_vec(),
+                per_second: 100,
+                within: Duration::from_secs(20),
+            };
+            let draining = spawn_local(async move { core.drain(plan).await });
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            draining.abort();
+        };
+        let (lost, sent) = lost_while(&server, &listener, drain).await;
+        assert_eq!(lost, 0, "of {sent}");
+    })
+    .await;
+}
+
+/// A relay that drains tells a relay below that links to it only then as
+/// well: it is not to move back to it.
+#[tokio::test]
+async fn a_link_to_a_relay_that_drains_already_is_not_taken() {
+    run(async {
+        let net = setup(true, Duration::ZERO).await;
+        let other = net.other.as_ref().unwrap().relay.clone();
+        // A session of a device that stays keeps the drain going.
+        let _device = client(&net.pki, net.other.as_ref().unwrap()).await;
+        let plan = Drain {
+            elsewhere: b"moqt://127.0.0.1:9".to_vec(),
+            per_second: 100,
+            within: Duration::from_secs(20),
+        };
+        let draining = spawn_local(async move { other.drain(plan).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(net.local.relay.close_link("b"));
+        until(|| !net.local.relay.links()[1].up).await;
+        until(|| both_up(&net.local.relay)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!net.local.relay.hop_to("b"), "a hop to a relay that drains");
+        draining.abort();
+    })
+    .await;
+}
+
 fn mobile() -> HopRules {
     HopRules {
         on_demand: Some(Duration::from_millis(300)),
@@ -1847,6 +1941,69 @@ async fn a_relay_that_hops_to_an_older_link_is_found_there() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(found().as_deref(), Some(to));
         }
+    })
+    .await;
+}
+
+/// A relay below starts again, its clock behind what it was, before the core
+/// relay has noticed that its link before is gone. Once it has, the relay is
+/// found over the link that stands.
+#[tokio::test]
+async fn a_relay_below_back_with_its_clock_behind_is_found_over_its_new_link() {
+    run(async {
+        let pki = Pki::new();
+        let core = relay(&pki, "c");
+        let linked = |group: u64| {
+            let connecting = Endpoint::client(loopback())
+                .unwrap()
+                .connect_with(pki.client(WAIT / 5), core.address, "localhost")
+                .unwrap();
+            async move {
+                let mut options = vec![implementation_option()];
+                options.extend(moqt_location::relay_options(b"l", group));
+                let connection = connecting.await.unwrap();
+                let link = within(Session::start(connection, Role::Client, options))
+                    .await
+                    .unwrap();
+                let asked = within(link.accept_request()).await.unwrap();
+                let request = within(asked.request()).await.unwrap().unwrap();
+                let accepted = Message::SubscribeOk {
+                    track_alias: 1,
+                    parameters: Parameters::default(),
+                    properties: Vec::new(),
+                };
+                let responder = request.accept(accepted).await.unwrap();
+                let header = moqt::SubgroupHeader {
+                    track_alias: 1,
+                    group,
+                    subgroup: moqt::SubgroupId::Zero,
+                    priority: None,
+                    has_properties: false,
+                    end_of_group: false,
+                    first_object: true,
+                };
+                let mut writer = link.open_subgroup(header).await.unwrap();
+                let mut list = vec![moqt_location::Kind::Snapshot as u8];
+                let device = format!("xx/acme/{group}");
+                moqt_location::put_change(&mut list, device.as_bytes(), 1, true, None);
+                let object = moqt::SubgroupObject {
+                    object: 0,
+                    properties: None,
+                    content: ObjectContent::Payload(&list),
+                };
+                writer.write(&object).await.unwrap();
+                (link, responder, writer)
+            }
+        };
+        let located = || core.relay.stats().located;
+        let before = linked(1_000).await;
+        until(|| located() == 2).await;
+        let _now = linked(10).await;
+        until(|| located() == 3).await;
+        before.0.close(0, "gone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The device it reported over the new link, and the relay itself.
+        assert_eq!(located(), 2);
     })
     .await;
 }

@@ -2011,6 +2011,22 @@ struct LinkSlot {
     task: Option<tokio::task::AbortHandle>,
 }
 
+impl LinkSlot {
+    /// Whether this is the link of the session `active`; none is of none.
+    fn is_of(&self, active: Option<u64>) -> bool {
+        let held = self.session.as_ref().map(|(id, _)| *id);
+        held.is_some() && held == active
+    }
+
+    /// The link's session, if it can take on what another link carries:
+    /// open, and not told GOAWAY, after which it refuses every new request.
+    fn open(&self) -> Option<&(u64, Session)> {
+        self.session.as_ref().filter(|(_, session)| {
+            session.connection().close_reason().is_none() && session.goaway().is_none()
+        })
+    }
+}
+
 /// The relay's location-update track.
 struct Locations {
     feed: moqt_location::Feed,
@@ -2092,7 +2108,7 @@ struct Hub {
     upstream_changes: Changes,
     /// Our links upward, the active one and standby: their
     /// sessions are the relay above; nothing they ask for goes back up.
-    link_sessions: RefCell<HashSet<u64>>,
+    link_sessions: RefCell<HashMap<u64, Session>>,
     /// The links the relay holds, if given several or taken from the
     /// directors.
     links: RefCell<Vec<LinkSlot>>,
@@ -2199,6 +2215,10 @@ struct Hub {
     /// sends them elsewhere.
     devices: RefCell<HashMap<u64, Session>>,
     relays_below: RefCell<HashMap<u64, Session>>,
+    /// The relays below that are entered in our location feed, by the
+    /// session of each link: the relay's own line, and the number it came
+    /// under last ([`take_feed_below`]).
+    entered: RefCell<HashMap<u64, (Vec<u8>, u64)>>,
     /// While the relay drains: where devices are sent, in turn; none
     /// while it asks the directors where.
     draining: RefCell<Option<Rc<DrainTo>>>,
@@ -2592,7 +2612,9 @@ impl Relay {
         let session = Session::start(connection, Role::Client, options).await?;
         let hub = &self.hub;
         let session_id = hub.state.borrow_mut().next_id();
-        hub.link_sessions.borrow_mut().insert(session_id);
+        hub.link_sessions
+            .borrow_mut()
+            .insert(session_id, session.clone());
         hub.activate(session_id, &session);
         run_session(hub, session_id, &session, None, false).await;
         hub.link_lost(session_id);
@@ -2664,7 +2686,7 @@ impl Relay {
             .links
             .borrow()
             .iter()
-            .find(|slot| slot.session.as_ref().map(|(id, _)| *id) == Some(active))
+            .find(|slot| slot.is_of(Some(active)))
             .map(|slot| slot.above.clone())
     }
 
@@ -2678,9 +2700,8 @@ impl Relay {
             .borrow()
             .iter()
             .find(|slot| slot.name == name)
-            .and_then(|slot| slot.session.clone())
-            // Closed, and its link loop has not noticed yet.
-            .filter(|(_, session)| session.connection().close_reason().is_none());
+            // Not one closed whose link loop has not noticed yet.
+            .and_then(|slot| slot.open().cloned());
         let Some(to) = to else {
             return false;
         };
@@ -2917,13 +2938,11 @@ impl Relay {
         }
         *hub.draining.borrow_mut() = Some(Rc::new(to.clone()));
         let timeout = hub.limits.goaway_timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let timeout_ms = millis(timeout);
         let below: Vec<Session> = hub.relays_below.borrow().values().cloned().collect();
         for session in below {
             let elsewhere = hub.next_elsewhere(&session).unwrap_or_default();
-            hub.keep(spawn_local(async move {
-                let _ = session.send_goaway(&elsewhere, timeout_ms).await;
-            }));
+            hub.send_away(session, elsewhere);
         }
         const TICK: Duration = Duration::from_millis(50);
         let per_tick = f64::from(plan.per_second.max(1)) * TICK.as_secs_f64();
@@ -3200,7 +3219,7 @@ impl Hub {
     /// that came from above, and none while the relay above has told us
     /// GOAWAY, as it refuses every new request.
     fn upstream_for(&self, requester: u64) -> Option<(u64, Session)> {
-        if self.link_sessions.borrow().contains(&requester) {
+        if self.link_sessions.borrow().contains_key(&requester) {
             return None;
         }
         self.upstream
@@ -3688,7 +3707,7 @@ impl Hub {
     /// not looked for again on their behalf: they are told GOING_AWAY and
     /// look themselves.
     fn routes_itself(&self, session_id: u64) -> bool {
-        self.link_sessions.borrow().contains(&session_id)
+        self.link_sessions.borrow().contains_key(&session_id)
             || self.peer_sessions.borrow().contains(&session_id)
     }
 
@@ -4013,6 +4032,9 @@ const QUIET_SWITCH: Duration = Duration::from_millis(500);
 const SETTLED_CHECK: Duration = Duration::from_millis(5);
 const SETTLED_MARGIN: Duration = Duration::from_millis(100);
 
+/// How often a link that is left is looked at for tracks still on it.
+const LINK_CHECK: Duration = Duration::from_millis(5);
+
 impl Hub {
     /// Keeps a background task, to be aborted when the relay shuts down.
     /// Finished ones are let go now and then, so the list stays short.
@@ -4044,9 +4066,6 @@ impl Hub {
         self.resume_waiting();
     }
 
-    /// A link is gone. If it was the relay above, another link that is up
-    /// takes its place at once, without a handshake: the healthy
-    /// one with the shortest round-trip time.
     /// Takes one judgement of the path up: broken for how long, if
     /// at all, and whether another link offers a route. Tells those below
     /// that we are cut off once the path has been broken for
@@ -4163,7 +4182,9 @@ impl Hub {
         // Taken as ours, and as the relay above, before its task runs, so
         // that another link up meanwhile does not take its place.
         if let Some((session_id, session)) = &first {
-            self.link_sessions.borrow_mut().insert(*session_id);
+            self.link_sessions
+                .borrow_mut()
+                .insert(*session_id, session.clone());
             if self.upstream.borrow().is_none() {
                 self.activate(*session_id, session);
             }
@@ -4204,6 +4225,55 @@ impl Hub {
         }
     }
 
+    /// The link to take in place of `left`: the healthy one with the
+    /// shortest round-trip time. One told GOAWAY only if there is no other:
+    /// it refuses what is new, but what it carries goes on. So does a
+    /// session that was linked again and is in no slot any more, if the one
+    /// that took its place is lost before all moved there.
+    fn next_link(&self, left: u64) -> Option<(u64, Session)> {
+        let links = self.links.borrow();
+        let up = links.iter().filter_map(|slot| {
+            let session = slot.session.as_ref()?;
+            let open = session.1.connection().close_reason().is_none() && session.0 != left;
+            let told = session.1.goaway().is_some();
+            open.then_some(((told, slot.health.degrading, slot.health.rtt), session))
+        });
+        let best = up
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, session)| session.clone());
+        best.or_else(|| {
+            let sessions = self.link_sessions.borrow();
+            let open = sessions.iter().filter(|(id, session)| {
+                **id != left && session.connection().close_reason().is_none()
+            });
+            let latest = open.max_by_key(|(id, _)| **id);
+            latest.map(|(id, session)| (*id, session.clone()))
+        })
+    }
+
+    /// Whether the link of this session is the relay above.
+    fn is_above(&self, session_id: u64) -> bool {
+        let upstream = self.upstream.borrow();
+        upstream.as_ref().is_some_and(|(id, _)| *id == session_id)
+    }
+
+    /// Resolves once a link is not the relay above and nothing is on it
+    /// any more, its last voice in.
+    async fn link_unused(&self, session_id: u64) {
+        let used = || self.is_above(session_id) || self.carries(session_id);
+        loop {
+            while used() {
+                tokio::time::sleep(LINK_CHECK).await;
+            }
+            tokio::time::sleep(self.drain()).await;
+            if !used() {
+                return;
+            }
+        }
+    }
+
+    /// A link is gone. If it was the relay above, another link that is up
+    /// takes its place at once, without a handshake ([`Hub::next_link`]).
     fn link_lost(self: &Rc<Self>, session_id: u64) {
         self.link_sessions.borrow_mut().remove(&session_id);
         let active = {
@@ -4218,35 +4288,29 @@ impl Hub {
             return;
         }
         self.upstream_changes.bump();
-        let next = {
-            let links = self.links.borrow();
-            links
-                .iter()
-                .filter_map(|slot| {
-                    let (id, session) = slot.session.as_ref()?;
-                    (*id != session_id).then_some((slot, *id, session))
-                })
-                .min_by_key(|(slot, _, _)| (slot.health.degrading, slot.health.rtt))
-                .map(|(_, id, session)| (id, session.clone()))
-        };
-        if let Some((id, session)) = next {
+        if let Some((id, session)) = self.next_link(session_id) {
             self.activate(id, &session);
         }
     }
 
     /// Hops from the active link to `to`, make before break: the
     /// new link becomes the relay above, so announcements and track
-    /// requests are repeated there; every track this relay gets over the
-    /// old link is subscribed again over the new one and switches at its
+    /// requests are repeated there; every track this relay gets over
+    /// another link is subscribed again over the new one and switches at its
     /// first object; every track it sends up is offered over the new one.
     /// The old link is closed once nothing is left on it, or after
     /// `settle`.
+    ///
+    /// It is kept if the new one is lost meanwhile and it is the relay
+    /// above again, or if the new one is told GOAWAY, and refuses what is
+    /// still on the old one. If the new one is lost and a third link is the
+    /// relay above, the hop goes on to that one.
     ///
     /// No hop begins to a session that is closed: it stays in its
     /// slot until its link loop notices, and its loss may be handled
     /// before the hop's first step; made the relay above after that, it
     /// would stay so for good.
-    async fn hop(self: Rc<Self>, to: (u64, Session), settle: Duration) {
+    async fn hop(self: Rc<Self>, mut to: (u64, Session), settle: Duration) {
         if to.1.connection().close_reason().is_some() {
             self.hopping.set(false);
             return self.hop_on();
@@ -4262,27 +4326,43 @@ impl Hub {
         self.link_left(from.0);
         *self.upstream.borrow_mut() = Some(to.clone());
         self.upstream_changes.bump();
-        let moved = self.move_from(&[from.0], |track| track.source == Some(from.0), &to);
-        self.offer_over(from.0, &to);
-        // Tracks that waited here, as the old link was told GOAWAY, go up.
-        self.resume_waiting();
-        let started = tokio::time::Instant::now();
-        for switched in moved {
-            let left = settle.saturating_sub(started.elapsed());
-            let _ = tokio::time::timeout(left, switched).await;
+        loop {
+            // A hop that moved nothing may have left tracks on other links.
+            let mut others: Vec<u64> = self.link_sessions.borrow().keys().copied().collect();
+            others.retain(|id| *id != to.0);
+            let on_others =
+                |track: &Track| track.source.is_some_and(|source| others.contains(&source));
+            let moved = self.move_from(&others, on_others, &to);
+            self.offer_over(&others, &to);
+            // Tracks that waited here, as the old link was told GOAWAY, go up.
+            self.resume_waiting();
+            let started = tokio::time::Instant::now();
+            for switched in moved {
+                let left = settle.saturating_sub(started.elapsed());
+                let _ = tokio::time::timeout(left, switched).await;
+            }
+            // The relay above moves what it gets from us when it sees us on
+            // the new link; then nothing is left on the old one.
+            while self.carries(from.0) && self.is_above(to.0) && started.elapsed() < settle {
+                tokio::time::sleep(LINK_CHECK).await;
+            }
+            tokio::time::sleep(self.drain()).await;
+            let above = self.upstream.borrow().clone();
+            match above.filter(|(id, _)| *id != to.0 && *id != from.0) {
+                Some(third) => to = third,
+                None => break,
+            }
         }
-        // The relay above moves what it gets from us when it sees us on
-        // the new link; then nothing is left on the old one.
-        while self.carries(from.0) && started.elapsed() < settle {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        if self.carries(from.0) {
+        let carries = self.carries(from.0);
+        if carries {
             add(&self.hops_unsettled, 1);
         }
-        tokio::time::sleep(self.drain()).await;
-        from.1
-            .close(session_error::NO_ERROR, "moved to another link");
-        add(&self.hops, 1);
+        let kept = self.is_above(from.0) || carries && to.1.goaway().is_some();
+        if !kept {
+            from.1
+                .close(session_error::NO_ERROR, "moved to another link");
+            add(&self.hops, 1);
+        }
         self.hopping.set(false);
         self.hop_on();
     }
@@ -4323,9 +4403,9 @@ impl Hub {
         left.get(name).is_some_and(|at| at.elapsed() < hold_down)
     }
 
-    /// After a hop: if the link hopped to was itself told GOAWAY while
-    /// the hop ran, and a link's session came up since, hops on to that
-    /// one. A session that comes up during a hop starts none.
+    /// If the active link was told GOAWAY and another can take over, hops
+    /// there. Looked at when it is told, and after every hop, as neither a
+    /// GOAWAY nor a session that comes up during a hop starts another.
     fn hop_on(self: &Rc<Self>) {
         let Some((active, above)) = self.upstream.borrow().clone() else {
             return;
@@ -4333,17 +4413,8 @@ impl Hub {
         if above.goaway().is_none() || self.hopping.get() || self.stopped() {
             return;
         }
-        let next = self
-            .links
-            .borrow()
-            .iter()
-            .filter_map(|slot| slot.session.clone())
-            .find(|(id, session)| {
-                *id != active
-                    && session.goaway().is_none()
-                    && session.connection().close_reason().is_none()
-            });
-        if let Some(next) = next {
+        let next = self.next_link(active);
+        if let Some(next) = next.filter(|(_, session)| session.goaway().is_none()) {
             self.hopping.set(true);
             let settle = self.hop_rules.borrow().settle;
             spawn_local(self.clone().hop(next, settle));
@@ -4415,6 +4486,14 @@ impl Hub {
         Some(uri)
     }
 
+    /// Tells a relay below, while this one drains, to move `elsewhere`.
+    fn send_away(&self, session: Session, elsewhere: Vec<u8>) {
+        let timeout = millis(self.limits.goaway_timeout);
+        self.keep(spawn_local(async move {
+            let _ = session.send_goaway(&elsewhere, timeout).await;
+        }));
+    }
+
     /// A number below `count`, picked at random; 0 for none.
     fn random_below(&self, count: usize) -> usize {
         match u64::try_from(count) {
@@ -4464,32 +4543,13 @@ impl Hub {
     }
 
     /// A link was told GOAWAY by the relay above, which drains: if
-    /// it is the active link and another is up, the relay hops there, make
-    /// before break; the link is not taken again for the hold-down.
+    /// it is the active link and another is up and was not told so too, the
+    /// relay hops there, make before break; the link is not taken again for
+    /// the hold-down.
     fn link_told_away(self: &Rc<Self>, session_id: u64) {
-        let rules = self.hop_rules.borrow().clone();
         self.link_left(session_id);
-        let to = {
-            let links = self.links.borrow();
-            let active = self.upstream.borrow().as_ref().map(|(id, _)| *id);
-            if active != Some(session_id) {
-                return;
-            }
-            links
-                .iter()
-                .filter_map(|slot| {
-                    let (id, session) = slot.session.as_ref()?;
-                    (*id != session_id && session.connection().close_reason().is_none())
-                        .then_some((slot.health.rtt, (*id, session.clone())))
-                })
-                .min_by_key(|(rtt, _)| *rtt)
-                .map(|(_, to)| to)
-        };
-        if let Some(to) = to {
-            if !self.hopping.get() {
-                self.hopping.set(true);
-                spawn_local(self.clone().hop(to, rules.settle));
-            }
+        if self.is_above(session_id) {
+            self.hop_on();
         }
     }
 
@@ -4644,24 +4704,27 @@ impl Hub {
         // and for a device that came here, our links and peers.
         let mut over: Vec<u64> = siblings.iter().copied().collect();
         if below {
-            over.extend(self.link_sessions.borrow().iter().copied());
+            over.extend(self.link_sessions.borrow().keys().copied());
             over.extend(self.peer_sessions.borrow().iter().copied());
         }
         let _ = self.move_from(&over, picked, &(session_id, session.clone()));
     }
 
-    /// Offers `to` every track we send up over the session `from`.
-    fn offer_over(self: &Rc<Self>, from: u64, to: &(u64, Session)) {
+    /// Offers `to` every track we send up over the sessions `over`.
+    fn offer_over(self: &Rc<Self>, over: &[u64], to: &(u64, Session)) {
         let offered: Vec<(u64, Vec<KeyValue>)> = {
             let state = self.state.borrow();
-            state
-                .tracks
-                .ledger
-                .tracks_of(from)
-                .into_iter()
+            let tracks_of = |session: &u64| state.tracks.ledger.tracks_of(*session);
+            let mut ids: Vec<u64> = over.iter().flat_map(tracks_of).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into_iter()
                 .filter_map(|id| state.tracks.get(&id).map(|track| (id, track)))
                 .filter(|(_, track)| {
-                    let sends = track.subscribers.iter().any(|s| s.session_id == from);
+                    let sends = track
+                        .subscribers
+                        .iter()
+                        .any(|s| over.contains(&s.session_id));
                     let has = track.subscribers.iter().any(|s| s.session_id == to.0);
                     sends && !has
                 })
@@ -5198,7 +5261,6 @@ async fn take_feed_below(
     hub.intakes.borrow_mut().insert(key, intake);
     drop(unanswered);
     let entry = moqt_location::relay_entry(&name);
-    let mut entered = false;
     let mut current: Option<u64> = None;
     // Lines taken since the rest of the core had its turn.
     let mut taken = 0;
@@ -5216,10 +5278,13 @@ async fn take_feed_below(
         }
         current = Some(group);
         // The feed comes over the relay's active link: it is reached here,
-        // since the moment its first group is numbered by.
-        if !entered {
+        // since the moment this group is numbered by. Where it is known under
+        // a later one, from another link of it, once that one is gone.
+        hub.entered
+            .borrow_mut()
+            .insert(child, (entry.clone(), group));
+        if feed.connect_count(&entry).is_none_or(|known| known < group) {
             feed.arrived(&entry, group, child);
-            entered = true;
         }
         feed.below_started(child);
         loop {
@@ -5265,6 +5330,14 @@ async fn take_feed_below(
     hub.intakes.borrow_mut().remove(&key);
     feed.below_lost(child).await;
     feed.departed(&entry, child);
+    let mut entered = hub.entered.borrow_mut();
+    entered.remove(&child);
+    if feed.connect_count(&entry).is_none() {
+        let links = entered.iter().filter(|(_, (name, _))| *name == entry);
+        if let Some((link, (_, group))) = links.max_by_key(|(_, (_, group))| *group) {
+            feed.arrived(&entry, *group, *link);
+        }
+    }
 }
 
 /// Whether a line of a relay below's feed is within what it may serve:
@@ -6274,6 +6347,13 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
         hub.relays_below
             .borrow_mut()
             .insert(session_id, session.clone());
+        // One that comes while we drain is served, and told like those that
+        // were here, so it moves nothing to us. Not without a place to go
+        // to: it would link to us again at once.
+        let elsewhere = hub.next_elsewhere(&session);
+        if let Some(elsewhere) = elsewhere.filter(|uri| !uri.is_empty()) {
+            hub.send_away(session.clone(), elsewhere);
+        }
     }
     // A session that asked hears whether we reach the core, now if we are
     // cut off, and whenever that changes.
@@ -6741,7 +6821,7 @@ async fn request(
         {
             // Over a standby link the feed starts once the link is active,
             // so the relays above report us under one of them only.
-            let from_above = hub.link_sessions.borrow().contains(&session_id)
+            let from_above = hub.link_sessions.borrow().contains_key(&session_id)
                 || hub
                     .upstream
                     .borrow()
@@ -6749,7 +6829,7 @@ async fn request(
                     .is_some_and(|(id, _)| *id == session_id);
             if from_above {
                 let track_alias = hub.state.borrow_mut().next_id();
-                let active = active_link(hub.clone(), session_id);
+                let active = || active_link(hub.clone(), session_id);
                 return locations
                     .feed
                     .serve(request, &session, track_alias, active)
@@ -8524,7 +8604,9 @@ async fn hold_link(
                 session.close(session_error::NO_ERROR, "link no longer needed");
                 return;
             }
-            hub.link_sessions.borrow_mut().insert(session_id);
+            hub.link_sessions
+                .borrow_mut()
+                .insert(session_id, session.clone());
             // The first link up is the relay above; a link that comes up
             // while the active one has been told GOAWAY takes over, make
             // before break. A relay above that no link holds any more
@@ -8533,7 +8615,7 @@ async fn hold_link(
                 .upstream
                 .borrow()
                 .as_ref()
-                .filter(|(above, _)| hub.link_sessions.borrow().contains(above))
+                .filter(|(above, _)| hub.link_sessions.borrow().contains_key(above))
                 .map(|(_, above)| above.goaway().is_some());
             match told_away {
                 None => hub.activate(session_id, &session),
@@ -8576,14 +8658,18 @@ async fn hold_link(
                     None
                 };
                 if let Some(next) = next {
-                    let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
-                    if active != Some(session_id) {
-                        // A standby carries nothing to move.
-                        session.close(session_error::NO_ERROR, "linked again");
-                    }
                     let hub = hub.clone();
                     spawn_local(async move {
-                        let _ = running.await;
+                        // A standby carries nothing. What the active link
+                        // carries moves first, however long that takes the
+                        // link it moves to.
+                        tokio::select! {
+                            _ = &mut running => {}
+                            () = hub.link_unused(session_id) => {
+                                session.close(session_error::NO_ERROR, "linked again");
+                                let _ = running.await;
+                            }
+                        }
                         hub.with_link(id, |slot| {
                             if slot
                                 .session
@@ -8839,7 +8925,7 @@ async fn follow(
     let active_silent = || {
         let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
         let links = hub.links.borrow();
-        let of_active = |slot: &&LinkSlot| slot.session.as_ref().map(|(id, _)| *id) == active;
+        let of_active = |slot: &&LinkSlot| slot.is_of(active);
         links
             .iter()
             .find(of_active)
@@ -8862,13 +8948,22 @@ async fn follow(
     let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
     let active_silent = active_silent();
     // The links held that a director named and are up, then those raced. One
-    // that is silent has no round-trip time to go by, and one just left is
-    // not to carry again, unless the active link is silent.
+    // that is silent has no round-trip time to go by, and one told GOAWAY
+    // none that counts, nor has the standby of a silent link until it
+    // outlives that one. One just left is not to carry again, unless the
+    // active link is silent.
     let just_left = |name: &str| !active_silent && hub.just_left(name);
     let mut aboves = Vec::new();
     let mut ups: Vec<u64> = Vec::new();
     let mut down_unnamed: Vec<u64> = Vec::new();
-    for slot in hub.links.borrow().iter() {
+    let links = hub.links.borrow();
+    let is_active = |slot: &&LinkSlot| slot.is_of(active);
+    let silent = links.iter().find(is_active).filter(|_| active_silent);
+    let counts = |slot: &LinkSlot| match silent {
+        Some(active) => slot.health.outlives(&active.health, rules),
+        None => !slot.health.silent,
+    };
+    for slot in links.iter() {
         let Some(key) = &slot.named else { continue };
         if slot.retired {
             continue;
@@ -8884,7 +8979,7 @@ async fn follow(
                     active: carries,
                     standby: !carries,
                     left: just_left(&slot.name),
-                    rtt: (!slot.health.silent).then_some(rtt),
+                    rtt: (slot.open().is_some() && counts(slot)).then_some(rtt),
                 });
                 ups.push(slot.id);
             }
@@ -8892,6 +8987,7 @@ async fn follow(
             None => {}
         }
     }
+    drop(links);
     for (link, _, (_, session)) in &raced {
         aboves.push(links::Above {
             active: false,
@@ -8958,12 +9054,15 @@ async fn follow(
 }
 
 /// Resolves once a mobile relay needs another link: calls run over the
-/// active one, it degrades, or there is none.
+/// active one, it degrades, or there is none, or only one it was told to
+/// leave and holds no more ([`Hub::next_link`]).
 async fn standby_needed(hub: &Hub) {
     let mut wanted = hub.standby_wanted.0.subscribe();
     let mut changes = hub.upstream_changes.0.subscribe();
     loop {
-        if *wanted.borrow_and_update() || hub.upstream.borrow().is_none() {
+        let active = hub.upstream.borrow().as_ref().map(|(id, _)| *id);
+        let held = hub.links.borrow().iter().any(|slot| slot.is_of(active));
+        if *wanted.borrow_and_update() || !held {
             return;
         }
         tokio::select! {
@@ -9071,16 +9170,12 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
                 .and_then(|(_, session)| *session.reach().borrow())
         };
         let usable = |slot: &LinkSlot| {
-            slot.session.is_some()
+            slot.open().is_some()
                 && !slot.health.silent
                 && above(slot).is_none_or(|reach| reach.core)
         };
         // With no link active, a link that is down is not it.
-        let current = active.and_then(|active| {
-            links
-                .iter()
-                .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == Some(active))
-        });
+        let current = links.iter().position(|slot| slot.is_of(active));
         let broken_for = match current {
             None => Some(Duration::ZERO),
             Some(index) if links[index].health.silent => Some(links[index].health.unheard()),
@@ -9122,10 +9217,7 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
         if !degraded || hub.hopping.get() {
             continue;
         }
-        let Some(current) = links
-            .iter()
-            .position(|slot| slot.session.as_ref().map(|(id, _)| *id) == active)
-        else {
+        let Some(current) = links.iter().position(|slot| slot.is_of(active)) else {
             continue;
         };
         let silent = links[current].health.silent;
@@ -9134,7 +9226,6 @@ async fn judge_links(hub: Rc<Hub>, rules: Rc<HopRules>) {
             .enumerate()
             .filter(|(index, slot)| {
                 *index != current
-                    && slot.session.is_some()
                     && (silent || !hub.just_left(&slot.name))
                     && slot.health.promising(&links[current].health, &rules)
                     && usable(slot)

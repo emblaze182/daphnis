@@ -9,6 +9,7 @@ use moqt::{
 use moqt_location::lookup::{self, LookupClient};
 use moqt_location::{device_options, Addresses, LocationServer};
 use moqt_quic::{client_config, implementation_option, server_config, transport, Session};
+use moqt_relay::links::{HopRules, Link};
 use moqt_relay::{Limits, Locator, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
@@ -822,6 +823,50 @@ async fn a_silent_peer_holds_up_nothing_else() {
         until(|| c2.relay.stats().waiting == 1).await;
         let took = started.elapsed();
         assert!(took < Duration::from_secs(1), "found after {took:?}");
+    })
+    .await;
+}
+
+/// A relay with a link to each core relay hops to c2, loses that link while
+/// the old one still drains, and goes on over the old one. The location
+/// service knew it at c2 last: it hears that it is at c1 again.
+#[tokio::test]
+async fn a_relay_that_returns_to_the_link_it_left_is_placed_there_again() {
+    run(async {
+        let net = network().await;
+        let l5 = relay(&net.pki, None, "l5");
+        let link = |name: &str, above: &Named| Link {
+            name: name.to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: net.pki.client(),
+            address: above.address,
+            server_name: "localhost".to_string(),
+            quiet: None,
+        };
+        let rules = HopRules {
+            // The old link is still there when the new one breaks.
+            drain: Duration::from_secs(5),
+            ..HopRules::default()
+        };
+        let links = vec![link("to-c1", &net.c1), link("to-c2", &net.c2)];
+        l5.relay.hold_links(links, rules);
+        let up = || l5.relay.links().iter().all(|link| link.up);
+        until(up).await;
+        let name = "xx/acme/site7/e";
+        let _device = device(&net.pki, &l5, name).await;
+        let first = l5.relay.links().iter().position(|link| link.active);
+        let (at, to, other) = match first {
+            Some(0) => ("c1", "to-c2", "c2"),
+            _ => ("c2", "to-c1", "c1"),
+        };
+        until(|| placed(&net, name, at, "l5")).await;
+        assert!(l5.relay.hop_to(to));
+        until(|| placed(&net, name, other, "l5")).await;
+        assert!(l5.relay.close_link(to));
+        until(|| placed(&net, name, at, "l5")).await;
+        // Nor does it go again once all that the other knew is gone.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(placed(&net, name, at, "l5"));
     })
     .await;
 }

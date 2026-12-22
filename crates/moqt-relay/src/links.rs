@@ -278,7 +278,7 @@ impl Health {
     /// `silence` after that one was last, and not just back itself. Where
     /// one line carries both, they fall silent together and are back
     /// together, one a little before the other.
-    fn outlives(&self, active: &Health, rules: &HopRules) -> bool {
+    pub(crate) fn outlives(&self, active: &Health, rules: &HopRules) -> bool {
         self.unheard + rules.silence <= active.unheard && self.steady >= rules.silence * 3 / 2
     }
 

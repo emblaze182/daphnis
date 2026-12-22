@@ -244,6 +244,15 @@ fn rules() -> HopRules {
     }
 }
 
+/// `rules` for a relay that leaves a link for its silence only, not for a
+/// round trip a busy machine makes longer.
+fn by_silence() -> HopRules {
+    HopRules {
+        rtt_margin: Duration::from_secs(5),
+        ..rules()
+    }
+}
+
 /// How a relay below named `name` links up: showing its certificate,
 /// trusting the issuer.
 fn linking(world: &World, credentials: &Credentials) -> quinn::ClientConfig {
@@ -261,7 +270,7 @@ fn below(world: &World, directors: &[&Director], every: Duration, fallback: Vec<
     below_by(world, directors, every, fallback, rules())
 }
 
-/// `below`, hopping by `rules`.
+/// `below`, hopping by `rules`; a director's relay is nearer by their margin.
 fn below_by(
     world: &World,
     directors: &[&Director],
@@ -285,7 +294,7 @@ fn below_by(
             linking_quiet: None,
             local: None,
             every,
-            better_by: Duration::from_millis(20),
+            better_by: rules.rtt_margin,
             fallback,
         },
         rules,
@@ -453,7 +462,7 @@ async fn a_relay_below_keeps_its_standby_through_silence_and_after_a_move() {
             until(|| d1.director.known_relays().len() == n).await;
         }
         let every = Duration::from_millis(300);
-        let l1 = below(&world, &[&d1], every, Vec::new());
+        let l1 = below_by(&world, &[&d1], every, Vec::new(), by_silence());
         until(|| up(&l1).len() == 2 && active(&l1).is_some()).await;
         let holds_both_for = |ms: u32| {
             let l1 = l1.clone();
@@ -481,6 +490,40 @@ async fn a_relay_below_keeps_its_standby_through_silence_and_after_a_move() {
     .await;
 }
 
+/// One line carries both links. It breaks, and is back for the standby a
+/// little before it is for the active link, while a director answers. The
+/// relay stays where it is: only a link that goes on being heard takes over
+/// from a silent one.
+#[tokio::test]
+async fn a_standby_that_is_back_first_does_not_take_over() {
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let lines = [(); 2].map(|()| Rc::new(Cell::new(false)));
+        let near = Some(Duration::from_millis(5));
+        let c1 = core_over(&world, "c1", near, &lines[0]);
+        let c2 = core_over(&world, "c2", near, &lines[1]);
+        for (n, core) in [(1, &c1), (2, &c2)] {
+            core.report_to(&world, &[&d1]);
+            until(|| d1.director.known_relays().len() == n).await;
+        }
+        let every = Duration::from_millis(200);
+        let l1 = below_by(&world, &[&d1], every, Vec::new(), by_silence());
+        until(|| up(&l1).len() == 2 && active(&l1).is_some()).await;
+        let before = active(&l1);
+        let carries = usize::from(before.as_ref() == Some(&c2.name));
+        lines.iter().for_each(|line| line.set(true));
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        lines[1 - carries].set(false);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        lines[carries].set(false);
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(active(&l1), before);
+        assert_eq!(l1.stats().hops, 0);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_relay_below_that_loses_its_way_up_asks_again_at_once() {
     // Asking every 300 s, linked to c1 alone. c1 stops; c2 reports now.
@@ -497,6 +540,44 @@ async fn a_relay_below_that_loses_its_way_up_asks_again_at_once() {
         c2.report_to(&world, &[&d1]);
         c1.relay.shutdown();
         until(|| active(&l1) == Some(c2.name.clone())).await;
+    })
+    .await;
+}
+
+/// The only link falls silent, and while a new one, up already, gives it
+/// the time to be heard again, it closes. There is no link to wait for then:
+/// the new one carries at once, not after the rest of that time.
+#[tokio::test]
+async fn a_silent_link_that_closes_is_waited_for_no_longer() {
+    run(async {
+        let world = World::new();
+        let d1 = director(&world, "d1");
+        let line = Rc::new(Cell::new(false));
+        let near = Some(Duration::from_millis(5));
+        let c1 = core_over(&world, "c1", near, &line);
+        c1.report_to(&world, &[&d1]);
+        until(|| d1.director.known_relays().len() == 1).await;
+        let slowly = HopRules {
+            silence: Duration::from_secs(3),
+            ..by_silence()
+        };
+        let every = Duration::from_millis(100);
+        let l1 = below_by(&world, &[&d1], every, Vec::new(), slowly);
+        until(|| active(&l1) == Some(c1.name.clone())).await;
+        line.set(true);
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+
+        // Named only now that the link is silent, so the new one waits.
+        let c2 = core(&world, "c2", None);
+        c2.report_to(&world, &[&d1]);
+        until(|| c2.relay.stats().sessions == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(active(&l1), Some(c1.name.clone()));
+        assert!(l1.close_link(&c1.name));
+        let closed = tokio::time::Instant::now();
+        until(|| active(&l1) == Some(c2.name.clone())).await;
+        let waited = closed.elapsed();
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
     })
     .await;
 }

@@ -518,8 +518,116 @@ async fn a_relay_below_told_twice_in_a_row_ends_on_its_newest_link() {
     .await;
 }
 
+/// A UDP path to `to`, each way late by `delay`. While `shut`, no new
+/// connection gets through: no packet up with a long header.
+fn slow_path(to: SocketAddr, delay: Duration, shut: Rc<Cell<bool>>) -> SocketAddr {
+    let bind = || {
+        let socket = std::net::UdpSocket::bind(loopback()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Rc::new(tokio::net::UdpSocket::from_std(socket).unwrap())
+    };
+    let (front, back) = (bind(), bind());
+    let address = front.local_addr().unwrap();
+    let client: Rc<Cell<SocketAddr>> = Rc::new(Cell::new(to));
+    for (from, out, up) in [(front.clone(), back.clone(), true), (back, front, false)] {
+        let (client, shut) = (client.clone(), shut.clone());
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, sender)) = from.recv_from(&mut buffer).await {
+                if up {
+                    client.set(sender);
+                }
+                if up && shut.get() && buffer[0] & 0x80 != 0 {
+                    continue;
+                }
+                let (out, bytes) = (out.clone(), buffer[..length].to_vec());
+                let target = if up { to } else { client.get() };
+                spawn_local(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = out.send_to(&bytes, target).await;
+                });
+            }
+        });
+    }
+    address
+}
+
 #[tokio::test]
 async fn a_relay_below_with_one_link_connects_again_and_moves_make_before_break() {
+    a_call_through_a_renewal(None).await;
+}
+
+/// The relay first moves the call to its standby link. The link left
+/// was closed as soon as it had linked again, before a slower standby had
+/// the call, which ended with it.
+#[tokio::test]
+async fn a_renewal_with_a_slower_standby_link_keeps_the_call() {
+    a_call_through_a_renewal(Some(Duration::from_millis(40))).await;
+}
+
+/// A call through a relay below: a server at `core` may speak to a listener
+/// at the relay at `local`.
+async fn call_down(
+    core: &Net,
+    local: SocketAddr,
+) -> (
+    Session,
+    Session,
+    moqt_quic::Publication,
+    moqt_quic::Subscription,
+) {
+    let server = core.device("xx/acme/server").await;
+    let listener = {
+        let connection = Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(
+                client_config(core.roots(), limits()).unwrap(),
+                local,
+                "localhost",
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let mut options = device_options(b"xx/acme/l1", 1);
+        options.push(implementation_option());
+        within(Session::start(connection, Role::Client, options))
+            .await
+            .unwrap()
+    };
+    let waiting = Parameters {
+        rendezvous_timeout: Some(1 << 40),
+        ..Parameters::default()
+    };
+    let held = {
+        let listener = listener.clone();
+        spawn_local(async move {
+            listener
+                .subscribe(ns("xx/acme/l1"), b"in".to_vec(), waiting)
+                .await
+        })
+    };
+    let publication = loop {
+        let published = within(server.publish(
+            ns("xx/acme/l1"),
+            b"in".to_vec(),
+            1,
+            Parameters::default(),
+            vec![KeyValue::Int(0x3800, 7)],
+        ))
+        .await;
+        match published {
+            Ok(publication) => break publication,
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let subscription = within(held).await.unwrap().unwrap();
+    (server, listener, publication, subscription)
+}
+
+/// A call down a link whose relay above renews its certificate: nothing
+/// is lost. With `standby`, the relay below holds a second link to it that
+/// takes so much longer each way.
+async fn a_call_through_a_renewal(standby: Option<Duration>) {
     run(async {
         // Core relay c, whose certificate ends 8 s from now; local relay l
         // with a single link to it.
@@ -552,65 +660,21 @@ async fn a_relay_below_with_one_link_connects_again_and_moves_make_before_break(
             retry: Duration::from_millis(100),
             ..moqt_relay::links::HopRules::default()
         };
-        local.hold_links(
-            vec![moqt_relay::links::Link {
-                name: "a".to_string(),
-                endpoint: Endpoint::client(loopback()).unwrap(),
-                config: client_config(core.roots(), limits()).unwrap(),
-                quiet: None,
-                address: core.address,
-                server_name: "localhost".to_string(),
-            }],
-            rules,
-        );
-        until(|| local.links().iter().any(|link| link.active)).await;
+        let link = |name: &str, address| moqt_relay::links::Link {
+            name: name.to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: client_config(core.roots(), limits()).unwrap(),
+            quiet: None,
+            address,
+            server_name: "localhost".to_string(),
+        };
+        let mut links = vec![link("a", core.address)];
+        links.extend(standby.map(|delay| link("b", slow_path(core.address, delay, Rc::default()))));
+        local.hold_links(links, rules);
+        until(|| local.links()[0].active).await;
+        until(|| local.links().iter().all(|link| link.up)).await;
 
-        // A call down the link: a server at c speaks to a listener at l.
-        let server = core.device("xx/acme/server").await;
-        let listener = {
-            let connection = Endpoint::client(loopback())
-                .unwrap()
-                .connect_with(
-                    client_config(core.roots(), limits()).unwrap(),
-                    local_address,
-                    "localhost",
-                )
-                .unwrap()
-                .await
-                .unwrap();
-            let mut options = device_options(b"xx/acme/l1", 1);
-            options.push(implementation_option());
-            within(Session::start(connection, Role::Client, options))
-                .await
-                .unwrap()
-        };
-        let waiting = Parameters {
-            rendezvous_timeout: Some(1 << 40),
-            ..Parameters::default()
-        };
-        let held = {
-            let listener = listener.clone();
-            spawn_local(async move {
-                listener
-                    .subscribe(ns("xx/acme/l1"), b"in".to_vec(), waiting)
-                    .await
-            })
-        };
-        let publication = loop {
-            let published = within(server.publish(
-                ns("xx/acme/l1"),
-                b"in".to_vec(),
-                1,
-                Parameters::default(),
-                vec![KeyValue::Int(0x3800, 7)],
-            ))
-            .await;
-            match published {
-                Ok(publication) => break publication,
-                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-            }
-        };
-        let _subscription = within(held).await.unwrap().unwrap();
+        let (server, listener, publication, _subscription) = call_down(&core, local_address).await;
         let heard = Rc::new(RefCell::new(std::collections::BTreeMap::<u64, u32>::new()));
         {
             let (listener, heard) = (listener.clone(), heard.clone());
@@ -627,8 +691,11 @@ async fn a_relay_below_with_one_link_connects_again_and_moves_make_before_break(
         // c renews: l is asked to reconnect, links again and moves the call
         // over, before c's old certificate ends.
         core.renew();
-        until(|| local.stats().hops == 1).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let links = local.links().len() as u64;
+        until(|| core.relay.stats().sent_to_reconnect == links).await;
+        until(|| local.stats().hops >= 1).await;
+        // Past the settle time of the last hop.
+        tokio::time::sleep(Duration::from_millis(if links > 1 { 3000 } else { 300 })).await;
         stop.set(true);
         let sent = within(speaking).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -636,10 +703,129 @@ async fn a_relay_below_with_one_link_connects_again_and_moves_make_before_break(
         let missing: Vec<u64> = (0..sent).filter(|seq| !heard.contains_key(seq)).collect();
         assert!(missing.is_empty(), "of {sent}: missing {missing:?}");
         // The link; the server is still in its call.
-        assert_eq!(core.relay.stats().sent_to_reconnect, 1);
+        assert_eq!(core.relay.stats().sent_to_reconnect, links);
         assert_eq!(core.relay.stats().closed_at_expiry, 0);
         assert!(local.links().iter().any(|link| link.active));
         drop(publication);
+    })
+    .await;
+}
+
+/// A relay below is told to link again, and loses the new link before the
+/// call moved there, with no way to open another. It goes on over the link it
+/// was told to leave, which still carries: the hop closed that one.
+#[tokio::test]
+async fn a_new_link_lost_before_anything_moved_leaves_the_call_on_the_old_one() {
+    run(async {
+        let core = start(
+            Duration::from_secs(60),
+            margin(Duration::from_secs(3600)),
+            false,
+        );
+        let config = server_config_from(
+            &core.credentials,
+            limits(),
+            None,
+            moqt_quic::KeyExchange::HybridOrP256,
+        );
+        let endpoint = Endpoint::server(config.unwrap(), loopback()).unwrap();
+        let local_address = endpoint.local_addr().unwrap();
+        let local = Relay::with_locations(Limits::default(), "l");
+        let serving = local.clone();
+        spawn_local(async move { serving.serve(endpoint).await });
+        let rules = moqt_relay::links::HopRules {
+            drain: Duration::from_millis(200),
+            settle: Duration::from_secs(1),
+            retry: Duration::from_millis(100),
+            ..moqt_relay::links::HopRules::default()
+        };
+        let shut = Rc::new(Cell::new(false));
+        let link = moqt_relay::links::Link {
+            name: "a".to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: client_config(core.roots(), limits()).unwrap(),
+            quiet: None,
+            address: slow_path(core.address, Duration::ZERO, shut.clone()),
+            server_name: "localhost".to_string(),
+        };
+        local.hold_links(vec![link], rules);
+        until(|| local.links()[0].active).await;
+        let (server, listener, _publication, _subscription) = call_down(&core, local_address).await;
+
+        // Nobody speaks, so the call stays where it is: a track moves at the
+        // first object that comes over the new link.
+        core.renew();
+        until(|| core.relay.stats().sent_to_reconnect == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shut.set(true);
+        assert!(local.close_link("a"), "linked again");
+        let stop = Rc::new(Cell::new(false));
+        let speaking = speak(&server, 1, stop.clone());
+        let heard = Rc::new(Cell::new(0));
+        {
+            let heard = heard.clone();
+            spawn_local(async move {
+                while listener.read_datagram().await.is_ok() {
+                    heard.set(heard.get() + 1);
+                }
+            });
+        }
+        // Past the settle and the drain time.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(local.upstream_connected());
+        // It links again once it can, and the call goes along.
+        shut.set(false);
+        until(|| local.links()[0].active).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stop.set(true);
+        let sent = within(speaking).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(heard.get(), sent);
+    })
+    .await;
+}
+
+/// A mobile relay, which holds no standby, loses the new link while it still
+/// leaves the old one, and nobody is in a call. It is back on the link it was
+/// told to leave, and does not stay there: it links again at once.
+#[tokio::test]
+async fn a_mobile_relay_back_on_a_link_it_was_told_to_leave_links_again() {
+    run(async {
+        let core = start(
+            Duration::from_secs(60),
+            margin(Duration::from_secs(3600)),
+            false,
+        );
+        let local = Relay::with_locations(Limits::default(), "l");
+        let rules = moqt_relay::links::HopRules {
+            drain: Duration::from_secs(1),
+            retry: Duration::from_millis(100),
+            on_demand: Some(Duration::from_millis(200)),
+            ..moqt_relay::links::HopRules::default()
+        };
+        let link = moqt_relay::links::Link {
+            name: "a".to_string(),
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: client_config(core.roots(), limits()).unwrap(),
+            quiet: None,
+            address: core.address,
+            server_name: "localhost".to_string(),
+        };
+        local.hold_links(vec![link], rules);
+        until(|| local.links()[0].active).await;
+        core.renew();
+        until(|| core.relay.stats().sent_to_reconnect == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(local.links()[0].active && local.close_link("a"));
+        until(|| !local.links()[0].active).await;
+        assert!(local.upstream_connected());
+        let linked = async {
+            while !local.links()[0].active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let linked = tokio::time::timeout(Duration::from_secs(3), linked).await;
+        assert!(linked.is_ok(), "it stays where it was told to leave");
     })
     .await;
 }

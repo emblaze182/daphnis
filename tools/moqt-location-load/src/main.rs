@@ -307,8 +307,18 @@ fn relay_thread(
                         ));
                         tokio::time::sleep(QUIET).await;
                         core.gap_us.store(0, Ordering::Relaxed);
-                        feed.serve(request, &session, 1, std::future::ready(()))
-                            .await;
+                        // Active as it links up and not again, as the next
+                        // link takes over from it.
+                        let new = std::cell::Cell::new(true);
+                        let active = || {
+                            let new = new.replace(false);
+                            async move {
+                                if !new {
+                                    std::future::pending().await
+                                }
+                            }
+                        };
+                        feed.serve(request, &session, 1, active).await;
                     });
                 }
                 RelayCommand::Wait(address, count) => {

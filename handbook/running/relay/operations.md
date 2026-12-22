@@ -105,7 +105,8 @@ before break; only its certificate's name counts.
   - new devices and idle ones are sent there by GOAWAY, to each relay
     named in turn, `--drain-pace` a second on each core (300), every idle
     device however long that takes;
-  - relays below move to another link if they have one;
+  - relays below move to another link if they have one; a link that comes up
+    only now is told the same, so nothing moves to it;
   - devices in a call (voice passing) go once the call is over;
   - once every idle device has been told and `--drain-within` is up (25 s,
     the director's answer included), the devices still in calls are sent

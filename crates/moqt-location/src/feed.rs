@@ -16,9 +16,10 @@ use moqt::{Message, Parameters};
 use moqt_quic::{Error, Request, Session};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Work over many devices is done in portions: a snapshot is written, and
 /// the lines of a link that closed are looked for, in whole parts until they
@@ -110,7 +111,7 @@ struct State {
     /// Departures not yet told.
     departed: Vec<Vec<u8>>,
     /// The connect count under which a link last began to carry the track.
-    carried: u64,
+    carried: watch::Sender<u64>,
 }
 
 impl Default for State {
@@ -121,7 +122,7 @@ impl Default for State {
             children: HashMap::new(),
             on_departure: None,
             departed: Vec::new(),
-            carried: 0,
+            carried: watch::Sender::new(0),
         }
     }
 }
@@ -163,6 +164,13 @@ impl Feed {
     pub fn holds(&self, device: &[u8]) -> bool {
         let state = self.state.borrow();
         state.parts[part_of(device)].devices.contains_key(device)
+    }
+
+    /// The connect count a device is known here under, or a relay below.
+    pub fn connect_count(&self, device: &[u8]) -> Option<u64> {
+        let state = self.state.borrow();
+        let here = state.parts[part_of(device)].devices.get(device)?;
+        Some(here.connect_count)
     }
 
     /// The session a device here or below is reached through: its own
@@ -319,11 +327,16 @@ impl Feed {
             if here.connect_count == change.connect_count {
                 if let Source::Below {
                     child: owner,
+                    generation: owned,
                     at: known,
-                    ..
-                } = &here.source
+                } = &mut here.source
                 {
-                    if *owner != child && **known == *at {
+                    if **known == *at {
+                        // Told again, as the link's track starts anew.
+                        if *owner == child {
+                            *owned = generation;
+                            return;
+                        }
                         let list = others.entry(device.into()).or_default();
                         match list.iter_mut().find(|claim| claim.child == child) {
                             Some(claim) => claim.generation = generation,
@@ -390,16 +403,21 @@ impl Feed {
     /// Answers the SUBSCRIBE of the relay above for this relay's track,
     /// over the link this relay opened, for as long as it lasts.
     /// `track_alias` must be unique among the tracks sent on the session.
-    /// The track starts once `ready` resolves: a standby link sends
+    /// The track starts once `active` resolves: a standby link sends
     /// nothing until it is active. Its first group has the relay's connect
     /// count as its number, taken then: the relay is where the link leads
-    /// that became active last, whichever was opened last.
-    pub async fn serve(
+    /// that became active last, whichever was opened last. A link that is
+    /// active again after another carried the track starts it anew, under a
+    /// new count: the location servers have heard since that the relay is
+    /// elsewhere, and will hear that it left there. So one link is active at
+    /// a time: two that both were would start the track anew in turn for
+    /// good.
+    pub async fn serve<Active: Future<Output = ()>>(
         &self,
         request: Request,
         session: &Session,
         track_alias: u64,
-        ready: impl std::future::Future<Output = ()>,
+        active: impl Fn() -> Active,
     ) {
         let accepted = Message::SubscribeOk {
             track_alias,
@@ -410,13 +428,27 @@ impl Feed {
             return;
         };
         tokio::select! {
-            _ = ready => {}
+            _ = active() => {}
             _ = responder.ended() => return,
         }
-        let carried = next_connect_count(self.state.borrow().carried);
-        self.state.borrow_mut().carried = carried;
-        let ending = Ending::Subscribe(&mut responder);
-        self.send(session, track_alias, ending, carried).await;
+        loop {
+            let (carried, mut last) = {
+                let last = &self.state.borrow().carried;
+                let carried = next_connect_count(*last.borrow());
+                last.send_replace(carried);
+                (carried, last.subscribe())
+            };
+            let again = async {
+                // Fails only with the feed gone, and that is held here.
+                let _ = last.wait_for(|last| *last != carried).await;
+                active().await;
+            };
+            let ending = Ending::Subscribe(&mut responder);
+            tokio::select! {
+                _ = self.send(session, track_alias, ending, carried) => return,
+                _ = again => {}
+            }
+        }
     }
 
     /// Pushes the location-update track of the relay named `relay` to a
@@ -560,7 +592,6 @@ mod tests {
     use super::*;
     use crate::{read_payload, Directory};
     use std::cell::Cell;
-    use std::future::Future;
 
     fn here(device: &[u8], connect_count: u64) -> Change {
         Change {
@@ -603,6 +634,29 @@ mod tests {
             assert!(!feed.holds(DEVICE));
             assert_eq!(departures.get(), 1);
         }
+    }
+
+    /// A link that starts the track anew, as when it is active again, reports
+    /// the same lines again: the other link's reports stay, and nobody above
+    /// hears of it.
+    #[tokio::test]
+    async fn a_line_reported_again_over_one_link_leaves_the_other_links_report() {
+        const DEVICE: &[u8] = b"xx/acme/site1/d7";
+        let feed = Feed::new();
+        for link in [1, 2] {
+            feed.below_started(link);
+            feed.below(link, b"l3", &here(DEVICE, 7));
+            feed.below_snapshot_ended(link).await;
+        }
+        let (sender, mut changes) = mpsc::channel(BACKLOG);
+        feed.state.borrow_mut().listeners.push(sender);
+        feed.below_started(1);
+        feed.below(1, b"l3", &here(DEVICE, 7));
+        feed.below_snapshot_ended(1).await;
+        let told = changes.try_recv().is_ok();
+        feed.below_lost(1).await;
+        assert!(feed.holds(DEVICE), "link 2 reports it still");
+        assert!(!told, "nothing changed");
     }
 
     /// One link saying the device left takes only that link's report away.

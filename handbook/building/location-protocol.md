@@ -123,7 +123,10 @@ traffic, and its first group there has as its number the relay's clock in
 milliseconds at the moment that link took over, always higher than at the last
 one. That number is the connect count of its own line, `relay:<name>`: so it is
 found where it is, also when it takes a link it had opened before the one it
-leaves.
+leaves. Back on a link that carried the track before, as when the new one broke,
+it starts there again: a new group, a new number and a new snapshot. The relay
+above takes the line's connect count from every group with a higher number than
+it knows.
 
 **Several location servers.** A core relay pushes to every location server it
 is given, each on its own connection; each one is complete. When the session to
