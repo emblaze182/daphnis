@@ -2138,6 +2138,8 @@ struct Hub {
     /// side by side, so one that does not answer holds up no other. With
     /// when a peer was last tried in vain.
     peer_connecting: RefCell<HashMap<Place, Rc<tokio::sync::Mutex<Option<Instant>>>>>,
+    /// The links to peers just made, for [`serve_peers`].
+    peers_linked: RefCell<Option<mpsc::UnboundedSender<(Place, u64, Session)>>>,
     /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as asked
     /// of the relay above and the peers; and whether that asking runs.
     cover: Covered,
@@ -2730,6 +2732,9 @@ impl Relay {
         let hub = &self.hub;
         let first = hub.locator.replace(Some(Rc::new(locator))).is_none();
         if first {
+            let (linked, links) = mpsc::unbounded_channel();
+            *hub.peers_linked.borrow_mut() = Some(linked);
+            hub.keep(spawn_local(serve_peers(hub.clone(), links)));
             hub.keep(spawn_local(follow_from_silent(hub.clone())));
         }
         hub.repeat_to_peers();
@@ -5524,16 +5529,28 @@ impl Hub {
             .borrow_mut()
             .insert(key.clone(), (session_id, session.clone()));
         self.peer_sessions.borrow_mut().insert(session_id);
-        let (hub, name, serving) = (self.clone(), key, session.clone());
+        if let Some(linked) = &*self.peers_linked.borrow() {
+            let _ = linked.send((key, session_id, session.clone()));
+        }
+        Some((session_id, session))
+    }
+}
+
+/// Serves the sessions we open to peers, each in a task of its own beside
+/// this one. A peer is linked to from wherever it is first needed, as from a
+/// request of a relay below, and those share one turn on the thread
+/// ([`turns`]): served there, every call to the peer would share it too.
+async fn serve_peers(hub: Rc<Hub>, mut links: mpsc::UnboundedReceiver<(Place, u64, Session)>) {
+    while let Some((place, session_id, session)) = links.recv().await {
+        let hub = hub.clone();
         spawn_local(async move {
-            run_session(&hub, session_id, &serving, None, false).await;
+            run_session(&hub, session_id, &session, None, false).await;
             let mut peers = hub.peers.borrow_mut();
-            if peers.get(&name).is_some_and(|(id, _)| *id == session_id) {
-                peers.remove(&name);
+            if peers.get(&place).is_some_and(|(id, _)| *id == session_id) {
+                peers.remove(&place);
             }
             hub.peer_sessions.borrow_mut().remove(&session_id);
         });
-        Some((session_id, session))
     }
 }
 
@@ -5712,7 +5729,7 @@ async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
             wait = (wait * 2).min(ASK_AGAIN_MAX);
             continue;
         };
-        wait = ASK_AGAIN;
+        let linked = Instant::now();
         // It may run on more cores, or fewer, than before it started again:
         // each is asked, or the peer as a whole if it has only one.
         let cores = moqt_location::cores_of(session.peer_setup()).unwrap_or(1);
@@ -5735,6 +5752,14 @@ async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
             let _ = session.goaway_received().await;
         };
         previous = Some(hold_cover(hub, &session, &mut cover, gone, previous.take()).await);
+        // One that takes every link and closes it at once, as it stops, is
+        // not linked to as fast as links come up.
+        if linked.elapsed() < ASK_AGAIN_MAX {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(ASK_AGAIN_MAX);
+        } else {
+            wait = ASK_AGAIN;
+        }
     }
 }
 
@@ -5757,14 +5782,18 @@ async fn hold_cover(
     let mut held = Held::new();
     let mut number = 0;
     let mut first: Option<HashSet<u64>> = None;
-    let mut again: Option<tokio::time::Instant> = None;
+    let mut again: Option<Instant> = None;
     let mut wait = ASK_AGAIN;
+    // Whether to go through all that is wanted: at first, when it changed,
+    // and when one is to be asked again; not at each answer.
+    let mut due = true;
     tokio::pin!(ends);
     loop {
-        let wanted = cover.borrow_and_update().clone();
-        held.retain(|asked, _| wanted.contains(asked));
-        if again.is_none_or(|at| at <= tokio::time::Instant::now()) {
+        if std::mem::take(&mut due) {
             again = None;
+            let wanted = cover.borrow_and_update().clone();
+            // Sorted, as `cover_of` makes it.
+            held.retain(|asked, _| wanted.binary_search(asked).is_ok());
             let mut asked = HashSet::new();
             for what in wanted.iter() {
                 if held.contains_key(what) {
@@ -5794,7 +5823,7 @@ async fn hold_cover(
                 if changed.is_err() {
                     return held;
                 }
-                again = None;
+                due = true;
                 wait = ASK_AGAIN;
             }
             Some((what, asked, standing)) = answered.recv() => {
@@ -5805,12 +5834,14 @@ async fn hold_cover(
                     wait = ASK_AGAIN;
                 } else if held.get(&what).is_some_and(|(number, _)| *number == asked) {
                     held.remove(&what);
-                    let at = tokio::time::Instant::now() + wait;
+                    let at = Instant::now() + wait;
                     again = Some(again.map_or(at, |again| again.min(at)));
                     wait = (wait * 2).min(ASK_AGAIN_MAX);
                 }
             }
-            () = tokio::time::sleep_until(again.unwrap_or_else(tokio::time::Instant::now)), if again.is_some() => {}
+            () = tokio::time::sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {
+                due = true;
+            }
         }
     }
 }
@@ -9776,8 +9807,9 @@ mod tests {
         assert!(!state.uplinks.contains_key(&new));
     }
 
-    /// One session over loopback QUIC: the relay's end, and the other.
-    async fn session_pair() -> (Session, Session) {
+    /// A server's endpoint on loopback, a client's, and how the client
+    /// connects.
+    fn endpoints() -> (quinn::Endpoint, quinn::Endpoint, quinn::ClientConfig) {
         let issuer = device_auth::pki::Issuer::new("test").expect("issuer");
         let leaf = issuer
             .server_role(device_auth::ServerRole::CoreRelay, "c1", "localhost")
@@ -9795,14 +9827,66 @@ mod tests {
         .expect("server");
         let mut roots = quinn::rustls::RootCertStore::empty();
         roots.add(issuer.certificate()).expect("root");
-        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
-        client.set_default_client_config(
-            moqt_quic::client_config(
-                roots,
-                moqt_quic::transport(8, 8, idle, None).expect("transport"),
-            )
-            .expect("client config"),
-        );
+        let client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        let config = moqt_quic::client_config(
+            roots,
+            moqt_quic::transport(8, 8, idle, None).expect("transport"),
+        )
+        .expect("client config");
+        (server, client, config)
+    }
+
+    /// A peer is linked to from wherever it is first needed, as from a
+    /// request of a relay below, and those share one turn on the thread. Its
+    /// session has a place of its own: the calls to the peer waited behind
+    /// all those requests.
+    #[tokio::test]
+    async fn a_peer_is_served_apart_from_the_request_that_linked_to_it() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (server, client, config) = endpoints();
+                let address = server.local_addr().expect("address");
+                let relay = Relay::with_locations(Limits::default(), "c1");
+                let roots = quinn::rustls::RootCertStore::empty();
+                relay.set_locator(Locator {
+                    lookups: moqt_location::lookup::LookupClient::new(
+                        client.clone(),
+                        moqt_location::lookup::client_config(roots).expect("lookups"),
+                        vec![address],
+                        "localhost",
+                    ),
+                    own: None,
+                    endpoint: client,
+                    config,
+                    server_name: "localhost".to_string(),
+                });
+                let addresses = Addresses {
+                    internal: vec![address],
+                    public: Vec::new(),
+                };
+                relay.hub.reached_at("c2", Arc::new(addresses));
+                let accepting = spawn_local(async move {
+                    let connection = server.accept().await.expect("incoming").await;
+                    Session::start(connection.expect("accepted"), Role::Server, vec![]).await
+                });
+                let locator = relay.hub.locator.borrow().clone().expect("just set");
+                let requests = tokio::task::LocalSet::new();
+                let linking = relay.hub.peer(&locator, "c2", None, None);
+                assert!(requests.run_until(linking).await.is_some());
+                drop(requests);
+                let peer = accepting.await.expect("runs").expect("setup");
+                let asking =
+                    peer.subscribe(Namespace::new(["xx"]), b"t".to_vec(), Parameters::default());
+                let answer = tokio::time::timeout(Duration::from_secs(5), asking).await;
+                assert!(matches!(answer, Ok(Err(Error::Refused(_)))));
+            })
+            .await;
+    }
+
+    /// One session over loopback QUIC: the relay's end, and the other.
+    async fn session_pair() -> (Session, Session) {
+        let (server, mut client, config) = endpoints();
+        client.set_default_client_config(config);
         let address = server.local_addr().expect("address");
         let accepting = spawn_local(async move {
             let connection = server
