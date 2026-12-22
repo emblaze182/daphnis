@@ -163,14 +163,6 @@ impl Shared {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn expect_fetch(&self, request_id: u64, data: oneshot::Sender<fetch::FetchData>) {
-        self.fetches().insert(request_id, data);
-    }
-
-    fn forget_fetch(&self, request_id: u64) {
-        self.fetches().remove(&request_id);
-    }
-
     /// Ends the session because the peer broke a rule.
     fn close(&self, close: Close) -> Error {
         self.connection

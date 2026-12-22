@@ -359,6 +359,108 @@ async fn fetches_beyond_the_limit_wait_their_turn() {
     .await;
 }
 
+/// A publisher of `maps/a` that answers a FETCH with one object and then
+/// says nothing more. Tells when its answer is cancelled.
+async fn silent_server(relay: &Fixture) -> tokio::sync::oneshot::Receiver<()> {
+    let session = relay.client().await;
+    let announcement = session
+        .publish_namespace(Namespace::new(["maps", "a"]), Parameters::default())
+        .await
+        .unwrap();
+    let (cancelled, told) = tokio::sync::oneshot::channel();
+    spawn_local(async move {
+        let _announcement = announcement;
+        let incoming = session.accept_request().await.unwrap();
+        let request = incoming.request().await.unwrap().unwrap();
+        let mut writer = request.accept_fetch(None, vec![]).await.unwrap();
+        let payload = chunk(0);
+        let object = FetchItem::Object(FetchObject {
+            group: 0,
+            subgroup: Some(0),
+            object: 0,
+            priority: 128,
+            properties: None,
+            payload: &payload,
+        });
+        writer.write(&object).await.unwrap();
+        writer.cancelled().await;
+        let _ = cancelled.send(());
+    });
+    told
+}
+
+/// A FETCH of what the silent server publishes, its one object read.
+async fn fetch_from_silent(device: &Session) -> moqt_quic::Fetch {
+    let maps = Namespace::new(["maps", "a"]);
+    let asked = device.fetch(maps, b"m".to_vec(), Parameters::default());
+    let mut fetch = within(asked).await.unwrap();
+    assert!(within(fetch.next()).await.unwrap().is_some());
+    fetch
+}
+
+/// One turn in all, held by a FETCH whose source fell silent: another
+/// device's FETCH from the cache does not wait for that source.
+#[tokio::test]
+async fn a_silent_source_keeps_no_turn() {
+    run(async {
+        let limits = Limits {
+            fetch_streams: 1,
+            ..Limits::default()
+        };
+        let relay = Fixture::start(limits);
+        cache_firmware(&relay.relay);
+        let _server = firmware_server(&relay, false).await;
+        let (waits, other) = (relay.client().await, relay.client().await);
+        assert_eq!(fetch_image(&other, 0).await, CHUNKS);
+        let cancelled = silent_server(&relay).await;
+        let given_back = relay.relay.stats().fetch_turns_given_back;
+        let fetch = fetch_from_silent(&waits).await;
+        assert_eq!(within(fetch_image(&other, 0)).await, CHUNKS);
+        assert!(relay.relay.stats().fetch_turns_given_back > given_back);
+        // The device that waits gives up: so does the relay at the source.
+        drop(fetch);
+        within(cancelled).await.unwrap();
+    })
+    .await;
+}
+
+/// The same while a cache fills: those that wait for the fill keep no
+/// turn from a FETCH that needs nothing of it.
+#[tokio::test]
+async fn waiting_for_a_slow_fill_keeps_no_turn() {
+    run(async {
+        let limits = Limits {
+            fetch_streams: 1,
+            ..Limits::default()
+        };
+        let relay = Fixture::start(limits);
+        relay.relay.set_cache(vec![
+            Pattern::of("fw/**").unwrap(),
+            Pattern::of("maps/**").unwrap(),
+        ]);
+        let _server = firmware_server(&relay, false).await;
+        let (waits, other) = (relay.client().await, relay.client().await);
+        assert_eq!(fetch_image(&other, 0).await, CHUNKS);
+        let _silent = silent_server(&relay).await;
+        let filling = spawn_local(async move {
+            let maps = Namespace::new(["maps", "a"]);
+            let _ = waits
+                .fetch(maps, b"m".to_vec(), Parameters::default())
+                .await;
+        });
+        within(async {
+            while relay.relay.stats().fetch_fills < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert_eq!(within(fetch_image(&other, 0)).await, CHUNKS);
+        assert!(!filling.is_finished());
+        filling.abort();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_fetch_nobody_publishes_is_refused() {
     run(async {

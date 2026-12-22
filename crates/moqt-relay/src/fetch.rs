@@ -10,10 +10,12 @@
 //! wait for that fill and are all served from it. Everything else is
 //! forwarded and nothing is kept. At most `Limits::fetch_streams` FETCHes
 //! are served at once; others wait their turn, so firmware does not crowd
-//! out calls on the relay's one core. A turn is held only while a FETCH
-//! writes: one whose write waits on the device gives it back, so
+//! out calls on the relay's one core. A turn is held while a FETCH is
+//! worked on: one whose write waits on the device gives it back, so
 //! devices that read slowly or stop do not keep others waiting, and one
-//! that takes nothing for `Limits::fetch_patience` is reset.
+//! that takes nothing for `Limits::fetch_patience` is reset. One whose
+//! source is silent for [`SOURCE_SILENT`] gives it back too, until there
+//! is something to write.
 
 use crate::rules::Pattern;
 use crate::{add, going_away, not_understood, Guard, Hub, Relay, TrackName};
@@ -26,6 +28,7 @@ use moqt::{
 use moqt_quic::{refusal, Error, FetchWriter, Request, Session};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +38,15 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 /// it are forwarded instead.
 const FILL_MAX: Duration = Duration::from_secs(60);
 
-/// A FETCH's turn among those served at once: held while it
-/// writes, given back while the device takes nothing. Without a turn it
+/// How long a FETCH's source may be silent before the FETCH gives back its
+/// turn. Longer than an answer takes from another region, so the relay does
+/// not ask for more at once than `Limits::fetch_streams` while the sources
+/// answer.
+const SOURCE_SILENT: Duration = Duration::from_secs(1);
+
+/// A FETCH's turn among those served at once: held while it is worked
+/// on, given back while the device takes nothing or the source is silent.
+/// Without a turn it
 /// writes nothing more: one byte tells it when the device takes data
 /// again, and it waits for a turn before it goes on. So no more than the
 /// FETCHes with turns are sending at once, however many devices are slow
@@ -75,6 +85,21 @@ impl Turn {
             }
             Err(_) => false,
         }
+    }
+}
+
+impl Turn {
+    /// Waits for what the source sends next, without the turn once it has
+    /// been silent for [`SOURCE_SILENT`].
+    async fn wait<T>(&mut self, hub: &Hub, coming: impl Future<Output = T>) -> T {
+        let mut coming = std::pin::pin!(coming);
+        if let Ok(came) = tokio::time::timeout(SOURCE_SILENT, &mut coming).await {
+            return came;
+        }
+        if self.held.take().is_some() {
+            add(&hub.fetch_turns_given_back, 1);
+        }
+        coming.await
     }
 }
 
@@ -139,6 +164,10 @@ impl Cached {
     }
 }
 
+/// What a track counts for in the cache beside its objects, about: its name
+/// and its record. One that brought no object would stay for good otherwise.
+const TRACK_BYTES: usize = 512;
+
 /// The tracks kept for FETCH, bounded by size: the least recently used
 /// track goes first.
 #[derive(Default)]
@@ -166,7 +195,7 @@ impl Cache {
     /// Drops the least recently used tracks, other than `keep` and those
     /// being filled, until the cache fits.
     fn evict(&mut self, max: usize, keep: &TrackName) {
-        while self.bytes > max {
+        while self.bytes + self.tracks.len() * TRACK_BYTES > max {
             let oldest = self
                 .tracks
                 .iter()
@@ -348,7 +377,7 @@ async fn forward(
     };
     add(&hub.fetches_forwarded, 1);
     let asked = tokio::select! {
-        asked = source.fetch(track.0.clone(), track.1.clone(), asking(range)) => asked,
+        asked = turn.wait(hub, source.fetch(track.0.clone(), track.1.clone(), asking(range))) => asked,
         _ = request.cancelled() => return,
     };
     let mut upstream = match asked {
@@ -375,7 +404,12 @@ async fn forward(
     };
     writer.set_patience(hub.limits.fetch_patience);
     loop {
-        match upstream.next().await {
+        let next = tokio::select! {
+            next = turn.wait(hub, upstream.next()) => next,
+            // Dropping `upstream` cancels it there too.
+            () = writer.cancelled() => return,
+        };
+        match next {
             Ok(Some(item)) => {
                 if !turn.write(hub, &mut writer, &item).await {
                     return;
@@ -397,11 +431,17 @@ async fn cached(
     mut request: Request,
     track: TrackName,
     range: Range,
-    turn: Turn,
+    mut turn: Turn,
 ) {
     let mut filled_once = false;
+    let max = usize::try_from(hub.limits.cache_bytes).unwrap_or(usize::MAX);
     loop {
-        let cached = hub.cache.borrow_mut().track(&track);
+        let cached = {
+            let mut cache = hub.cache.borrow_mut();
+            let cached = cache.track(&track);
+            cache.evict(max, &track);
+            cached
+        };
         let (covered, filling, too_big) = {
             let cached = cached.borrow();
             let covered = cached.covers(range);
@@ -430,7 +470,7 @@ async fn cached(
             }
         };
         tokio::select! {
-            _ = done.wait_for(|done| *done) => {}
+            _ = turn.wait(&hub, done.wait_for(|done| *done)) => {}
             _ = request.cancelled() => return,
         }
         filled_once = true;
@@ -623,4 +663,25 @@ async fn serve(
         }
     }
     writer.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tracks asked for once that brought nothing are forgotten like any
+    /// other, the least recently used first: each was kept for good, as it
+    /// counted for nothing.
+    #[test]
+    fn tracks_that_brought_nothing_are_forgotten_too() {
+        let mut cache = Cache::default();
+        let max = 100_000;
+        let name = |n: u32| (Namespace::new(["images"]), n.to_be_bytes().to_vec());
+        for n in 0..10_000 {
+            cache.track(&name(n));
+            cache.evict(max, &name(n));
+        }
+        assert!(cache.tracks.len() < 1_000, "{} kept", cache.tracks.len());
+        assert!(cache.tracks.contains_key(&name(9_999)));
+    }
 }

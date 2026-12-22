@@ -1,7 +1,7 @@
 //! Requests: one bidirectional stream each (6.4.2), as requester and as
 //! responder.
 
-use crate::fetch::{self, Data, Fetch, FetchWriter};
+use crate::fetch::{self, Data, Expected, Fetch, FetchWriter};
 use crate::{code, Error, Shared, READ_CHUNK, STREAM_TIMEOUT};
 use moqt::session::{Admission, Close, MessageBuffer, RequestKind, Role, NOT_ON_THIS_REQUEST};
 use moqt::{
@@ -570,12 +570,15 @@ pub(crate) async fn fetch(
         _ => Location::default(),
     };
     let (data_tx, data_rx) = oneshot::channel();
-    let mut asked = None;
+    let mut expected = None;
     let answered = request(shared, |request_id| {
         // Known before the request goes out, as its objects may come
         // before its answer.
-        shared.expect_fetch(request_id, data_tx);
-        asked = Some(request_id);
+        shared.fetches().insert(request_id, data_tx);
+        expected = Some(Expected {
+            shared: shared.clone(),
+            request_id,
+        });
         Message::Fetch {
             request_id,
             namespace,
@@ -584,14 +587,8 @@ pub(crate) async fn fetch(
         }
     })
     .await;
-    let request_id = asked.unwrap_or_default();
-    let (response, stream) = match answered {
-        Ok(answered) => answered,
-        Err(error) => {
-            shared.forget_fetch(request_id);
-            return Err(error);
-        }
-    };
+    let (response, stream) = answered?;
+    let expected = expected.expect("made with the request");
     let Message::RequestOk {
         parameters,
         properties,
@@ -601,7 +598,6 @@ pub(crate) async fn fetch(
     };
     // Nothing that far: it had to refuse (3.2).
     if parameters.largest_object.is_some_and(|last| last < start) {
-        shared.forget_fetch(request_id);
         return Err(shared.close(Close::new(
             session_error::PROTOCOL_VIOLATION,
             "FETCH_OK for a range past the largest object",
@@ -610,9 +606,9 @@ pub(crate) async fn fetch(
     Ok(Fetch {
         largest: parameters.largest_object,
         properties,
-        request_id,
         descending,
         shared: shared.clone(),
+        _expected: expected,
         stream,
         data: Data::Waiting(data_rx),
     })
@@ -1079,5 +1075,20 @@ mod tests {
         let (next, ()) = tokio::join!(next, closing);
         let result = next.expect("the fetch ends when its session does");
         assert!(matches!(result, Err(Error::Closed(_))), "{result:?}");
+    }
+
+    /// A FETCH given up before its answer leaves nothing behind for the
+    /// rest of the session.
+    #[tokio::test]
+    async fn a_fetch_given_up_before_its_answer_is_forgotten() {
+        let (client, server, _endpoints) = pair().await;
+        let namespace = Namespace::new(["fw", "model-a"]);
+        let asking = client.fetch(namespace, b"2.4.1".to_vec(), Parameters::default());
+        // The publisher has it and does not answer.
+        let _asked = tokio::select! {
+            _ = asking => panic!("answered"),
+            incoming = server.accept_request() => incoming.unwrap(),
+        };
+        assert_eq!(client.shared().fetches().len(), 0);
     }
 }

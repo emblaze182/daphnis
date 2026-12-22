@@ -97,7 +97,7 @@ lines.
 | `fetch_fills` | Fills of the cache from upstream |
 | `fetch_cache_bytes` | Bytes the cache holds now |
 | `fetches_too_slow` | FETCHes reset because the device took nothing for 30 s |
-| `fetch_turns_given_back` | Turns given back while a device took nothing |
+| `fetch_turns_given_back` | Turns given back while a device took nothing, or the source brought nothing |
 
 **A link up** (`LinkStatus`, one line each):
 

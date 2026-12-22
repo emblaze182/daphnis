@@ -30,9 +30,9 @@ pub struct Fetch {
     /// answer ends there, and not at the end asked for (3.2).
     pub largest: Option<Location>,
     pub properties: Vec<KeyValue>,
-    pub(crate) request_id: u64,
     pub(crate) descending: bool,
     pub(crate) shared: Arc<Shared>,
+    pub(crate) _expected: Expected,
     pub(crate) stream: Stream,
     pub(crate) data: Data,
 }
@@ -138,9 +138,21 @@ impl Fetch {
     }
 }
 
+/// A FETCH of ours whose data stream may come: known to the session until
+/// this is dropped, also when the FETCH is given up before its answer.
+pub(crate) struct Expected {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) request_id: u64,
+}
+
+impl Drop for Expected {
+    fn drop(&mut self) {
+        self.shared.fetches().remove(&self.request_id);
+    }
+}
+
 impl Drop for Fetch {
     fn drop(&mut self) {
-        self.shared.forget_fetch(self.request_id);
         if let Data::Open { recv, .. } = &mut self.data {
             let _ = recv.stop(code(u64::from(reset::CANCELLED)));
         }
@@ -249,6 +261,12 @@ impl FetchWriter {
             Ok(Err(error)) => Err(write_error(error)),
             Err(_) => Err(self.stalled()),
         }
+    }
+
+    /// Waits until the requester no longer wants the rest, or the session
+    /// is over: for while there is nothing to write.
+    pub async fn cancelled(&self) {
+        let _ = self.send.stopped().await;
     }
 
     /// Gives the requester up: the stream is reset with TOO_FAR_BEHIND.

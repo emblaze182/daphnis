@@ -955,7 +955,7 @@ pub struct Stats {
     /// served from the cache; fills of the cache from upstream; bytes the
     /// cache holds now; FETCHes reset because the device took nothing for
     /// `Limits::fetch_patience`, and turns given back while a device took
-    /// nothing.
+    /// nothing or the source brought nothing.
     pub fetches: u64,
     pub fetches_forwarded: u64,
     pub fetch_cache_hits: u64,
