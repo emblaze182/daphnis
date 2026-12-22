@@ -197,6 +197,65 @@ async fn connections_that_name_no_core_spread_over_the_cores() {
     assert!(seen.iter().all(|&count| count > 0), "{seen:?}");
 }
 
+/// Sends one datagram to each core at `address`, and checks that each core
+/// hears its own and nothing else.
+#[cfg(target_os = "linux")]
+fn each_core_hears_its_own(sockets: &[UdpSocket], address: SocketAddr) {
+    let peer = UdpSocket::bind(SocketAddr::new(address.ip(), 0)).unwrap();
+    for core in 0..sockets.len() as u8 {
+        // As a short header packet, its connection ID from byte 1.
+        peer.send_to(&[0x40, core, 0, 0, 0, 0, 0, 0], address)
+            .unwrap();
+    }
+    let mut packet = [0u8; 64];
+    for (core, socket) in sockets.iter().enumerate() {
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let heard = socket.recv_from(&mut packet);
+        assert!(heard.is_ok(), "core {core} at {address}: {heard:?}");
+        assert_eq!(usize::from(packet[1]), core, "at {address}");
+        socket.set_nonblocking(true).unwrap();
+        let more = socket.recv_from(&mut packet);
+        assert!(more.is_err(), "core {core} at {address} heard more");
+    }
+}
+
+/// Listening on every address, the cores hear IPv4 and IPv6, as one core's
+/// socket does.
+#[cfg(target_os = "linux")]
+#[test]
+fn cores_on_every_address_hear_ipv4_and_ipv6() {
+    for cores in [1, 2, CORES] {
+        let sockets = shared_port::bind("[::]:0".parse().unwrap(), cores).unwrap();
+        let port = sockets[0].local_addr().unwrap().port();
+        each_core_hears_its_own(&sockets, (std::net::Ipv6Addr::LOCALHOST, port).into());
+        each_core_hears_its_own(&sockets, (std::net::Ipv4Addr::LOCALHOST, port).into());
+    }
+}
+
+/// A server on a port in use is refused, with one core or several on either
+/// side: the kernel would share the port among the cores of both, and
+/// packets would reach cores that do not know them. The first server goes
+/// on hearing all of its own, and the port is free once it has gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_port_in_use_is_refused_to_a_second_server() {
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    for (first, second) in [(CORES, CORES), (2, 1), (1, 2)] {
+        let sockets = shared_port::bind(SocketAddr::new(ip, 0), first).unwrap();
+        let address = sockets[0].local_addr().unwrap();
+        let refused = shared_port::bind(address, second);
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::AddrInUse),
+            "{second} cores beside {first}"
+        );
+        each_core_hears_its_own(&sockets, address);
+        drop(sockets);
+        each_core_hears_its_own(&shared_port::bind(address, second).unwrap(), address);
+    }
+}
+
 /// Whether the kernel's UDP GRO is on for `socket`.
 #[cfg(target_os = "linux")]
 fn gro(socket: &UdpSocket) -> bool {

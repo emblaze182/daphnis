@@ -206,7 +206,8 @@ impl quinn::Runtime for Runtime {
 /// One UDP socket per core, all on `address` (a port of 0 takes a free
 /// one, then shared), in core order, with the kernel program that delivers
 /// packets by core. Socket `i` is core `i`'s; give it [`CoreCids`] for
-/// core `i` of `cores`.
+/// core `i` of `cores`. A port another server is on is refused, as it is
+/// to a single socket.
 #[cfg(target_os = "linux")]
 pub fn bind(address: SocketAddr, cores: usize) -> std::io::Result<Vec<UdpSocket>> {
     use socket2::{Domain, Socket, Type};
@@ -216,16 +217,27 @@ pub fn bind(address: SocketAddr, cores: usize) -> std::io::Result<Vec<UdpSocket>
     }
     let mut address = address;
     let mut sockets = Vec::with_capacity(cores);
-    for _ in 0..cores {
+    for core in 0..cores {
         let socket = Socket::new(Domain::for_address(address), Type::DGRAM, None)?;
-        if address.is_ipv6() {
-            socket.set_only_v6(true)?;
+        // The first socket shares the port only once it has it: one that
+        // shares from the start would join another server's sockets there
+        // (the kernel lets one user's programs do that), and packets would
+        // reach cores that do not know them.
+        if core > 0 {
+            socket.set_reuse_port(true)?;
         }
-        socket.set_reuse_port(true)?;
         socket.bind(&address.into())?;
+        if core == 0 {
+            socket.set_reuse_port(true)?;
+        }
         let socket: UdpSocket = socket.into();
         address = socket.local_addr()?;
         sockets.push(socket);
+    }
+    // One socket has nothing to choose from, and the kernel takes the
+    // program only for sockets that share.
+    if cores == 1 {
+        return Ok(sockets);
     }
     let program = program(cores as u32);
     let filter = libc::sock_fprog {
