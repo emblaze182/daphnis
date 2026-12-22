@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 /// How the report is made.
@@ -214,7 +214,7 @@ pub fn log_given(dir: &Path, kind: &str, name: &str, place: &str, ends: i64) {
         "{} {kind} {name} from {place}, valid until {ends}\n",
         time::OffsetDateTime::now_utc().unix_timestamp()
     );
-    append(&dir.join("enrolled.log"), &line);
+    let _ = append(&dir.join("enrolled.log"), &line);
 }
 
 /// Raises an alert: on the console, and in `alerts.log` for `status`.
@@ -224,15 +224,24 @@ pub fn alert(dir: &Path, text: &str) {
         "{} {text}\n",
         time::OffsetDateTime::now_utc().unix_timestamp()
     );
-    append(&dir.join("alerts.log"), &line);
+    let _ = append(&dir.join("alerts.log"), &line);
 }
 
-fn append(path: &Path, line: &str) {
-    let _ = fs::OpenOptions::new()
+/// Adds `line` at the end of a file, as a line of its own also where the
+/// last one has no end: written so by hand, or cut off by a full disk.
+fn append(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+        .open(path)?;
+    let mut last = [b'\n'];
+    // There is no last byte to go to in an empty file.
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)?;
+    }
+    let before = if last == [b'\n'] { "" } else { "\n" };
+    file.write_all(format!("{before}{line}").as_bytes())
 }
 
 /// A file's text; none for one that is not there, and an error for one
@@ -330,12 +339,7 @@ pub fn block(dir: &Path, name: &str, reason: &str) -> Result<bool, String> {
     let reason = reason.replace(['\n', '\r'], " ");
     let line = format!("{name}  # {} {reason}\n", utc(now));
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    append(&path, &line).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(true)
 }
 

@@ -311,6 +311,30 @@ async fn only_birth_certificates_from_our_factory_come_in() {
 }
 
 #[test]
+fn an_authority_that_lost_a_file_is_not_replaced_by_a_new_one() {
+    let dir = temp_dir("lost-file");
+    let load = || Authority::load_or_make(&dir.0, "issuer", "test issuer", 20);
+    let made = load().unwrap().der().to_vec();
+    for (lost, kept) in [
+        ("issuer.der", "issuer.key.pem"),
+        ("issuer.key.pem", "issuer.der"),
+    ] {
+        let [lost, kept] = [lost, kept].map(|file| dir.0.join(file));
+        let bytes = [&lost, &kept].map(|path| std::fs::read(path).unwrap());
+        std::fs::remove_file(&lost).unwrap();
+        let refused = load().err().expect("a new authority was made").to_string();
+        assert!(
+            refused.starts_with(&format!("{} is missing", lost.display())),
+            "{refused}"
+        );
+        assert!(!lost.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes[1]);
+        std::fs::write(&lost, &bytes[0]).unwrap();
+        assert_eq!(load().unwrap().der(), made);
+    }
+}
+
+#[test]
 fn a_birth_certificate_must_name_a_serial() {
     let dir = temp_dir("serial");
     // A factory CA made here, as ours would never sign such a name: a

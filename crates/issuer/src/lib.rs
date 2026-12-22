@@ -66,12 +66,31 @@ pub struct Authority {
 
 impl Authority {
     /// Loads the authority from `<dir>/<stem>.der` and `<dir>/<stem>.key.pem`,
-    /// or makes it there with `name` and a lifetime of `years`. The key file
-    /// is written readable by its owner only.
+    /// or makes it there with `name` and a lifetime of `years` if neither
+    /// file is there. One without the other is an error: a new authority
+    /// would replace a key or a certificate that everything given out hangs
+    /// on. The key file is written readable by its owner only.
     pub fn load_or_make(dir: &Path, stem: &str, name: &str, years: i64) -> std::io::Result<Self> {
         let der_path = dir.join(format!("{stem}.der"));
         let key_path = dir.join(format!("{stem}.key.pem"));
-        if der_path.exists() && key_path.exists() {
+        let there = der_path.try_exists()?;
+        if there != key_path.try_exists()? {
+            let (missing, kept) = if there {
+                (&key_path, &der_path)
+            } else {
+                (&der_path, &key_path)
+            };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{} is missing, though {} is there: put it back from the backup, \
+                     or move the other away as well for a new authority",
+                    missing.display(),
+                    kept.display()
+                ),
+            ));
+        }
+        if there {
             let key = KeyPair::from_pem(&fs::read_to_string(&key_path)?).map_err(invalid)?;
             let der = fs::read(&der_path)?;
             let params = CertificateParams::from_ca_cert_der(&CertificateDer::from(der.clone()))

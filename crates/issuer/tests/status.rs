@@ -217,6 +217,25 @@ fn the_program_exits_with_2_when_something_needs_a_look() {
 }
 
 #[test]
+fn a_line_without_an_end_keeps_what_comes_after_it() {
+    // A list written by hand without a last line end, and a log line cut
+    // off by a full disk: the next name and the next certificate count.
+    let dir = dir("no-line-end");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    write(&dir.0, "blocked.txt", "a1");
+    let log = given(now, "birth", "xx/acme/a1", "192.0.2.1", now + 30 * DAY)
+        + &given(now, "birth", "xx/acme/a2", "192.0.2.2", now + 30 * DAY)
+        + "17956";
+    write(&dir.0, "enrolled.log", &log);
+    assert_eq!(issuer::status::block(&dir.0, "a2", "lost"), Ok(true));
+    issuer::status::log_given(&dir.0, "birth", "xx/acme/a3", "192.0.2.3", now + 30 * DAY);
+    let report = report(&dir.0, now, &settings()).unwrap();
+    assert_eq!(state_of(&report, "xx/acme/a1"), State::Blocked);
+    assert_eq!(state_of(&report, "xx/acme/a2"), State::Blocked);
+    assert_eq!(state_of(&report, "xx/acme/a3"), State::Fine);
+}
+
+#[test]
 fn a_blocked_name_is_written_down_once_and_renewed_no_more() {
     let dir = dir("block");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
