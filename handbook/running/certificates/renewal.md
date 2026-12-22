@@ -50,8 +50,10 @@ issuer serve ... \
 
 The issuer connects to each core relay as `NAME.core-relay.NETWORK`,
 showing a certificate it gives itself, `door.enroll.NETWORK`. It
-connects again a second after a session ends. A relay with several
-cores tells the issuer how many it has, and the issuer watches each core.
+connects again a second after a session ends, and ever more rarely, up to
+once a minute, where the relay ends each one at once. A relay with several
+cores tells the issuer at each connection how many it has, and the issuer
+watches each core.
 
 ## What a renewal gives
 

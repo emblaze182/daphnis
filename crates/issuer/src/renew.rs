@@ -11,13 +11,13 @@ use crate::Enrollment;
 use moqt::{publish_done, request_error, Message, Namespace, ObjectContent, Parameters};
 pub use moqt_location::renewal::{renew_over, ANSWER, RELAY_NAMESPACE, REQUEST};
 use moqt_location::renewal::{send_one, WAIT};
-use moqt_quic::{refusal, Session};
+use moqt_quic::{refusal, unreached, Session};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::spawn_local;
 
 /// The name a namespace stands for: its fields joined by `/`, as a
@@ -186,97 +186,134 @@ async fn answer(
     }
 }
 
-/// Serves renewal at one core relay for as long as the program runs,
-/// connecting again after a second when the session ends. A relay that
-/// says it runs a relay per core is watched on every core, over a
-/// connection to each that names it.
+/// How long one try to reach a relay may take, handshake and SETUP: with
+/// quinn's first resend after about 1 s, room for one lost Initial and a
+/// few round trips. A relay that is away gives no refusal, only silence.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The wait before a core is connected to again after a watch that stood,
+/// or after no answer. Doubled each time the relay answers and no watch
+/// stands, up to the longest.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+/// A watch that lasted this long stood.
+const STOOD: Duration = Duration::from_secs(10);
+
+/// A core relay the issuer service watches, shared by the tasks that watch
+/// its cores.
+struct Watched {
+    enrollment: Arc<Enrollment>,
+    /// The issuer service's own name.
+    name: String,
+    relay: String,
+    address: SocketAddr,
+    prefixes: Vec<Namespace>,
+    /// The cores that have a task.
+    cores: RefCell<HashSet<usize>>,
+}
+
+/// Serves renewal at one core relay for as long as the program runs, on
+/// every core it says it runs, each over a connection of its own that names
+/// the core. It may be back on more cores, or fewer: each connection says
+/// anew how many there are.
 pub async fn watch_relay(
     enrollment: Arc<Enrollment>,
     name: String,
     relay: String,
     address: SocketAddr,
-    watch: Vec<moqt::Namespace>,
+    watch: Vec<Namespace>,
 ) {
-    watch_core(enrollment, name, relay, address, watch, None).await;
+    let relay = Watched {
+        enrollment,
+        name,
+        relay,
+        address,
+        prefixes: watch,
+        cores: RefCell::new(HashSet::from([0])),
+    };
+    // Every relay has a core 0, and one that runs a single relay does not
+    // look at the number.
+    watch_core(Rc::new(relay), 0).await;
 }
 
-/// [`watch_relay`] on core `core` of the relay, or on whatever core the
-/// kernel there gives when `None`.
-async fn watch_core(
-    enrollment: Arc<Enrollment>,
-    name: String,
-    relay: String,
-    address: SocketAddr,
-    watch: Vec<moqt::Namespace>,
-    core: Option<usize>,
-) {
-    let server_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, &relay);
-    let at = match core {
-        Some(core) => format!("{server_name} core {core}"),
-        None => server_name.clone(),
-    };
+/// Watches core `core` of a relay, until the relay says it has no such core.
+async fn watch_core(relay: Rc<Watched>, core: usize) {
+    let server_name = device_auth::server_name(device_auth::ServerRole::CoreRelay, &relay.relay);
+    let at = format!("{server_name} core {core}");
+    let mut pause = FIRST_PAUSE;
     loop {
-        let session = async {
-            let (certificate, key) = enrollment
-                .issuer()
-                .server_certificate(device_auth::ServerRole::Enroll, &name, &[], 1)
-                .map_err(|error| error.to_string())?;
-            let mut roots = quinn::rustls::RootCertStore::empty();
-            roots
-                .add(quinn::rustls::pki_types::CertificateDer::from(
-                    enrollment.issuer().der().to_vec(),
-                ))
-                .map_err(|error| error.to_string())?;
-            let limits =
-                moqt_quic::transport(8, 8, Duration::from_secs(30), Some(Duration::from_secs(5)))
-                    .map_err(|error| error.to_string())?;
-            let mut config = moqt_quic::server_client_config(roots, limits, certificate, key)
-                .map_err(|error| error.to_string())?;
-            if let Some(core) = core {
-                moqt_quic::shared_port::to_core(&mut config, core);
-            }
-            let any: SocketAddr = match address {
-                SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
-                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-            };
-            let endpoint = quinn::Endpoint::client(any).map_err(|error| error.to_string())?;
-            let connection = endpoint
-                .connect_with(config, address, &server_name)
-                .map_err(|error| error.to_string())?
-                .await
-                .map_err(|error| error.to_string())?;
-            let options = vec![moqt_quic::implementation_option()];
-            moqt_quic::Session::start(connection, moqt::session::Role::Client, options)
-                .await
-                .map_err(|error| error.to_string())
-        };
-        match session.await {
-            Ok(session) => {
+        let connecting = connect(&relay, &server_name, core);
+        let stood = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Ok(Ok(session)) => {
+                unreached::connected(&at, relay.address);
                 let cores = moqt_location::cores_of(session.peer_setup()).unwrap_or(1);
-                if core.is_none() && cores > 1 {
-                    // Every core, each on a connection of its own.
-                    session.close(moqt::session_error::NO_ERROR, "watching every core");
-                    let cores = usize::try_from(cores.min(255)).unwrap_or(255);
-                    moqt_quic::esay!("{server_name} runs {cores} cores: watching each");
-                    for core in 0..cores {
-                        spawn_local(watch_core(
-                            enrollment.clone(),
-                            name.clone(),
-                            relay.clone(),
-                            address,
-                            watch.clone(),
-                            Some(core),
-                        ));
-                    }
+                let cores = usize::try_from(cores.clamp(1, 255)).unwrap_or(255);
+                if core >= cores {
+                    // The kernel there gave another core, which has a watch
+                    // of its own.
+                    session.close(moqt::session_error::NO_ERROR, "no such core");
+                    relay.cores.borrow_mut().remove(&core);
                     return;
                 }
+                for other in 0..cores {
+                    if relay.cores.borrow_mut().insert(other) {
+                        spawn_local(watch_core(relay.clone(), other));
+                    }
+                }
                 moqt_quic::esay!("watching for renewals at {at}");
+                let since = Instant::now();
+                let (prefixes, enrollment) = (relay.prefixes.clone(), relay.enrollment.clone());
                 let ended =
-                    serve_renewals(session, watch.clone(), enrollment.clone(), relay.clone()).await;
+                    serve_renewals(session, prefixes, enrollment, relay.relay.clone()).await;
                 moqt_quic::esay!("renewals at {at} ended: {ended:?}");
+                since.elapsed() >= STOOD
             }
-            Err(why) => moqt_quic::esay!("cannot reach {at} at {address}: {why}"),
+            Ok(Err(why)) => {
+                unreached::say(&at, relay.address, &why);
+                false
+            }
+            Err(_) => {
+                unreached::say(&at, relay.address, "not reached: no answer in time");
+                true
+            }
+        };
+        if stood {
+            pause = FIRST_PAUSE;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
+}
+
+/// A session with core `core` of a relay, showing a certificate the issuer
+/// gives itself.
+async fn connect(relay: &Watched, server_name: &str, core: usize) -> Result<Session, String> {
+    let issuer = relay.enrollment.issuer();
+    let (certificate, key) = issuer
+        .server_certificate(device_auth::ServerRole::Enroll, &relay.name, &[], 1)
+        .map_err(|error| error.to_string())?;
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    roots
+        .add(quinn::rustls::pki_types::CertificateDer::from(
+            issuer.der().to_vec(),
+        ))
+        .map_err(|error| error.to_string())?;
+    let limits = moqt_quic::transport(8, 8, Duration::from_secs(30), Some(Duration::from_secs(5)))
+        .map_err(|error| error.to_string())?;
+    let mut config = moqt_quic::server_client_config(roots, limits, certificate, key)
+        .map_err(|error| error.to_string())?;
+    moqt_quic::shared_port::to_core(&mut config, core);
+    let any: SocketAddr = match relay.address {
+        SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let endpoint = quinn::Endpoint::client(any).map_err(|error| error.to_string())?;
+    let connection = endpoint
+        .connect_with(config, relay.address, server_name)
+        .map_err(|error| error.to_string())?
+        .await
+        .map_err(|error| unreached::why(&error))?;
+    let options = vec![moqt_quic::implementation_option()];
+    Session::start(connection, moqt::session::Role::Client, options)
+        .await
+        .map_err(|error| error.to_string())
 }

@@ -3,7 +3,7 @@
 //! on `cert`, from the issuer service watching at the core relay. Over
 //! real QUIC on loopback, with every certificate checked.
 
-use issuer::{renew_over, serve_renewals, Authority, Enrollment, Rules};
+use issuer::{renew_over, serve_renewals, watch_relay, Authority, Enrollment, Rules};
 use moqt::session::Role;
 use moqt::{KeyValue, Namespace};
 use moqt_quic::{
@@ -528,4 +528,134 @@ fn a_server_renewal_proves_the_current_key_itself() {
     assert_eq!(name, relay_name);
     assert_eq!(key, new_key.public_key_raw());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The issuer service watching at the core relay `c1`, expected at
+/// `address`: that relay's configuration.
+fn watched_at(test: &str, address: SocketAddr) -> quinn::ServerConfig {
+    let (enrollment, _, _) = offline(test);
+    let (certificate, key) = enrollment
+        .issuer()
+        .server_certificate(device_auth::ServerRole::CoreRelay, "c1", &[], 7)
+        .unwrap();
+    let issuer = CertificateDer::from(enrollment.issuer().der().to_vec());
+    let limits = transport(64, 64, Duration::from_secs(10), None).unwrap();
+    spawn_local(watch_relay(
+        Arc::new(enrollment),
+        "e1".into(),
+        "c1".into(),
+        address,
+        vec![Namespace::new(["xx"])],
+    ));
+    device_server_config(vec![certificate], key, limits, issuer).unwrap()
+}
+
+/// An address on loopback where nobody is.
+fn free_address() -> SocketAddr {
+    let socket = std::net::UdpSocket::bind(loopback()).unwrap();
+    socket.local_addr().unwrap()
+}
+
+/// The next session at `endpoint`, as a relay takes it that says it runs
+/// `cores`, and the core it asks for.
+async fn next_watch(endpoint: &Endpoint, cores: u64) -> (u8, Session) {
+    loop {
+        let incoming = endpoint.accept().await.unwrap();
+        let core = incoming.orig_dst_cid()[0];
+        let options = vec![
+            implementation_option(),
+            KeyValue::Int(moqt_location::CORES_OPTION, cores),
+        ];
+        let Ok(connection) = incoming.await else {
+            continue;
+        };
+        if let Ok(session) = Session::start(connection, Role::Server, options).await {
+            return (core, session);
+        }
+    }
+}
+
+/// Waits until the relay, which says it runs `cores`, is watched once on
+/// each of them and nowhere else.
+async fn watched_on_each(endpoint: &Endpoint, cores: u8) -> Vec<(u8, Session)> {
+    let mut held: Vec<(u8, Session)> = Vec::new();
+    within(async {
+        loop {
+            let next = next_watch(endpoint, u64::from(cores));
+            if let Ok(watch) = tokio::time::timeout(Duration::from_millis(500), next).await {
+                held.push(watch);
+                continue;
+            }
+            // No other came for a while.
+            held.retain(|(_, session)| session.connection().close_reason().is_none());
+            held.sort_by_key(|(core, _)| *core);
+            if held.iter().map(|(core, _)| *core).eq(0..cores) {
+                return;
+            }
+        }
+    })
+    .await;
+    held
+}
+
+/// The relay starts again on `after` cores where it ran on `before`.
+async fn back_on_other_cores(test: &str, before: u8, after: u8) {
+    run(async {
+        let address = free_address();
+        let endpoint = Endpoint::server(watched_at(test, address), address).unwrap();
+        for cores in [before, after] {
+            for (_, session) in watched_on_each(&endpoint, cores).await {
+                session.close(moqt::session_error::NO_ERROR, "starting again");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relay_back_with_more_cores_is_watched_on_each() {
+    back_on_other_cores("more-cores", 2, 4).await;
+}
+
+#[tokio::test]
+async fn a_relay_back_with_fewer_cores_is_watched_once_on_each() {
+    back_on_other_cores("fewer-cores", 4, 2).await;
+}
+
+#[tokio::test]
+async fn a_relay_that_was_away_is_watched_soon_after_it_is_back() {
+    run(async {
+        let address = free_address();
+        let config = watched_at("away", address);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let endpoint = Endpoint::server(config, address).unwrap();
+        let back = std::time::Instant::now();
+        let _watch = within(next_watch(&endpoint, 1)).await;
+        assert!(
+            back.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            back.elapsed()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_relay_that_closes_each_watch_at_once_is_asked_ever_more_rarely() {
+    run(async {
+        let address = free_address();
+        let endpoint = Endpoint::server(watched_at("closes", address), address).unwrap();
+        let mut watches = 0;
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let (_, session) = next_watch(&endpoint, 1).await;
+                session.close(moqt::session_error::NO_ERROR, "not now");
+                watches += 1;
+            }
+        })
+        .await;
+        // At once, after 1 s and after 2 s more; the next 4 s later.
+        assert!((2..=3).contains(&watches), "{watches}");
+    })
+    .await;
 }
