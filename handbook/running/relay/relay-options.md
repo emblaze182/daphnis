@@ -130,8 +130,10 @@ moqt-relay ... --name c1 --cert c1.der --key c1.key --device-issuer issuer.der \
   that it does not exist. A device that reached the relay without a
   director keeps the list for its next search.
 - A director that says it leaves is dropped at once. One the relay heard
-  of that cannot be reached is tried again, after a wait that doubles up
-  to a minute, and forgotten after `--forget-director-after`.
+  of that cannot be reached is tried again, at each address the other
+  directors give for it, after a wait that doubles up to a minute, and
+  forgotten after `--forget-director-after`. One that is named again, or
+  still, is followed anew.
 
 ## Limits per session
 

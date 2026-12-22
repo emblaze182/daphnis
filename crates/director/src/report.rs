@@ -8,8 +8,11 @@
 //! director learns of the others from the relays. A director that says it
 //! leaves is dropped at once: one heard of is forgotten, one given is tried
 //! again only after the longest wait. A director heard of that cannot be
-//! reached is tried again with a wait that doubles, and forgotten after
-//! `forget_after` without a session. Must run inside a
+//! reached is tried again, at each address the others give for it by then,
+//! with a wait that doubles, and forgotten after `forget_after` without a
+//! session. One that left or was forgotten is followed again when the
+//! others name it: a list comes only when it changes, so what each says is
+//! kept for as long as it is held. Must run inside a
 //! `tokio::task::LocalSet`.
 
 use crate::state::{self, DirectorPlace, Directors, State};
@@ -27,8 +30,14 @@ use tokio::task::{AbortHandle, JoinSet};
 /// The first wait before a core connects again to a director.
 const FIRST_WINDOW: Duration = Duration::from_secs(1);
 /// The longest wait; also how long a director that left is not followed
-/// again when another still names it.
+/// again while another still names it.
 const LONGEST_WINDOW: Duration = Duration::from_secs(60);
+/// How long one try to reach a director heard of may take, handshake and
+/// SETUP: with quinn's first resend after about 1 s, room for one lost
+/// Initial and a few round trips. An address where nobody answers gives no
+/// refusal, only silence, and would hold up the next one until the idle
+/// timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A relay core's reports to every director. Cloned, it reports to more.
 #[derive(Clone)]
@@ -71,32 +80,63 @@ struct Book {
     /// The directors given by name, and every address given.
     given_names: HashSet<String>,
     given_addresses: HashMap<SocketAddr, usize>,
-    /// The directors it holds a session with: how many, and where each is.
-    held: BTreeMap<String, (usize, Vec<SocketAddr>)>,
-    /// The directors heard of: since when without a session, and the task
-    /// that reports to it.
-    heard: HashMap<String, (Instant, AbortHandle)>,
-    /// The directors that left lately, and when.
+    /// The directors it holds a session with.
+    held: BTreeMap<String, Held>,
+    /// The directors heard of.
+    heard: HashMap<String, Heard>,
+    /// The directors that left lately and are still named, and when.
     left: HashMap<String, Instant>,
 }
 
+/// A director the core holds a session with.
+struct Held {
+    sessions: usize,
+    addresses: Vec<SocketAddr>,
+    /// Its list: the directors it names now.
+    names: Vec<DirectorPlace>,
+}
+
+/// A director heard of.
+struct Heard {
+    /// Where to reach it, in the order to try.
+    addresses: Vec<SocketAddr>,
+    /// Since when it is without a session.
+    since: Instant,
+    /// The task that reports to it.
+    report: AbortHandle,
+}
+
 impl Book {
-    /// Whether the core reports to `place` already, or should not.
-    fn knows(&self, place: &DirectorPlace) -> bool {
-        self.given_names.contains(&place.name)
-            || self.held.contains_key(&place.name)
-            || self.heard.contains_key(&place.name)
-            || self.left.contains_key(&place.name)
-            || place
-                .addresses
+    /// The directors that those held name now, each with every address
+    /// given for it.
+    fn named(&self) -> BTreeMap<String, Vec<SocketAddr>> {
+        let mut named: BTreeMap<String, Vec<SocketAddr>> = BTreeMap::new();
+        for place in self.held.values().flat_map(|held| &held.names) {
+            let addresses = named.entry(place.name.clone()).or_default();
+            for address in &place.addresses {
+                if !addresses.contains(address) {
+                    addresses.push(*address);
+                }
+            }
+        }
+        named
+    }
+
+    /// Whether the core reports to the director `name` at `addresses`
+    /// already, or should not.
+    fn knows(&self, name: &str, addresses: &[SocketAddr]) -> bool {
+        self.given_names.contains(name)
+            || self.held.contains_key(name)
+            || self.left.contains_key(name)
+            || addresses
                 .iter()
                 .any(|address| self.given_addresses.contains_key(address))
     }
 }
 
 enum Event {
-    /// A director's list.
-    Heard(Vec<DirectorPlace>),
+    /// A director held sent its list.
+    Heard,
     /// A director heard of said it leaves.
     Left(String),
 }
@@ -229,9 +269,9 @@ impl Shared {
             .borrow()
             .held
             .iter()
-            .map(|(name, (_, addresses))| DirectorPlace {
+            .map(|(name, held)| DirectorPlace {
                 name: name.clone(),
-                addresses: addresses.clone(),
+                addresses: held.addresses.clone(),
             })
             .collect()
     }
@@ -288,10 +328,14 @@ impl<'a> Up<'a> {
             let mut book = shared.book.borrow_mut();
             book.held
                 .entry(name.to_string())
-                .or_insert_with(|| (0, vec![address]))
-                .0 += 1;
-            if let Some((since, _)) = book.heard.get_mut(name) {
-                *since = Instant::now();
+                .or_insert_with(|| Held {
+                    sessions: 0,
+                    addresses: vec![address],
+                    names: Vec::new(),
+                })
+                .sessions += 1;
+            if let Some(heard) = book.heard.get_mut(name) {
+                heard.since = Instant::now();
             }
         }
         shared.held_changed();
@@ -306,14 +350,14 @@ impl Drop for Up<'_> {
     fn drop(&mut self) {
         {
             let mut book = self.shared.book.borrow_mut();
-            if let Some((sessions, _)) = book.held.get_mut(&self.name) {
-                *sessions -= 1;
-                if *sessions == 0 {
+            if let Some(held) = book.held.get_mut(&self.name) {
+                held.sessions -= 1;
+                if held.sessions == 0 {
                     book.held.remove(&self.name);
                 }
             }
-            if let Some((since, _)) = book.heard.get_mut(&self.name) {
-                *since = Instant::now();
+            if let Some(heard) = book.heard.get_mut(&self.name) {
+                heard.since = Instant::now();
             }
         }
         self.shared.held_changed();
@@ -336,78 +380,81 @@ async fn follow(
             event = received.recv() => event,
             _ = tick.tick() => None,
         };
+        while reports.try_join_next().is_some() {}
+        let mut book = shared.book.borrow_mut();
         match event {
-            Some(Event::Heard(list)) => {
-                for place in list {
-                    if shared.book.borrow().knows(&place) {
-                        continue;
-                    }
-                    let Some(address) = reachable(&shared.endpoint, &place.addresses) else {
-                        continue;
-                    };
-                    let report = reports.spawn_local(report_heard(
-                        shared.clone(),
-                        events.clone(),
-                        place.name.clone(),
-                        address,
-                    ));
-                    shared
-                        .book
-                        .borrow_mut()
-                        .heard
-                        .insert(place.name, (Instant::now(), report));
-                }
-            }
+            Some(Event::Heard) => {}
             Some(Event::Left(name)) => {
-                let mut book = shared.book.borrow_mut();
                 book.heard.remove(&name);
                 book.left.insert(name, Instant::now());
             }
             None => {
-                let mut book = shared.book.borrow_mut();
-                let Book {
-                    held, heard, left, ..
-                } = &mut *book;
-                heard.retain(|name, (since, report)| {
-                    let kept = held.contains_key(name) || since.elapsed() < shared.forget_after;
+                let Book { held, heard, .. } = &mut *book;
+                heard.retain(|name, heard| {
+                    let kept =
+                        held.contains_key(name) || heard.since.elapsed() < shared.forget_after;
                     if !kept {
-                        report.abort();
+                        heard.report.abort();
                     }
                     kept
                 });
-                left.retain(|_, at| at.elapsed() < LONGEST_WINDOW);
-                drop(book);
-                while reports.try_join_next().is_some() {}
+            }
+        }
+        // One that left and is named no more may come back at any time.
+        let named = book.named();
+        book.left
+            .retain(|name, at| named.contains_key(name) && at.elapsed() < LONGEST_WINDOW);
+        for (name, addresses) in named {
+            let addresses = reachable(&shared.endpoint, &addresses);
+            if addresses.is_empty() {
+                continue;
+            }
+            if let Some(heard) = book.heard.get_mut(&name) {
+                heard.addresses = addresses;
+            } else if !book.knows(&name, &addresses) {
+                let report = report_heard(shared.clone(), events.clone(), name.clone());
+                let heard = Heard {
+                    addresses,
+                    since: Instant::now(),
+                    report: reports.spawn_local(report),
+                };
+                book.heard.insert(name, heard);
             }
         }
     }
 }
 
-/// The address to reach a director at from `endpoint`: IPv6 first from a
-/// socket that has it, IPv4 alone from one that does not.
-fn reachable(endpoint: &quinn::Endpoint, addresses: &[SocketAddr]) -> Option<SocketAddr> {
+/// Those of a director's addresses that can be reached from `endpoint`, in
+/// the order to try them: IPv6 first from a socket that has it, IPv4 alone
+/// from one that does not.
+fn reachable(endpoint: &quinn::Endpoint, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
     let v6 = endpoint.local_addr().is_ok_and(|local| local.is_ipv6());
-    let ipv4 = addresses.iter().copied().find(SocketAddr::is_ipv4);
-    if v6 {
-        addresses.iter().copied().find(SocketAddr::is_ipv6).or(ipv4)
-    } else {
-        ipv4
+    let (mut found, ipv4): (Vec<_>, Vec<_>) =
+        addresses.iter().partition(|address| address.is_ipv6());
+    if !v6 {
+        found.clear();
     }
+    found.extend(ipv4);
+    found
 }
 
-/// Reports to a director heard of until it leaves; the follower forgets it
-/// when it has been out of reach for too long.
-async fn report_heard(
-    shared: Rc<Shared>,
-    events: mpsc::UnboundedSender<Event>,
-    director: String,
-    address: SocketAddr,
-) {
+/// Reports to a director heard of until it leaves, trying each address it
+/// has by then before each wait; the follower forgets it when it has been
+/// out of reach for too long.
+async fn report_heard(shared: Rc<Shared>, events: mpsc::UnboundedSender<Event>, director: String) {
     let config = shared.config.clone();
     let mut window = FIRST_WINDOW;
     loop {
-        if let Some((session, name)) = connect(&shared.endpoint, &config, address, &director).await
-        {
+        let addresses = match shared.book.borrow().heard.get(&director) {
+            Some(heard) => heard.addresses.clone(),
+            None => return,
+        };
+        for address in addresses {
+            let connecting = connect(&shared.endpoint, &config, address, &director);
+            let Ok(Some((session, name))) = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await
+            else {
+                continue;
+            };
             window = FIRST_WINDOW;
             let closing = Closing(session);
             let up = Up::new(&shared, &name, address);
@@ -418,6 +465,7 @@ async fn report_heard(
                 let _ = events.send(Event::Left(director));
                 return;
             }
+            break;
         }
         tokio::time::sleep(moqt_location::jitter(window)).await;
         window = (window * 2).min(LONGEST_WINDOW);
@@ -615,18 +663,15 @@ async fn report_on(
                     if directors.leaving {
                         return Ended::Leaving;
                     }
-                    if let Some(own) = directors.list.iter().find(|place| place.name == director) {
-                        {
-                            let mut book = shared.book.borrow_mut();
-                            if let (Some(held), false) =
-                                (book.held.get_mut(director), own.addresses.is_empty())
-                            {
-                                held.1 = own.addresses.clone();
-                            }
+                    if let Some(held) = shared.book.borrow_mut().held.get_mut(director) {
+                        let own = directors.list.iter().find(|place| place.name == director);
+                        if let Some(own) = own.filter(|own| !own.addresses.is_empty()) {
+                            held.addresses = own.addresses.clone();
                         }
-                        shared.held_changed();
+                        held.names = directors.list;
                     }
-                    let _ = events.send(Event::Heard(directors.list));
+                    shared.held_changed();
+                    let _ = events.send(Event::Heard);
                 }
             }
         }

@@ -140,8 +140,10 @@ relays and the director it joined that it leaves, and stops half a
 second later. They drop it at once, and the other directors stop giving
 it within seconds. A director that ends without a word is tried again
 by the relays, with a wait that doubles up to a minute, and forgotten
-after a day (`--forget-director-after` at the relay). A relay keeps
-trying a director it was given by `--director` or the DNS name.
+after a day (`--forget-director-after` at the relay). Either way it may
+start again under its name, at the same address or another: it joins as a
+new one does, and the relays report to it there. A relay keeps trying a
+director it was given by `--director` or the DNS name.
 
 ## The plan file
 

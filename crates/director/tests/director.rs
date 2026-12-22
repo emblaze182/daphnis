@@ -174,6 +174,18 @@ impl Drop for Following {
 /// to those it hears of, forgetting one out of reach after
 /// `forget_after`. Must be called inside a `LocalSet`.
 fn following(fixture: &Fixture, name: &str, state: State, forget_after: Duration) -> Following {
+    let from = ([127, 0, 0, 2], 0).into();
+    following_from(from, fixture, name, state, forget_after)
+}
+
+/// [`following`], from the address `from`.
+fn following_from(
+    from: SocketAddr,
+    fixture: &Fixture,
+    name: &str,
+    state: State,
+    forget_after: Duration,
+) -> Following {
     let (certificate, key) = fixture
         .issuer
         .server_certificate(ServerRole::CoreRelay, name, &[], 1)
@@ -182,7 +194,7 @@ fn following(fixture: &Fixture, name: &str, state: State, forget_after: Duration
     let limits =
         moqt_quic::transport(8, 8, Duration::from_secs(30), Some(Duration::from_secs(5))).unwrap();
     let config = moqt_quic::client_config_from(roots(fixture), limits, &credentials).unwrap();
-    let endpoint = quinn::Endpoint::client(([127, 0, 0, 2], 0).into()).unwrap();
+    let endpoint = quinn::Endpoint::client(from).unwrap();
     let (reports, follow) = Reports::new(
         None,
         FAST,
@@ -216,6 +228,21 @@ fn directors(answer: &serde_json::Value) -> Vec<String> {
 
 const D2: &str = "d2.director.relay-net";
 const C2: &str = "c2.core-relay.relay-net";
+
+/// d2, which joined the director of `fixture`, announces `addresses`;
+/// returns once that one gives them. A relay reports there meanwhile, as a
+/// director without one answers nobody.
+async fn announced(fixture: &Fixture, d2: &Started, addresses: Vec<SocketAddr>) {
+    let c1 = state("eu-central", &["203.0.113.10:17443"], 1, 5);
+    let _c1 = report(fixture, ServerRole::CoreRelay, "c1", None, c1, FAST);
+    let given = addresses[0].to_string();
+    d2.director.set_own(D2.to_string(), addresses);
+    answer_with(fixture, |answer| {
+        let place = &answer["directors"][1];
+        place["address"] == given || place["address6"] == given
+    })
+    .await;
+}
 
 /// Waits until `until` holds, for at most 5 s.
 async fn until(what: &str, until: impl Fn() -> bool) {
@@ -1179,6 +1206,89 @@ fn a_director_heard_of_and_out_of_reach_is_forgotten() {
         until("the relay forgets d2", || c2.reports.heard_of().is_empty()).await;
         assert!(gone.elapsed() >= forget_after, "{:?}", gone.elapsed());
         answer_with(&fixture, |answer| directors(answer) == [DIRECTOR]).await;
+    });
+}
+
+#[test]
+fn a_director_moved_to_another_address_is_reported_to_there() {
+    // d2 starts again elsewhere under its name, and only then its old
+    // place ends without a word.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let c2 = following(&fixture, "c2", state, Duration::from_secs(60));
+        let old = joining(&fixture, "d2", ServerRole::Director);
+        answer_at(&fixture, old.address, |answer| {
+            answer["first"]["name"] == C2
+        })
+        .await;
+        let new = joining(&fixture, "d2", ServerRole::Director);
+        let at = new.address.to_string();
+        answer_with(&fixture, |answer| answer["directors"][1]["address"] == at).await;
+        old.endpoint.close(0u32.into(), b"gone");
+        answer_at(&fixture, new.address, |answer| {
+            answer["first"]["name"] == C2
+        })
+        .await;
+        assert_eq!(c2.reports.held()[1].addresses, [new.address]);
+    });
+}
+
+#[test]
+fn a_director_that_left_is_reported_to_when_it_is_back() {
+    // d2 is stopped in order and starts again at another address.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let c2 = following(&fixture, "c2", state, Duration::from_secs(60));
+        let old = joining(&fixture, "d2", ServerRole::Director);
+        answer_at(&fixture, old.address, |answer| {
+            answer["first"]["name"] == C2
+        })
+        .await;
+        old.director.leave();
+        until("the relay drops d2", || c2.reports.held().len() == 1).await;
+        answer_with(&fixture, |answer| directors(answer) == [DIRECTOR]).await;
+        let new = joining(&fixture, "d2", ServerRole::Director);
+        answer_at(&fixture, new.address, |answer| {
+            answer["first"]["name"] == C2
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_director_forgotten_while_others_name_it_is_tried_again() {
+    // d1 names d2 at an address where nobody answers at first: the relay
+    // forgets d2 after a second, and still reaches it once it is there.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let d2 = joining(&fixture, "d2", ServerRole::Director);
+        let place = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = place.local_addr().unwrap();
+        announced(&fixture, &d2, vec![at]).await;
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let c2 = following(&fixture, "c2", state, Duration::from_secs(1));
+        until("the relay hears of d2", || c2.reports.heard_of() == [D2]).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        d2.endpoint.rebind(place).unwrap();
+        answer_at(&fixture, at, |answer| answer["first"]["name"] == C2).await;
+    });
+}
+
+#[test]
+fn a_director_is_tried_at_each_of_its_addresses() {
+    // d2 announces an IPv6 address where nobody answers beside its own.
+    run(async {
+        let fixture = start(moqt_quic::Clock::Synchronised);
+        let d2 = joining(&fixture, "d2", ServerRole::Director);
+        let silent = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let both = vec![silent.local_addr().unwrap(), d2.address];
+        announced(&fixture, &d2, both).await;
+        let state = state("eu-central", &["203.0.113.11:17443"], 1, 5);
+        let from = "[::]:0".parse().unwrap();
+        let _c2 = following_from(from, &fixture, "c2", state, Duration::from_secs(60));
+        answer_at(&fixture, d2.address, |answer| answer["first"]["name"] == C2).await;
     });
 }
 
