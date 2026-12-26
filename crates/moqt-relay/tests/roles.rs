@@ -411,6 +411,82 @@ async fn a_relay_below_serves_only_what_its_certificate_names() {
     .await;
 }
 
+/// A device puts a call into a pool, a namespace other than its own, only
+/// where the rules of its relay let it; and below a relay whose
+/// certificate serves the pool too, else nobody above sees the call.
+#[tokio::test]
+async fn a_call_goes_into_a_pool_where_rules_and_certificates_allow_it() {
+    run(async {
+        let pki = Pki {
+            issuer: Issuer::new("issuer").unwrap(),
+        };
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
+        locate(&pki, &locations, &c1, Addresses::default());
+        let l2 = relay_serving(&pki, "l2", &["xx/acme/**"]);
+        let l3 = relay_serving(&pki, "l3", &["xx/acme/**", "pool/**"]);
+        link(&pki, &l2, &c1).await;
+        link(&pki, &l3, &c1).await;
+
+        let leaf = pki.leaf(ServerRole::CallServer, "s1");
+        let connection = Endpoint::client(loopback())
+            .unwrap()
+            .connect_with(pki.client(&leaf), c1.address, &c1.host)
+            .unwrap()
+            .await
+            .unwrap();
+        let started = Session::start(connection, Role::Client, vec![implementation_option()]);
+        let server = within(started).await.unwrap();
+        let _watch = within(server.subscribe_tracks(ns("pool"), Parameters::default()))
+            .await
+            .unwrap();
+
+        let call = |device: &Session, place: &str| {
+            let (device, place) = (device.clone(), ns(place));
+            let (track, none) = (b"call".to_vec(), Parameters::default());
+            async move { within(device.publish(place, track, 5, none, Vec::new())).await }
+        };
+        let code = |answer: Result<moqt_quic::Publication, moqt_quic::Error>| match answer {
+            Err(moqt_quic::Error::Refused(error)) => error.code,
+            Err(error) => panic!("failed otherwise: {error}"),
+            Ok(_) => panic!("not refused"),
+        };
+        let at_c1 = device(&pki, &c1, "xx/acme/site7/a").await;
+        let at_l2 = device(&pki, &l2, "xx/acme/site8/b").await;
+        let at_l3 = device(&pki, &l3, "xx/acme/site9/c").await;
+        for device in [&at_c1, &at_l2, &at_l3] {
+            let answer = call(device, "pool/41").await;
+            assert_eq!(code(answer), moqt::request_error::UNAUTHORIZED);
+        }
+
+        for named in [&c1, &l2, &l3] {
+            let rules = Rules::parse("xx/acme/** publish pool/*").unwrap();
+            named.relay.set_rules(rules);
+        }
+        for (device, place) in [(&at_c1, "pool/41"), (&at_l3, "pool/43")] {
+            let (answer, request) = tokio::join!(call(device, place), async {
+                let incoming = within(server.accept_request()).await.unwrap();
+                let request = within(incoming.request()).await.unwrap().unwrap();
+                let place = match &request.message {
+                    moqt::Message::Publish { namespace, .. } => namespace.clone(),
+                    other => panic!("not a PUBLISH: {other:?}"),
+                };
+                (place, within(request.accept_publish()).await.unwrap())
+            });
+            answer.expect("the call was refused");
+            assert_eq!(request.0, ns(place));
+        }
+        // Below l2 the device is told that nobody listens: c1 takes no such
+        // track from l2.
+        let answer = call(&at_l2, "pool/42").await;
+        assert_eq!(code(answer), moqt::request_error::UNINTERESTED);
+        // Not deeper in the pool than the rule says.
+        let answer = call(&at_c1, "pool/xx/44").await;
+        assert_eq!(code(answer), moqt::request_error::UNAUTHORIZED);
+    })
+    .await;
+}
+
 /// A list only for listening: a relay below may subscribe to what
 /// its certificate says it hears, prefix requests included, and fetch it,
 /// and may neither publish nor announce it.

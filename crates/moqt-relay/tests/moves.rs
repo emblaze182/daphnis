@@ -1121,6 +1121,264 @@ async fn a_watch_hears_every_core_relay_of_the_region() {
     .await;
 }
 
+/// A call's own words on itself, in the properties of its track in a pool:
+/// the device's name, and the track of its voice under that name.
+const CALL_DEVICE: u64 = 0x3801;
+const CALL_VOICE: u64 = 0x3803;
+
+/// A device puts its call into a pool: a track there that says whose call
+/// it is, offered again and again while nobody watches the pool.
+async fn call_into(
+    pool: &str,
+    device: &Session,
+    name: &str,
+    voice: &[u8],
+) -> moqt_quic::Publication {
+    let words = vec![
+        KeyValue::Bytes(CALL_DEVICE, name.as_bytes().to_vec()),
+        KeyValue::Bytes(CALL_VOICE, voice.to_vec()),
+    ];
+    within(async {
+        loop {
+            let (track, none) = (b"call".to_vec(), Parameters::default());
+            let offered = device.publish(ns(pool), track, 5, none, words.clone());
+            match offered.await {
+                Ok(publication) => return publication,
+                Err(moqt_quic::Error::Refused(error))
+                    if error.code == moqt::request_error::UNINTERESTED =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("refused: {error:?}"),
+            }
+        }
+    })
+    .await
+}
+
+/// The next call a watcher of a pool sees: its place in the pool, its
+/// device and the track of its voice, and the subscription that ends with
+/// the call.
+async fn next_call(watcher: &Session) -> (Namespace, String, Vec<u8>, moqt_quic::Subscription) {
+    let incoming = within(watcher.accept_request()).await.unwrap();
+    let request = within(incoming.request()).await.unwrap().unwrap();
+    let Message::Publish {
+        namespace,
+        properties,
+        ..
+    } = &request.message
+    else {
+        panic!("not a PUBLISH: {:?}", request.message)
+    };
+    let place = namespace.clone();
+    let [KeyValue::Bytes(CALL_DEVICE, device), KeyValue::Bytes(CALL_VOICE, voice)] =
+        &properties[..]
+    else {
+        panic!("not a call's words: {properties:?}")
+    };
+    let (device, voice) = (String::from_utf8(device.clone()).unwrap(), voice.clone());
+    let subscription = within(request.accept_publish()).await.unwrap();
+    (place, device, voice, subscription)
+}
+
+async fn watch(watcher: &Session, prefix: &str) -> moqt_quic::TrackWatch {
+    within(watcher.subscribe_tracks(ns(prefix), Parameters::default()))
+        .await
+        .unwrap()
+}
+
+/// Devices of two trees call into one pool, by a track in the pool that
+/// says whose call it is. A server that watches the pool at another core
+/// relay sees both, reaches the caller under the device's own name, and
+/// the two hear each other.
+#[tokio::test]
+async fn a_call_put_into_a_pool_is_answered_from_another_core_relay() {
+    run(async {
+        let net = network().await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = watch(&server, "pool").await;
+        let count = moqt_location::next_connect_count(0);
+        let voice_name = format!("audio-out.{count:x}");
+        let at_server = listen_tracks(&server);
+        for (at, core, name, place) in [
+            (&net.c2, &net.c2, "xx/acme/site7/d1", "pool/xx/41"),
+            (&net.l3, &net.c2, "yy/globex/site1/d2", "pool/yy/42"),
+            (&net.c3, &net.c3, "xx/acme/site7/d3", "pool/xx/43"),
+            (&net.l2, &net.c1, "yy/globex/site1/d4", "pool/yy/44"),
+        ] {
+            let device = device(&net.pki, at, name, count).await;
+            // It waits for who speaks to it, as a device does all the time.
+            let incoming = waiting_for(&device, name, b"audio-in");
+            until(|| core.relay.stats().waiting == 1).await;
+            let (call, (seen_at, caller, voice, mut in_pool)) = tokio::join!(
+                call_into(place, &device, name, voice_name.as_bytes()),
+                next_call(&server)
+            );
+            assert_eq!((seen_at, &*caller), (ns(place), name));
+
+            // It asks for the caller's voice and speaks into its name; the
+            // caller, hearing that it is answered, offers its voice.
+            let from_caller = waiting_for(&server, &caller, &voice);
+            let into = (ns(&caller), b"audio-in".to_vec());
+            let _speaking =
+                within(server.publish(into.0, into.1, 9, Parameters::default(), properties()))
+                    .await
+                    .unwrap();
+            let _incoming = within(incoming).await.unwrap().unwrap();
+            let _out = offer_voice(&device, name, count, 6).await;
+            let from_caller = within(from_caller).await.unwrap().unwrap();
+            let at_device = listen(&device);
+            let stop = Rc::new(Cell::new(false));
+            let device_sent = speak(&device, 6, stop.clone());
+            let server_sent = speak(&server, 9, stop.clone());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.set(true);
+            let (device_sent, server_sent) =
+                (device_sent.await.unwrap(), server_sent.await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let alias = from_caller.track_alias;
+            let once = |group| at_server.borrow().get(&(alias, group)) == Some(&1);
+            assert!(
+                device_sent > 0 && (0..device_sent).all(once),
+                "the device's voice"
+            );
+            heard_all(&at_device, server_sent).expect("the server's voice");
+
+            within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+                .await
+                .unwrap();
+            let done = within(in_pool.done()).await.unwrap();
+            assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+        }
+        let _ = &net.l4;
+    })
+    .await;
+}
+
+/// Every watcher of a pool sees a call in it, wherever it watches: one that
+/// watches only a part of the pool, and one that comes when the call is
+/// already there. When the device takes the call out, because one of them
+/// answered it, all of them see that.
+#[tokio::test]
+async fn a_call_in_a_pool_is_seen_by_every_watcher_and_its_end_too() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let caller = device(&net.pki, &net.c2, "xx/acme/site7/d1", count).await;
+        let (first, part) = (
+            server(&net.pki, &net.c1).await,
+            server(&net.pki, &net.c3).await,
+        );
+        let _first = watch(&first, "pool").await;
+        let _part = watch(&part, "pool/xx").await;
+        let other = server(&net.pki, &net.c3).await;
+        let _other = watch(&other, "pool/yy").await;
+        let (call, at_first, at_part) = tokio::join!(
+            call_into("pool/xx/41", &caller, "xx/acme/site7/d1", b"audio-out"),
+            next_call(&first),
+            next_call(&part)
+        );
+        let mut seen = vec![at_first, at_part];
+        let mut watchers = Vec::new();
+        for at in [&net.c1, &net.c2, &net.c3, &net.l2, &net.l3] {
+            let late = server(&net.pki, at).await;
+            let watching = watch(&late, "pool").await;
+            seen.push(next_call(&late).await);
+            watchers.push((late, watching));
+        }
+        for (place, device, ..) in &seen {
+            assert_eq!((place, &**device), (&ns("pool/xx/41"), "xx/acme/site7/d1"));
+        }
+        // What the device says on the call's track reaches each of them.
+        let everyone = [&first, &part].into_iter();
+        let everyone = everyone.chain(watchers.iter().map(|(late, _)| late));
+        let mut group = 0;
+        for watcher in everyone {
+            // Not heard by one whose answer is still on its way.
+            let hears = async {
+                loop {
+                    signal(&caller, 5, group, b"rings").await;
+                    group += 1;
+                    let said = tokio::time::timeout(Duration::from_millis(50), received(watcher));
+                    if let Ok(said) = said.await {
+                        return said;
+                    }
+                }
+            };
+            assert_eq!(within(hears).await, b"rings");
+        }
+        within(call.done(moqt::publish_done::TRACK_ENDED, group, "answered"))
+            .await
+            .unwrap();
+        for (_, _, _, in_pool) in &mut seen {
+            let done = within(in_pool.done()).await.unwrap();
+            assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+        }
+        let more = tokio::time::timeout(Duration::from_millis(200), other.accept_request()).await;
+        assert!(more.is_err(), "another part of the pool saw the call");
+        let _ = &net.l4;
+    })
+    .await;
+}
+
+/// A call stays in its pool while its device moves to another core relay,
+/// make before break: who watches sees one call, not an end and a new one.
+#[tokio::test]
+async fn a_call_stays_in_its_pool_while_its_device_moves() {
+    run(async {
+        let net = network().await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = watch(&server, "pool").await;
+        let (name, count) = ("xx/acme/site7/d1", moqt_location::next_connect_count(0));
+        let old = device(&net.pki, &net.c2, name, count).await;
+        let (_call, (.., mut in_pool)) = tokio::join!(
+            call_into("pool/41", &old, name, b"audio-out"),
+            next_call(&server)
+        );
+        let new = device(&net.pki, &net.c3, name, count + 1).await;
+        let call = call_into("pool/41", &new, name, b"audio-out").await;
+        old.close(0, "moved");
+        tokio::select! {
+            ended = in_pool.done() => panic!("the call ended: {ended:?}"),
+            again = server.accept_request() => panic!("seen again: {}", again.is_ok()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+            .await
+            .unwrap();
+        let done = within(in_pool.done()).await.unwrap();
+        assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
+/// A call leaves the pool with its device's session, though the device did
+/// not take it out, and is not shown to who comes later.
+#[tokio::test]
+async fn a_call_whose_device_is_gone_leaves_the_pool() {
+    run(async {
+        let net = network().await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = watch(&server, "pool").await;
+        let (name, count) = ("xx/acme/site7/d1", moqt_location::next_connect_count(0));
+        let device = device(&net.pki, &net.c2, name, count).await;
+        let (_call, (.., mut in_pool)) = tokio::join!(
+            call_into("pool/41", &device, name, b"audio-out"),
+            next_call(&server)
+        );
+        device.close(0, "gone");
+        let done = within(in_pool.done()).await.unwrap();
+        assert_eq!(done.status, moqt::publish_done::GOING_AWAY);
+        let late = self::server(&net.pki, &net.c1).await;
+        let _late = watch(&late, "pool").await;
+        let ghost = tokio::time::timeout(Duration::from_millis(300), late.accept_request()).await;
+        assert!(ghost.is_err(), "a call that is over is shown");
+        let _ = (&net.l2, &net.l3, &net.l4);
+    })
+    .await;
+}
+
 /// What a server that asked for tracks by prefix hears, taking each track
 /// it is offered.
 fn hears(server: &Session) -> Rc<RefCell<HashSet<Vec<u8>>>> {
