@@ -1848,8 +1848,8 @@ impl Connection {
     /// two round trips if that is longer, in place of waiting twice as long each time
     ///
     /// This departs from RFC 9002 section 6.2.1, which doubles the wait without a limit. It is
-    /// for a connection that always carries live traffic between two servers, where a path
-    /// that comes back must be found at once; a probe is two packets.
+    /// for a connection that carries live traffic, where a path that comes back must be found at
+    /// once; a probe is two packets.
     pub fn set_probe_every(&mut self, longest: Option<Duration>) {
         self.probe_every = longest;
     }

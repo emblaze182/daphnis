@@ -322,6 +322,10 @@ const TIMEOUT_PROPERTIES: [u64; 2] = [0x02, 0x06];
 /// QUIC by itself waits twice as long each time, after a break of 10 s
 /// nearly as long again (RFC 9002, 6.2.1).
 const PROBE_EVERY: Duration = Duration::from_millis(500);
+/// The same for a device or a server: whoever is in a call must be heard
+/// again soon, but there are many of them, and one that is gone is probed
+/// until its idle time.
+const PROBE_CLIENTS_EVERY: Duration = Duration::from_secs(1);
 
 /// How many requests and subgroup streams one session may hold open at
 /// once, how long a SUBSCRIBE may wait for a publisher, and how many
@@ -6299,9 +6303,12 @@ async fn session(hub: Rc<Hub>, connecting: quinn::Connecting, place: Handshake) 
     let peer = matches!(who, Who::Peer);
     let is_device = matches!(who, Who::Device(_));
     let is_relay_below = matches!(who, Who::RelayBelow { .. });
-    if peer || is_relay_below {
-        session.connection().set_probe_every(Some(PROBE_EVERY));
-    }
+    let probe_every = if peer || is_relay_below {
+        PROBE_EVERY
+    } else {
+        PROBE_CLIENTS_EVERY
+    };
+    session.connection().set_probe_every(Some(probe_every));
     if peer {
         hub.peer_sessions.borrow_mut().insert(session_id);
     }

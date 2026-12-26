@@ -14,10 +14,12 @@ use moqt_relay::{Limits, Relay};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::rustls::RootCertStore;
 use quinn::{Endpoint, TransportConfig, VarInt};
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
-use tokio::task::LocalSet;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use tokio::task::{spawn_local, LocalSet};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -2522,6 +2524,151 @@ async fn a_track_name_filter_offers_only_tracks_of_that_name() {
         };
         let (publication, _subscription) = within(async { tokio::join!(publishing, taking) }).await;
         assert!(publication.is_ok());
+    })
+    .await
+}
+
+/// UDP between one client and the relay at `to`, dropped both ways while
+/// `cut`. Gives where the client is to connect, and the moments at which
+/// the relay sent something, dropped or not.
+fn line(to: SocketAddr, cut: Rc<Cell<bool>>) -> (SocketAddr, Rc<RefCell<Vec<Instant>>>) {
+    let bind = || {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Rc::new(tokio::net::UdpSocket::from_std(socket).unwrap())
+    };
+    let (front, back) = (bind(), bind());
+    let address = front.local_addr().unwrap();
+    let client = Rc::new(Cell::new(None));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    {
+        let (front, back) = (front.clone(), back.clone());
+        let (client, cut) = (client.clone(), cut.clone());
+        spawn_local(async move {
+            let mut buffer = vec![0; 65536];
+            while let Ok((length, from)) = front.recv_from(&mut buffer).await {
+                client.set(Some(from));
+                if !cut.get() {
+                    let _ = back.send_to(&buffer[..length], to).await;
+                }
+            }
+        });
+    }
+    let moments = sent.clone();
+    spawn_local(async move {
+        let mut buffer = vec![0; 65536];
+        while let Ok((length, _)) = back.recv_from(&mut buffer).await {
+            moments.borrow_mut().push(Instant::now());
+            if let (Some(client), false) = (client.get(), cut.get()) {
+                let _ = front.send_to(&buffer[..length], client).await;
+            }
+        }
+    });
+    (address, sent)
+}
+
+/// A call to `options`' session over a line that is dead for `dark`: voice
+/// every 20 ms and four pictures of 4 KB a second, which fill what the
+/// relay may have unacknowledged. Gives the longest time the relay sent
+/// nothing meanwhile, and how long after the line was back voice was heard.
+async fn call_over_a_dead_line(
+    fixture: &Fixture,
+    number: u32,
+    options: Vec<KeyValue>,
+    dark: Duration,
+) -> (Duration, Duration) {
+    let server = fixture.client().await;
+    let _announced = within(server.publish_namespace(device(number), Parameters::default()))
+        .await
+        .unwrap();
+    let cut = Rc::new(Cell::new(false));
+    let (address, sent) = line(fixture.address, cut.clone());
+    let mut roots = RootCertStore::empty();
+    roots.add(fixture.certificate.clone()).unwrap();
+    let long = transport(64, 64, Duration::from_secs(60), None).unwrap();
+    let connection = fixture
+        .endpoint
+        .connect_with(client_config(roots, long).unwrap(), address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let listener = Session::start(connection, Role::Client, options)
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for (name, alias) in [(&b"voice"[..], 1), (b"pictures", 2)] {
+        let subscribing = listener.subscribe(device(number), name.to_vec(), Parameters::default());
+        let accepting = accept_subscribe(&server, name, alias);
+        let (subscribed, upstream) = within(async { tokio::join!(subscribing, accepting) }).await;
+        held.push((subscribed.unwrap(), upstream));
+    }
+    let speaking = spawn_local(async move {
+        let mut every = tokio::time::interval(Duration::from_millis(20));
+        for group in 0.. {
+            every.tick().await;
+            server.send_object(&voice(1, group, &[0x5A; 120])).unwrap();
+            if group % 12 == 0 {
+                let header = signal_header(2, group);
+                let mut picture = server.open_subgroup(header).await.unwrap();
+                picture.write(&payload(0, &[7; 4096])).await.unwrap();
+                picture.finish();
+            }
+        }
+    });
+    let hearing = listener.clone();
+    let pictures = spawn_local(async move {
+        while let Ok(mut picture) = hearing.accept_subgroup().await {
+            while let Ok(Some(_)) = picture.next().await {}
+        }
+    });
+    let calm = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < calm {
+        within(listener.read_datagram()).await.unwrap();
+    }
+
+    cut.set(true);
+    let from = Instant::now();
+    // What still came before the cut is read meanwhile.
+    let nothing_more = async { while listener.read_datagram().await.is_ok() {} };
+    let lost = tokio::time::timeout(dark, nothing_more).await;
+    assert!(lost.is_err(), "the session ended");
+    cut.set(false);
+    let back = Instant::now();
+    tokio::time::timeout(dark + WAIT, listener.read_datagram())
+        .await
+        .expect("never heard again")
+        .unwrap();
+    let heard = back.elapsed();
+    speaking.abort();
+    pictures.abort();
+    let mut last = from;
+    let mut longest = Duration::ZERO;
+    for &moment in sent.borrow().iter().filter(|&&moment| moment > from) {
+        longest = longest.max(moment - last);
+        last = moment;
+    }
+    (longest, heard)
+}
+
+/// Whoever is in a call is asked again and again while the line is dead, at
+/// least once a second, so voice is back within a second of the line; a
+/// busy machine is given one more. QUIC by itself waits twice as long each
+/// time, and meanwhile the relay, its window full, does not even
+/// acknowledge what it hears.
+#[tokio::test]
+async fn a_call_is_back_within_a_second_of_a_dead_line() {
+    run(async {
+        let fixture = Fixture::start();
+        let dark = Duration::from_secs(6);
+        let device_options = moqt_location::device_options(b"rs/site1/dev1", 1);
+        let (to_device, to_server) = tokio::join!(
+            call_over_a_dead_line(&fixture, 1, device_options, dark),
+            call_over_a_dead_line(&fixture, 2, vec![implementation_option()], dark),
+        );
+        for (longest, heard) in [to_device, to_server] {
+            assert!(longest < Duration::from_secs(2), "asked after {longest:?}");
+            assert!(heard < Duration::from_secs(2), "heard after {heard:?}");
+        }
     })
     .await
 }

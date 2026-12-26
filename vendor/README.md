@@ -50,15 +50,17 @@ cannot be sent, on a path gone dark or a full one, and sends it once it can,
 oldest first: voice seconds old, before any that is new. A datagram grows by
 16 bytes while it waits.
 
-The fourth is for a connection between two relays, which carries calls and
-must be found again at once when its line is back; nothing changes for a
+The fourth is for the connections of a relay, which carry calls and must be
+found again at once when their line is back; nothing changes for a
 connection that does not ask for it (`Connection::set_probe_every`):
 
 - a peer that does not answer is probed at least that often, or every two
   round trips if that is longer. RFC 9002, 6.2.1, has the wait doubled each
   time without a limit, so after a break of 10 s the path is found up to
-  10 s late. **This departs from a MUST of the RFC**, for the sake of two
-  small packets each half second on a line between two servers;
+  10 s late. Between two probes a full congestion window holds back whole
+  packets, acknowledgements too, so the peer hears nothing. **This departs from
+  a MUST of the RFC**, for the sake of two small packets each half second on
+  a line between two relays, and each second to a device or a server;
 - the first answer after such a silence is not taken for a round-trip time:
   it may be to a packet from before the break, and tells how long that was;
 

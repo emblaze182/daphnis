@@ -65,6 +65,14 @@ Reference: `moqt_location::device_options`, `next_connect_count`, `time_of`.
   25 s is what our own mobile links use.
 - To find how long its NAT keeps a mapping, a device can open a second,
   silent connection and send a probe ([NAT probes](probes-and-discovery.md#nat-probes)).
+- When its line is dead for some seconds in a call, the connection goes on
+  once the line is back. The relay asks at least once a second meanwhile, as
+  long as something it sent, such as voice, waits for an answer. QUIC by
+  itself waits twice as long each time (RFC 9002, 6.2.1), after a cut of 8 s
+  up to 7 s more: a device should ask as often as the relay does while it is
+  in a call. And it should acknowledge the relay's packets even when its own
+  congestion window is full, which some QUIC libraries hold back with the
+  rest: until then the relay sends it no voice.
 - When the connection is lost, reconnect at a random moment within a window
   that widens with each failed try, and try the next relay the director
   named. Never at once and never all on one schedule: every device of a
