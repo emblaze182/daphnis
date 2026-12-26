@@ -2,14 +2,14 @@
 
 daphnis speaks `draft-ietf-moq-transport-23` (ALPN `moqt-23`) between every
 device, relay and server. Where the draft leaves room, it adds a few things of
-its own: SETUP options, one control message, one parameter, some namespaces
-and tracks, and a few protocols beside MoQT on the same port. This page lists
-every one of them. A client that uses none of them still talks to a relay as
-the draft says; what each one is for says when a client needs it.
+its own: SETUP options, one control message, one parameter, one track property,
+one error detail, some namespaces and tracks, and a few protocols beside MoQT on
+the same port. This page lists every one of them. A client that uses none of
+them still talks to a relay as the draft says; what each one is for says when a
+client needs it.
 
-Our SETUP options and parameters are numbered 0x3F00 and up. Our namespaces
-start with a dot, but for the location feed's, `relay/<name>`
-([Location protocol](location-protocol.md)).
+Our numbers are 0x3F00 and up. Our namespaces start with a dot, but for the
+location feed's, `relay/<name>` ([Location protocol](location-protocol.md)).
 
 ## SETUP options
 
@@ -55,6 +55,24 @@ of this name under the prefix. To a relay of another make it is an unknown
 parameter, which ends the session: send it only to a daphnis relay. The issuer
 uses it to see only the `cert-request` tracks of every device and server below
 a prefix.
+
+## Who publishes a track (0x3F31, 0x3F32)
+
+Between relays only. A track that somebody publishes in a namespace other than
+its own, such as what a server sends to a device, carries the publisher's
+certified name as a track property of our own, `0x3F31`, bytes. The first
+relay that takes the track sets it, whatever the publisher says there itself;
+the relays after it pass it on, and leave it out where the track goes to
+anyone but a relay. So every relay knows whether a second PUBLISH of a track is
+its publisher coming another way or somebody else, whom it refuses.
+
+That refusal has a detail of our own, `0x3F32`, number, 1, beside
+NOT_SUPPORTED: somebody else publishes this track. A relay asks the ones that
+would know by offering them the track: the relay above, the core relay of the
+device, or the relay below that the device is at. It waits up to 1 s for their
+answers before it accepts its own publisher, usually one round trip, and refuses
+that one the same way if one of them says so. An answer that comes later still
+counts: the publisher loses the track then.
 
 ## Namespaces and tracks
 
@@ -157,8 +175,9 @@ that does not care leaves it random.
   prefixes with SUBSCRIBE_TRACKS, but a track under two of them is offered
   for the one that was there first; the other hears its name in
   PUBLISH_SKIPPED.
-- A track has one publisher: a second PUBLISH of it is refused with
-  NOT_SUPPORTED.
+- A track has one publisher: somebody else's PUBLISH of it is refused with
+  NOT_SUPPORTED, at whatever relay ([Sending to a
+  device](server.md#sending-to-a-device)).
 - A track with a property the relay would have to understand (0x4000 to
   0x7FFF) is refused with UNSUPPORTED_EXTENSION, which names each: it
   understands none.

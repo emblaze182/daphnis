@@ -22,6 +22,15 @@ const REACH: u64 = 0x3F10;
 /// relay above. Our own type.
 pub const REACH_OPTION: u64 = 0x3F08;
 
+/// Track property: the certified name of whoever publishes the track, set by
+/// the first relay that takes it, where the track is not in the publisher's
+/// own namespace. Our own type.
+pub const PUBLISHER_PROPERTY: u64 = 0x3F31;
+
+/// Error detail beside NOT_SUPPORTED: somebody else publishes the track. Our
+/// own type.
+pub const TAKEN_DETAIL: u64 = 0x3F32;
+
 /// A track namespace: 0 to 32 fields of at least one byte each (8.7).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Namespace(pub Vec<Vec<u8>>);

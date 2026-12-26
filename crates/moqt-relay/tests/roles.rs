@@ -487,6 +487,62 @@ async fn a_call_goes_into_a_pool_where_rules_and_certificates_allow_it() {
     .await;
 }
 
+/// Who speaks to a device has it, by the name in its certificate: another
+/// server is refused, and the same one that moves to another core relay is
+/// not.
+#[tokio::test]
+async fn a_server_that_speaks_to_a_device_is_known_by_its_certificate() {
+    run(async {
+        let pki = Pki {
+            issuer: Issuer::new("issuer").unwrap(),
+        };
+        let locations = location_server(&pki);
+        let c1 = relay(&pki, ServerRole::CoreRelay, "c1");
+        let c2 = relay(&pki, ServerRole::CoreRelay, "c2");
+        for core in [&c1, &c2] {
+            let reached_at = Addresses {
+                internal: vec![core.address],
+                public: Vec::new(),
+            };
+            locate(&pki, &locations, core, reached_at);
+        }
+        let server = |name: &str, at: &Named| {
+            let config = pki.client(&pki.leaf(ServerRole::CallServer, name));
+            let (address, host) = (at.address, at.host.clone());
+            async move {
+                let endpoint = Endpoint::client(loopback()).unwrap();
+                let connecting = endpoint.connect_with(config, address, &host).unwrap();
+                let options = vec![implementation_option()];
+                let started = Session::start(connecting.await.unwrap(), Role::Client, options);
+                within(started).await.unwrap()
+            }
+        };
+        let speak = |server: &Session| {
+            let (server, track) = (server.clone(), b"in".to_vec());
+            let (none, device) = (Parameters::default(), ns("xx/acme/site7/d"));
+            async move { within(server.publish(device, track, 9, none, Vec::new())).await }
+        };
+        let target = device(&pki, &c2, "xx/acme/site7/d").await;
+        until(|| locations.server.locate(b"xx/acme/site7/d").is_some()).await;
+        let incoming = wait_in(&target, "xx/acme/site7/d");
+        until(|| c2.relay.stats().waiting == 1).await;
+
+        let first = server("s1", &c1).await;
+        let _first = speak(&first).await.expect("the first one speaks");
+        let _incoming = within(incoming).await.unwrap().unwrap();
+        for at in [&c1, &c2] {
+            let second = server("s2", at).await;
+            let Err(moqt_quic::Error::Refused(error)) = speak(&second).await else {
+                panic!("the second one is not refused")
+            };
+            assert_eq!(error.code, moqt::request_error::NOT_SUPPORTED);
+        }
+        let moved = server("s1", &c2).await;
+        let _moved = speak(&moved).await.expect("it is the same one");
+    })
+    .await;
+}
+
 /// A list only for listening: a relay below may subscribe to what
 /// its certificate says it hears, prefix requests included, and fetch it,
 /// and may neither publish nor announce it.

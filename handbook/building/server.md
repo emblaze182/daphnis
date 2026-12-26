@@ -64,6 +64,23 @@ When the server's own session is lost, its calls are lost with it unless it
 connects again, to this core relay or another, and publishes and subscribes
 anew. Nothing in the network does that for it.
 
+**Who speaks to a device has it.** The first to publish a track in a device's
+namespace, such as its `audio-in`, has it until it ends the track or its
+session is lost. Anyone else who publishes the same track meanwhile, at
+whatever relay, is refused as soon as the relays that would know have answered,
+usually after one round trip: NOT_SUPPORTED, "track already has a publisher",
+where "nobody listens" says that the device does not wait for the track. Of two
+at the same moment one has it, and the other is refused. Hearing the device is
+not limited by this, only sending the same track to it.
+
+- A server that vanishes without closing its session keeps the track until its
+  relay gives the session up, after the idle time the two agreed on
+  (`--idle`, or the server's own if that is shorter).
+- Who it is, the certificate says. The same name at another core relay is the
+  same server on the move, and is not refused: publish there, and once that is
+  accepted end the track at the old relay. What the new one sends before that
+  may be lost. So servers that run side by side need a name each.
+
 ## Watching many devices
 
 - **SUBSCRIBE_TRACKS** on a prefix (`xx/acme`): the relay offers, by PUBLISH,
@@ -132,9 +149,9 @@ yet. Ask another one, and if all are busy, again after a moment. Reference:
   `moqt_location::renewal::keep_renewed`.
 - **GOAWAY with an empty URI**: connect to the same core relay again and
   subscribe there before closing the old session. A track the server publishes
-  cannot be on both at once ("track already has a publisher"): end it on the
-  old session, then publish it on the new one. A server in a call is asked
-  only once the call is over.
+  cannot be on two sessions at one relay ("track already has a publisher"): end
+  it on the old session, then publish it on the new one. A server in a call is
+  asked only once the call is over.
 - **A draining core relay** does not move a server's calls: a server still
   in a call when the relay stops loses it. Moving them is not built yet
   ([Where it stands](../overview/status.md)).

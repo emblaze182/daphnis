@@ -1379,6 +1379,216 @@ async fn a_call_whose_device_is_gone_leaves_the_pool() {
     .await;
 }
 
+/// Speaks into a device: its `audio-in`, published once.
+async fn speak_into(
+    speaker: &Session,
+    device: &str,
+) -> Result<moqt_quic::Publication, moqt_quic::Error> {
+    let (track, none) = (b"audio-in".to_vec(), Parameters::default());
+    within(speaker.publish(ns(device), track, 9, none, properties())).await
+}
+
+/// Whether a speaker was refused because another one has the device, in
+/// words, and without what is between relays.
+fn told_taken(answer: &Result<moqt_quic::Publication, moqt_quic::Error>) -> bool {
+    matches!(answer, Err(moqt_quic::Error::Refused(error))
+        if error.code == moqt::request_error::NOT_SUPPORTED
+            && error.reason == "track already has a publisher"
+            && error.details.is_empty())
+}
+
+/// Where a device is, and where two are that speak into it: every kind of
+/// place, seen from the device's relay.
+const PLACES: [[&str; 3]; 16] = [
+    ["c2", "c1", "c1"],
+    ["c2", "c1", "c3"],
+    ["c2", "c2", "c1"],
+    ["c2", "c1", "c2"],
+    ["c2", "c2", "c2"],
+    ["c2", "c1", "l3"],
+    ["c2", "l3", "c1"],
+    ["c2", "l2", "c2"],
+    ["c2", "c2", "l2"],
+    ["l3", "l3", "l3"],
+    ["l3", "l3", "c2"],
+    ["l3", "c2", "l3"],
+    ["l3", "l3", "c1"],
+    ["l3", "c1", "l3"],
+    ["l3", "l3", "l2"],
+    ["l3", "l2", "l3"],
+];
+
+impl Network {
+    fn named(&self, name: &str) -> &Named {
+        match name {
+            "c1" => &self.c1,
+            "c2" => &self.c2,
+            "c3" => &self.c3,
+            "l2" => &self.l2,
+            "l3" => &self.l3,
+            _ => &self.l4,
+        }
+    }
+
+    /// A device at c2, or below it at l3, that waits for who speaks to it.
+    async fn listening(
+        &self,
+        at: &str,
+        name: &str,
+    ) -> (
+        Session,
+        tokio::task::JoinHandle<Result<moqt_quic::Subscription, moqt_quic::Error>>,
+    ) {
+        let count = moqt_location::next_connect_count(0);
+        let device = device(&self.pki, self.named(at), name, count).await;
+        until(|| self.at(name, "c2")).await;
+        let waiting = self.c2.relay.stats().waiting;
+        let incoming = waiting_for(&device, name, b"audio-in");
+        until(|| self.c2.relay.stats().waiting > waiting).await;
+        (device, incoming)
+    }
+}
+
+/// Who speaks to a device has it until it ends: whoever comes second is
+/// refused and told so, wherever the three are, and the first one loses
+/// nothing. Then the second one may.
+#[tokio::test]
+async fn a_second_speaker_is_refused_until_the_first_one_ends() {
+    run(async {
+        let net = Rc::new(network().await);
+        let mut waiting = Vec::new();
+        for (number, places) in PLACES.into_iter().enumerate() {
+            let name = format!("xx/acme/site{number}/d");
+            let (device, incoming) = net.listening(places[0], &name).await;
+            waiting.push((places, name, device, incoming));
+        }
+        let mut cases = tokio::task::JoinSet::new();
+        for (places, name, device, incoming) in waiting {
+            let net = net.clone();
+            cases.spawn_local(async move {
+                let first = server(&net.pki, net.named(places[1])).await;
+                let second = server(&net.pki, net.named(places[2])).await;
+                let publication = speak_into(&first, &name).await.unwrap();
+                let mut incoming = within(incoming).await.unwrap().unwrap();
+                let heard = listen(&device);
+                let stop = Rc::new(Cell::new(false));
+                let speaking = speak(&first, 9, stop.clone());
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let answer = speak_into(&second, &name).await;
+                    assert!(
+                        told_taken(&answer),
+                        "{places:?}: {:?}",
+                        answer.map(|_| "taken")
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stop.set(true);
+                let sent = within(speaking).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                heard_all(&heard, sent).unwrap_or_else(|lost| panic!("{places:?}: {lost}"));
+
+                within(publication.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+                    .await
+                    .unwrap();
+                let done = within(incoming.done()).await.unwrap();
+                assert_eq!(done.status, moqt::publish_done::TRACK_ENDED, "{places:?}");
+                let incoming = waiting_for(&device, &name, b"audio-in");
+                let taken = async {
+                    loop {
+                        if let Ok(publication) = speak_into(&second, &name).await {
+                            return publication;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                let _publication = within(taken).await;
+                let _incoming = within(incoming).await.unwrap().unwrap();
+                signal(&second, 9, 0, name.as_bytes()).await;
+                assert_eq!(received(&device).await, name.as_bytes());
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            case.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Two that speak to a device at the same moment: one has it and is heard,
+/// the other is told so.
+#[tokio::test]
+async fn of_two_that_speak_at_once_one_is_heard_and_the_other_told() {
+    run(async {
+        let net = network().await;
+        for (number, places) in PLACES.into_iter().enumerate() {
+            let name = format!("xx/acme/site{number}/d");
+            let (device, incoming) = net.listening(places[0], &name).await;
+            let speakers = [
+                server(&net.pki, net.named(places[1])).await,
+                server(&net.pki, net.named(places[2])).await,
+            ];
+            let (first, second) = tokio::join!(
+                speak_into(&speakers[0], &name),
+                speak_into(&speakers[1], &name)
+            );
+            let _incoming = within(incoming).await.unwrap().unwrap();
+            let has_it = usize::from(first.is_err());
+            assert!(
+                [&first, &second][has_it].is_ok() && told_taken([&first, &second][1 - has_it]),
+                "{places:?}: {:?}, {:?}",
+                first.as_ref().map(|_| "taken"),
+                second.as_ref().map(|_| "taken")
+            );
+            signal(&speakers[has_it], 9, 0, name.as_bytes()).await;
+            assert_eq!(received(&device).await, name.as_bytes(), "{places:?}");
+        }
+    })
+    .await;
+}
+
+/// A speaker that moves to another relay in the call is no second one: it
+/// is taken there under its name, and nothing is lost.
+#[tokio::test]
+async fn a_speaker_that_moves_keeps_the_device_it_speaks_to() {
+    run(async {
+        let net = network().await;
+        let moves = [
+            ["c2", "c1", "c2"],
+            ["c2", "c2", "c1"],
+            ["c2", "c1", "c3"],
+            ["l3", "c2", "l3"],
+            ["l3", "l3", "c2"],
+            ["l3", "l3", "c1"],
+        ];
+        for (number, places) in moves.into_iter().enumerate() {
+            let name = format!("xx/acme/site{number}/d");
+            let (listener, incoming) = net.listening(places[0], &name).await;
+            let speaker = format!("yy/speaker/s{number}");
+            let count = moqt_location::next_connect_count(0);
+            let old = device(&net.pki, net.named(places[1]), &speaker, count).await;
+            let _old = speak_into(&old, &name).await.unwrap();
+            let _incoming = within(incoming).await.unwrap().unwrap();
+            let heard = listen(&listener);
+            let stop = Rc::new(Cell::new(false));
+            let via = Rc::new(RefCell::new((old.clone(), 9)));
+            let speaking = speak_via(via.clone(), Duration::from_millis(5), stop.clone());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let new = device(&net.pki, net.named(places[2]), &speaker, count + 1).await;
+            let _new = speak_into(&new, &name).await.expect("no second speaker");
+            *via.borrow_mut() = (new.clone(), 9);
+            old.close(0, "moved");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.set(true);
+            let sent = within(speaking).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            heard_all(&heard, sent).unwrap_or_else(|lost| panic!("{places:?}: {lost}"));
+        }
+    })
+    .await;
+}
+
 /// What a server that asked for tracks by prefix hears, taking each track
 /// it is offered.
 fn hears(server: &Session) -> Rc<RefCell<HashSet<Vec<u8>>>> {
@@ -2696,17 +2906,12 @@ async fn a_track_sent_after_a_device_that_has_it_from_another_sender_is_not_offe
         until(|| net.c1.relay.stats().tracks == 0).await;
 
         // A second sender at c1: the watcher takes it, c2 refuses it as it
-        // has the track, and c1 leaves it at that.
+        // has the track, so the sender is refused, and c1 leaves it at that.
         let second = server(&net.pki, &net.c1).await;
-        let _second = within(second.publish(
-            ns(TARGET),
-            b"in".to_vec(),
-            9,
-            Parameters::default(),
-            properties(),
-        ))
-        .await
-        .unwrap();
+        let none = Parameters::default();
+        let publishing = second.publish(ns(TARGET), b"in".to_vec(), 9, none, properties());
+        let answer = within(publishing).await;
+        assert!(told_taken(&answer), "{:?}", answer.map(|_| "taken"));
         let _watched = within(watching).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(net.c1.relay.stats().offered_after, 0);
@@ -2743,51 +2948,98 @@ async fn a_track_its_device_dropped_is_offered_again_after_waits_that_grow() {
     .await;
 }
 
-/// A device has a track from a sender at another core relay, and a second
-/// one sends it the same from a third, where a watcher takes it and lets it
-/// go: it is offered to the device again after waits that grow too. Each
-/// refusal used to begin them anew.
+/// A speaker that says it is the one who has the device, by the property
+/// that relays pass on between them, is refused like any other.
 #[tokio::test]
-async fn a_track_its_device_has_from_another_is_offered_again_after_waits_that_grow() {
+async fn a_speaker_that_gives_anothers_name_is_refused() {
     run(async {
         let net = network().await;
         let count = moqt_location::next_connect_count(0);
-        let target = device(&net.pki, &net.c2, TARGET, count).await;
-        until(|| net.at(TARGET, "c2")).await;
-        let held = waiting_for(&target, TARGET, b"in");
-        until(|| net.c2.relay.stats().waiting == 1).await;
-        let first = server(&net.pki, &net.c1).await;
-        let none = Parameters::default();
-        let publishing = first.publish(ns(TARGET), b"in".to_vec(), 9, none, properties());
-        let _first = within(publishing).await.unwrap();
-        let _subscription = within(held).await.unwrap().unwrap();
+        let places = [(&net.c1, &net.c2), (&net.c2, &net.c1), (&net.c1, &net.l3)];
+        for (number, (one, two)) in places.into_iter().enumerate() {
+            let name = format!("xx/acme/site{number}/d");
+            let (listener, incoming) = net.listening("c2", &name).await;
+            let first_name = format!("yy/speaker/s{number}");
+            let first = device(&net.pki, one, &first_name, count).await;
+            let _first = speak_into(&first, &name).await.unwrap();
+            let _incoming = within(incoming).await.unwrap().unwrap();
 
-        // The watcher refuses the first one's, and takes the second one's.
-        let watcher = server(&net.pki, &net.c3).await;
-        let watching = watcher.subscribe_tracks(ns("xx/acme"), Parameters::default());
-        let _watch = within(watching).await.unwrap();
-        let incoming = within(watcher.accept_request()).await.unwrap();
-        let request = within(incoming.request()).await.unwrap();
-        let refused = moqt::RequestError {
-            code: moqt::request_error::UNINTERESTED,
-            retry_interval: 0,
-            reason: "not this one".to_string(),
-            details: Vec::new(),
-        };
-        let refusing = request.expect("a request").reject(refused);
-        within(refusing).await.unwrap();
-        until(|| net.c3.relay.stats().tracks == 0).await;
-        let second = server(&net.pki, &net.c3).await;
-        let none = Parameters::default();
-        let publishing = second.publish(ns(TARGET), b"in".to_vec(), 9, none, properties());
-        let (sent, watched) = tokio::join!(within(publishing), take_any(&watcher));
-        let _second = sent.unwrap();
+            let second = device(&net.pki, two, &format!("yy/other/s{number}"), count).await;
+            let says = moqt::message::PUBLISHER_PROPERTY;
+            let lie = vec![KeyValue::Bytes(says, first_name.into_bytes())];
+            let (track, none) = (b"audio-in".to_vec(), Parameters::default());
+            let answer = within(second.publish(ns(&name), track, 9, none, lie)).await;
+            assert!(
+                told_taken(&answer),
+                "{number}: {:?}",
+                answer.map(|_| "taken")
+            );
+            signal(&first, 9, 0, b"still heard").await;
+            assert_eq!(received(&listener).await, b"still heard");
+        }
+        let _ = (&net.c3, &net.l2, &net.l4);
+    })
+    .await;
+}
 
-        drop(watched);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let offered = net.c3.relay.stats().offered_after;
-        assert!((2..10).contains(&offered), "offered {offered} times");
-        let _ = (&net.l2, &net.l3, &net.l4);
+/// A second speaker at a relay below, where somebody listens to it: it is
+/// refused and told so, not taken there and cut off without a word.
+#[tokio::test]
+async fn a_second_speaker_that_is_listened_to_is_refused_all_the_same() {
+    run(async {
+        let net = network().await;
+        for (number, (place, relay)) in [("beside", &net.c3), ("below another", &net.l2)]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("xx/acme/site{number}/d");
+            let (device, incoming) = net.listening("c2", &name).await;
+            let first = server(&net.pki, &net.c2).await;
+            let _first = speak_into(&first, &name).await.unwrap();
+            let _incoming = within(incoming).await.unwrap().unwrap();
+            // The listener takes the second one's track, not the first one's.
+            let listener = server(&net.pki, relay).await;
+            let _watch = watch(&listener, &name).await;
+            let (second_speaks, taken) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+            let listening = {
+                let (second_speaks, taken) = (second_speaks.clone(), taken.clone());
+                spawn_local(async move {
+                    let mut subscriptions = Vec::new();
+                    while let Ok(incoming) = listener.accept_request().await {
+                        let Ok(Some(request)) = incoming.request().await else {
+                            continue;
+                        };
+                        if second_speaks.get() {
+                            subscriptions.push(request.accept_publish().await);
+                            taken.set(taken.get() + 1);
+                        } else {
+                            let refused = moqt::RequestError {
+                                code: moqt::request_error::UNINTERESTED,
+                                retry_interval: 0,
+                                reason: "not this one".to_string(),
+                                details: Vec::new(),
+                            };
+                            let _ = request.reject(refused).await;
+                        }
+                    }
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            until(|| relay.relay.stats().tracks == 0).await;
+            second_speaks.set(true);
+            let second = server(&net.pki, relay).await;
+            let answer = speak_into(&second, &name).await;
+            assert!(
+                told_taken(&answer),
+                "{place}: {:?}",
+                answer.map(|_| "taken")
+            );
+            until(|| taken.get() == 1).await;
+            listening.abort();
+            signal(&first, 9, 0, b"still heard").await;
+            assert_eq!(received(&device).await, b"still heard");
+        }
+        let _ = (&net.c1, &net.l3, &net.l4);
     })
     .await;
 }
@@ -3213,7 +3465,7 @@ async fn a_server_that_moves_during_a_call_is_taken_once_its_old_track_ends() {
         let new = server(&net.pki, &net.c3).await;
         match within(send_in(&new)).await {
             Err(moqt_quic::Error::Refused(error)) => {
-                assert_eq!(error.code, moqt::request_error::UNINTERESTED)
+                assert_eq!(error.code, moqt::request_error::NOT_SUPPORTED)
             }
             other => panic!("not refused: {:?}", other.map(|_| ())),
         }

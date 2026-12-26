@@ -19,11 +19,12 @@ before the latest changes to the memory a connection takes.
   sends its whole list, though the server may have most of it.
 - **A relay of several cores** cannot yet link up to a relay above or answer
   local discovery: relays below run on one core.
-- **A server in a call that moves** is not followed without a gap: its track
-  from the new relay is taken a few milliseconds after the old one ends. A
-  server in a call at a draining relay is not moved; its call ends with the
-  relay. The same when the server's own relay dies: its calls are lost, unless
-  the server connects again and publishes anew.
+- **A server in a call that moves** to another core relay keeps the call, but
+  where neither relay is the device's own, the new one is heard only once the
+  old track has ended: a few milliseconds of voice may be lost. A server in a
+  call at a draining relay is not moved: its call ends with the relay. The
+  same when the server's own relay dies: its calls are lost, unless the server
+  connects again and publishes anew.
 - **Directors** send devices only where they ask; they do not yet move
   devices that are already connected to a better relay.
 - **A hard limit of calls per core.** A relay can be given a soft limit of

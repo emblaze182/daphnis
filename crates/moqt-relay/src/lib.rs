@@ -154,6 +154,17 @@
 //!   tracks, and what comes over the link the device is reached through,
 //!   which the relay below delivers itself.
 //!
+//! - **One speaker to a device:** a track in a namespace other than its
+//!   publisher's own carries the publisher's certified name from relay to
+//!   relay, as a property that no publisher sets itself and nobody else is
+//!   told. Whoever publishes the same track meanwhile under another name is
+//!   refused, wherever the two are: before a publisher is accepted, the
+//!   relay above, the device's core relay, or the relay below that the
+//!   device is at is offered the track, and says if it has another. The same
+//!   name is the same publisher on the move: it is taken at once where it
+//!   comes to the device's own relay, and stands by for its old track
+//!   elsewhere.
+//!
 //! - **Being found on the local network:** a named relay may
 //!   answer devices that ask for local relays by multicast
 //!   ([`Relay::answer_discovery`], [`discovery`]), and announces itself
@@ -174,7 +185,7 @@
 //! - One publisher per track: the session that announced the longest
 //!   matching namespace last, or the first to PUBLISH it. The draft wants
 //!   every matching publisher subscribed (7.7). A second PUBLISH for a
-//!   track is refused.
+//!   track is refused, unless it is the same publisher's from elsewhere.
 //! - A PUBLISH is answered once a subscriber is ready for its objects, so
 //!   none is lost; the draft answers it first (7.7).
 //! - A session holds a track once: a second SUBSCRIBE for it is refused
@@ -206,7 +217,7 @@ mod turns;
 
 use bytes::Bytes;
 use links::{Health, HopRules, Link, LinkStatus, Sample};
-use moqt::message::{REACH_OPTION, UNSUPPORTED_PROPERTY_DETAIL};
+use moqt::message::{PUBLISHER_PROPERTY, REACH_OPTION, TAKEN_DETAIL, UNSUPPORTED_PROPERTY_DETAIL};
 use moqt::session::{is_reserved, Close, Reach, RequestKind, Role};
 use moqt::{
     publish_done, request_error, reset, session_error, Filter, KeyValue, Location, Message,
@@ -312,6 +323,69 @@ pub(crate) fn not_understood(properties: &[KeyValue]) -> Option<RequestError> {
             "track needs an extension this relay lacks",
         )
     })
+}
+
+/// Who publishes a track, by its properties (`Hub::signed`); none for a
+/// track in its publisher's own namespace.
+fn publisher_of(properties: &[KeyValue]) -> Option<&[u8]> {
+    properties.iter().find_map(|property| match property {
+        KeyValue::Bytes(PUBLISHER_PROPERTY, name) => Some(&name[..]),
+        _ => None,
+    })
+}
+
+/// The refusal of a track that nobody takes.
+fn nobody_listens() -> RequestError {
+    refusal(request_error::UNINTERESTED, "nobody listens")
+}
+
+/// What a relay that decides who publishes a track said to our offer of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Said {
+    /// It takes the track, or has it already.
+    Has,
+    /// Nobody there wants it now, or the answer was no word on the track, as
+    /// its session broke or drains: it may be offered again.
+    NotNow,
+    /// Somebody else publishes the track there.
+    Another,
+}
+
+impl Said {
+    fn by(error: &Error) -> Said {
+        match error {
+            Error::Refused(refused)
+                if refused
+                    .details
+                    .iter()
+                    .any(|detail| detail.kind() == TAKEN_DETAIL) =>
+            {
+                Said::Another
+            }
+            Error::Refused(refused)
+                if !matches!(
+                    refused.code,
+                    request_error::UNINTERESTED
+                        | request_error::GOING_AWAY
+                        | request_error::UNAVAILABLE
+                        | request_error::TIMEOUT
+                ) =>
+            {
+                Said::Has
+            }
+            _ => Said::NotNow,
+        }
+    }
+}
+
+/// The answer to an offer, once it is there.
+type Answer = watch::Receiver<Option<Said>>;
+
+/// Waits for what a relay says to an offer. One dropped unanswered was not
+/// needed: the relay has the track.
+async fn said(answer: &mut Answer) -> Said {
+    let said = answer.wait_for(Option::is_some).await;
+    said.ok().and_then(|said| *said).unwrap_or(Said::Has)
 }
 
 /// The track properties OBJECT_DELIVERY_TIMEOUT and
@@ -1322,10 +1396,8 @@ struct Target {
     asked: Rc<Parameters>,
     skips: Option<Skips>,
     grants: Option<GrantsWatch>,
-    /// For one that waits to know: told true if the session took the
-    /// track, or refused it for any reason but that nobody listens there
-    /// (as when it has the track already, from us over another link).
-    answered: Option<oneshot::Sender<bool>>,
+    /// For one that waits to know what the session said.
+    answered: Option<watch::Sender<Option<Said>>>,
 }
 
 /// A device's grants, as they change with the rules.
@@ -3464,6 +3536,76 @@ impl Hub {
         joined
     }
 
+    /// The refusal of a track that somebody else publishes; a relay is told
+    /// so in a way that it can tell from others.
+    fn taken_by_another(&self, session_id: u64) -> RequestError {
+        let details = match self.relays(session_id) {
+            true => vec![KeyValue::Int(TAKEN_DETAIL, 1)],
+            false => Vec::new(),
+        };
+        RequestError {
+            details,
+            ..refusal(
+                request_error::NOT_SUPPORTED,
+                "track already has a publisher",
+            )
+        }
+    }
+
+    /// The relay below that the device of a namespace is reached through.
+    fn relay_below_to(&self, namespace: &Namespace) -> Option<(u64, Session)> {
+        let device = namespace.fields().join(&b'/');
+        let through = self.locations.as_ref()?.feed.reached_through(&device)?;
+        let below = self.relays_below.borrow().get(&through).cloned();
+        below.map(|session| (through, session))
+    }
+
+    /// The properties of a track that `session_id` publishes, with its
+    /// certified name where the track is not in its own namespace, so that
+    /// every relay on the way knows whose it is. What a publisher says of
+    /// that itself does not count; what a relay says is passed on. A session
+    /// without such a name is known by this relay's and its number here.
+    fn signed(
+        &self,
+        session_id: u64,
+        namespace: &Namespace,
+        mut properties: Vec<KeyValue>,
+    ) -> Vec<KeyValue> {
+        if self.relays(session_id) {
+            return properties;
+        }
+        properties.retain(|property| property.kind() != PUBLISHER_PROPERTY);
+        let (devices, servers) = (self.own_names.borrow(), self.renewal_paths.borrow());
+        let name = match devices.get(&session_id).or(servers.get(&session_id)) {
+            Some(own) if own.is_prefix_of(namespace) => return properties,
+            Some(own) => own.fields().join(&b'/'),
+            None => {
+                let (relay, core) = self.own_place().unwrap_or_default();
+                format!("?{relay}/{}/{session_id}", core.unwrap_or_default()).into_bytes()
+            }
+        };
+        properties.push(KeyValue::Bytes(PUBLISHER_PROPERTY, name));
+        properties
+    }
+
+    /// The properties of a track as a session is told them: who publishes it
+    /// is between relays.
+    fn told(&self, session_id: u64, mut properties: Vec<KeyValue>) -> Vec<KeyValue> {
+        if !self.relays(session_id) {
+            properties.retain(|property| property.kind() != PUBLISHER_PROPERTY);
+        }
+        properties
+    }
+
+    /// Whether a track has a publisher now other than the one that these
+    /// properties name.
+    fn has_another(&self, name: &TrackName, properties: &[KeyValue]) -> bool {
+        let state = self.state.borrow();
+        let id = state.by_name.get(name);
+        id.and_then(|id| state.tracks.get(id))
+            .is_some_and(|track| other_publisher(track, properties))
+    }
+
     /// Whether a peer that watches here wants a track that is here, not from
     /// another peer, and that it does not have from here.
     fn peer_still_wants(&self, track_id: u64, session_id: u64) -> bool {
@@ -5071,6 +5213,11 @@ async fn relink(
     let Ok(Ok(subscription)) = answer else {
         return moving.undo(&hub);
     };
+    // Somebody else publishes it there: it stays with who has it.
+    let properties = hub.signed(to.0, &moving.name.0, subscription.properties.clone());
+    if hub.has_another(&moving.name, &properties) {
+        return moving.undo(&hub);
+    }
     let uplink = (to.0, subscription.track_alias);
     let arrivals = Arrivals::count(&hub, uplink);
     if !moving.expect(&hub, uplink) {
@@ -5139,7 +5286,7 @@ impl Upstream {
         let unanswered = Unanswered::new(&self.hub, self.publisher_id);
         let subscribing = tokio::time::timeout(
             UPSTREAM_TIMEOUT.max(wait.unwrap_or_default()),
-            publisher.subscribe(name.0, name.1, parameters),
+            publisher.subscribe(name.0.clone(), name.1, parameters),
         );
         let answer = tokio::select! {
             answer = subscribing => answer,
@@ -5218,8 +5365,9 @@ impl Upstream {
         let uplink = (self.publisher_id, subscription.track_alias);
         let mut arrivals = Arrivals::count(&self.hub, uplink);
         drop(unanswered);
-        self.hub
-            .set_published(self.id, subscription.properties.clone());
+        let properties = subscription.properties.clone();
+        let properties = self.hub.signed(self.publisher_id, &name.0, properties);
+        self.hub.set_published(self.id, properties);
         tokio::select! {
             done = self.hub.done(self.id, &mut subscription) => {
                 if let Ok(done) = &done {
@@ -7121,7 +7269,7 @@ async fn subscribe(
             largest_object: hub.largest(track_id),
             ..Parameters::default()
         },
-        properties,
+        properties: hub.told(session_id, properties),
     };
     let Ok(mut responder) = request.accept(accepted).await else {
         hub.leave(track_id, session_id);
@@ -7311,7 +7459,7 @@ impl Hub {
             };
             live
         };
-        let (answered, answer) = oneshot::channel();
+        let (answered, mut answer) = watch::channel(None);
         let target = Target {
             session_id: peer_id,
             session: peer,
@@ -7321,7 +7469,7 @@ impl Hub {
             answered: Some(answered),
         };
         self.offer(track_id, &properties, vec![target]);
-        answer.await.unwrap_or(false)
+        said(&mut answer).await != Said::NotNow
     }
 
     /// Whether a track sent after a device still goes to its place: here,
@@ -7345,6 +7493,14 @@ impl Hub {
                 .any(|subscriber| subscriber.session_id == session_id)
         })
     }
+}
+
+/// Whether a track comes from a publisher other than the one that these
+/// properties name.
+fn other_publisher(track: &Track, properties: &[KeyValue]) -> bool {
+    track.uplink.is_some()
+        && matches!(&*track.status.borrow(), Status::Live(theirs)
+            if publisher_of(theirs) != publisher_of(properties))
 }
 
 /// Whether a track left with nobody is kept for the device it is sent
@@ -7382,7 +7538,7 @@ async fn follow_device(
     track_id: u64,
     device: Vec<u8>,
     mut place: Place,
-    placed: Option<oneshot::Receiver<bool>>,
+    placed: Option<Answer>,
 ) {
     let Some(locator) = hub.locator.borrow().clone() else {
         return;
@@ -7405,8 +7561,8 @@ async fn follow_device(
     // only there is the track offered again, and only after the wait.
     let mut confirmed = placed.is_none();
     let mut taken = match placed {
-        Some(answer) => tokio::select! {
-            taken = answer => taken.unwrap_or(true),
+        Some(mut answer) => tokio::select! {
+            said = said(&mut answer) => said != Said::NotNow,
             _ = track_over(&mut status, Duration::ZERO) => return,
         },
         None => place.0.is_empty() || hub.own_place().as_ref() == Some(&place),
@@ -7738,7 +7894,14 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
     }
     let key = (namespace.clone(), name.clone());
     let uplink = (session_id, *track_alias);
-    let properties = properties.clone();
+    let properties = hub.signed(session_id, namespace, properties.clone());
+    // Who publishes a track has it until it ends: whoever comes second is
+    // refused, wherever the two are. The same one may come another way.
+    // Asked again after each wait below, as another may have come meanwhile.
+    if hub.has_another(&key, &properties) {
+        let _ = request.reject(hub.taken_by_another(session_id)).await;
+        return;
+    }
 
     // The relay below offers again, over another of its links, a track it
     // sends us: the track moves to the new link. A track we get
@@ -7758,10 +7921,9 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
                 source != session_id && hub.peer_sessions.borrow().contains(&source)
             })
     };
-    // A track another relay sends us, as it is watched here, stays where we
-    // get it from for now: the other one stands by. Not one sent into a
-    // device that is here: who sends it from a second place is refused, and
-    // so knows that it is not heard yet.
+    // A track another relay sends us stays where we get it from for now:
+    // the other one stands by, as for a publisher that moved between two
+    // other relays.
     let routed = hub.routes_itself(session_id);
     if below {
         hub.make_way(&key).await;
@@ -7772,11 +7934,13 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
         state.by_name.get(&key).copied().and_then(|id| {
             let track = state.tracks.get(&id)?;
             let (publisher, _) = track.uplink.filter(|_| track.moving.is_none())?;
+            if other_publisher(track, &properties) {
+                return None;
+            }
             let at_once = siblings.contains(&publisher)
                 || (below && hub.routes_itself(publisher))
                 || looked_up_elsewhere(track.source);
-            let into_device = after_device && hub.routes_itself(publisher);
-            let stands_by = routed && publisher != session_id && !into_device;
+            let stands_by = routed && publisher != session_id;
             (at_once || stands_by).then_some((id, !at_once))
         })
     };
@@ -7784,7 +7948,11 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
         hub.settled(id).await;
         // Not one that lost its source meanwhile: it is looked for, and
         // taken below like any other.
-        if let Some(moving) = hub.begin_move(id) {
+        let moving = match hub.has_another(&key, &properties) {
+            true => None,
+            false => hub.begin_move(id),
+        };
+        if let Some(moving) = moving {
             if !stands_by && (below && hub.siblings(session_id).is_empty() || after_device) {
                 add(&hub.taken_over, 1);
             }
@@ -7803,8 +7971,15 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
     // The track is ours to fill if subscribers wait for it, or if it is
     // new and somebody asked for the tracks of its namespace.
     let above = hub.upstream_for(session_id);
-    // The device's core relay's answer to our first offer there.
-    let mut placed = None;
+    // A track in somebody else's namespace may have another publisher that
+    // is not known here. Relays that would know are offered it, and their
+    // answers waited for: the one above, the core relay of the device whose
+    // namespace it is, or the relay below that the device is at.
+    let foreign = publisher_of(&properties).is_some();
+    let below_to = foreign.then(|| hub.relay_below_to(namespace)).flatten();
+    let below_to =
+        below_to.filter(|(id, _)| *id != session_id && !hub.siblings(session_id).contains(id));
+    let mut answers: Vec<Answer> = Vec::new();
     let started = {
         let mut state = hub.state.borrow_mut();
         let known = state.by_name.get(&key).copied();
@@ -7833,6 +8008,14 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
         let track_id = match known {
             Some(id) if taken_over => Ok(id),
             Some(id) if state.waiting.remove(&key) => Ok(id),
+            Some(id)
+                if state
+                    .tracks
+                    .get(&id)
+                    .is_some_and(|track| other_publisher(track, &properties)) =>
+            {
+                Err(hub.taken_by_another(session_id))
+            }
             Some(_) => Err(refusal(
                 request_error::NOT_SUPPORTED,
                 "track already has a publisher",
@@ -7849,14 +8032,13 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
                 // a device.
                 let to_device = following
                     .as_ref()
-                    .and_then(|following| following.peer.as_ref())
-                    .map(|route| {
-                        let (answered, answer) = oneshot::channel();
-                        placed = Some(answer);
-                        (route, Some(answered))
+                    .and_then(|following| following.peer.as_ref());
+                for (route_id, route) in above.iter().chain(to_device).chain(&below_to) {
+                    let answered = foreign.then(|| {
+                        let (answered, answer) = watch::channel(None);
+                        answers.push(answer);
+                        answered
                     });
-                let routes = above.iter().map(|route| (route, None)).chain(to_device);
-                for ((route_id, route), answered) in routes {
                     // Already a subscriber: the answer dropped counts as
                     // taken.
                     if !track.subscribers.iter().any(|s| s.session_id == *route_id) {
@@ -7882,7 +8064,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
             };
             let Some(waits) = waits else {
                 state.remove_track(id);
-                return Err(refusal(request_error::UNINTERESTED, "nobody listens"));
+                return Err(nobody_listens());
             };
             state.uplinks.insert(uplink, id);
             Ok((id, targets, waits))
@@ -7901,14 +8083,25 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
     hub.offer(track_id, &properties, targets);
 
     // The publisher may send as soon as it has our answer, so the answer
-    // waits until one subscriber can take objects.
-    let taken = tokio::select! {
-        () = std::future::ready(()), if live => Ok(()),
-        taken = tokio::time::timeout(UPSTREAM_TIMEOUT, ready.notified()) => {
-            taken.map_err(|_| refusal(request_error::UNINTERESTED, "nobody listens"))
+    // waits until one subscriber can take objects, and until the relays that
+    // would know of another publisher have answered, if they do soon.
+    let ready = async {
+        if !live {
+            let ready = tokio::time::timeout(UPSTREAM_TIMEOUT, ready.notified());
+            ready.await.map_err(|_| nobody_listens())?;
         }
+        let answered = async {
+            for answer in &mut answers {
+                said(answer).await;
+            }
+        };
+        let _ = tokio::time::timeout(ASK_AGAIN_MAX, answered).await;
+        Ok(())
+    };
+    let taken = tokio::select! {
+        ready = ready => ready,
         // Everybody left, or refused.
-        _ = cancel.notified() => Err(refusal(request_error::UNINTERESTED, "nobody listens")),
+        _ = cancel.notified() => Err(nobody_listens()),
         // It took its offer back, or left: no end of the track, and the
         // next one to offer it finds it free.
         () = request.cancelled() => return hub.source_ended(track_id, uplink, true),
@@ -7917,6 +8110,12 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
             Err(refusal(request_error::UNAUTHORIZED, "no longer allowed"))
         }
     };
+    // Given up by the offer that heard of it (`offer`).
+    let another = |answer: &Answer| *answer.borrow() == Some(Said::Another);
+    if answers.iter().any(another) {
+        let _ = request.reject(hub.taken_by_another(session_id)).await;
+        return;
+    }
     if let Err(refused) = taken {
         if refused.code == request_error::UNAUTHORIZED {
             // Not ended by its publisher: as below.
@@ -7940,7 +8139,7 @@ async fn publish(hub: Rc<Hub>, session_id: u64, mut request: Request, mut guard:
             track_id,
             following.device,
             following.place,
-            placed,
+            following.peer.and(answers.pop()),
         ));
     }
     tokio::select! {
@@ -7975,12 +8174,12 @@ async fn offer(
     // Offered under a prefix the session may hear, so allowed now; it
     // ends if the rules change.
     let mut guard = Guard::new(target.grants.clone(), Some(Want::Subscribe(name.0.clone())));
-    let mut refused_settled = false;
+    let mut refused = Said::NotNow;
     let mut wait = ASK_AGAIN;
     let paused = target.asked.paused == Some(true);
-    let properties = match target.asked.include_properties {
+    let told = match target.asked.include_properties {
         Some(false) => Vec::new(),
-        _ => properties,
+        _ => hub.told(target.session_id, properties.clone()),
     };
     let publication = loop {
         let parameters = Parameters {
@@ -7993,7 +8192,7 @@ async fn offer(
             name.1.clone(),
             track_id,
             parameters,
-            properties.clone(),
+            told.clone(),
         );
         match tokio::time::timeout(UPSTREAM_TIMEOUT, publishing).await {
             Ok(Ok(publication)) => break Some(publication),
@@ -8011,25 +8210,14 @@ async fn offer(
                 }
             }
             Ok(Err(error)) => {
-                // Not when it is wanted there later, or the answer was no
-                // word on the track: its session broke, or drains.
-                refused_settled = matches!(
-                    &error,
-                    Error::Refused(refused) if !matches!(
-                        refused.code,
-                        request_error::UNINTERESTED
-                            | request_error::GOING_AWAY
-                            | request_error::UNAVAILABLE
-                            | request_error::TIMEOUT
-                    )
-                );
+                refused = Said::by(&error);
                 break None;
             }
             Err(_) => {
                 // No stream to send it on, or no answer: the session can
                 // subscribe by itself (3.6.3).
                 if let Some(skips) = &target.skips {
-                    skips.tell(name);
+                    skips.tell(name.clone());
                 }
                 break None;
             }
@@ -8049,10 +8237,15 @@ async fn offer(
     });
     let joined = hub.offer_answered(track_id, accepted);
     if let Some(answered) = target.answered {
-        let took = joined.is_some()
-            || publication.is_some() && hub.subscribes(track_id, target.session_id)
-            || refused_settled;
-        let _ = answered.send(took);
+        let has = joined.is_some()
+            || publication.is_some() && hub.subscribes(track_id, target.session_id);
+        let said = if has { Said::Has } else { refused };
+        answered.send_replace(Some(said));
+        // Its publisher here loses it, unless that is another one by now, and
+        // who waits for it here gets it from where the other one is.
+        if said == Said::Another && !hub.has_another(&name, &properties) {
+            hub.source_gone(track_id);
+        }
     }
     let Some(mut publication) = publication else {
         return;
@@ -9426,7 +9619,9 @@ async fn take_over_publish(
     // relay's own, and those that watch here are to have it from here.
     let routed = hub.routes_itself(uplink.0);
     let targets = hub.state.borrow().targets(moving.id, uplink.0, routed);
-    hub.offer(moving.id, &subscription.properties, targets);
+    let properties = subscription.properties.clone();
+    let properties = hub.signed(uplink.0, &moving.name.0, properties);
+    hub.offer(moving.id, &properties, targets);
     if stands_by && !moving.stand_by(&hub, uplink, &mut subscription).await {
         return;
     }
