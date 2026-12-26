@@ -1179,10 +1179,7 @@ pub async fn serve(endpoint: quinn::Endpoint, enrollment: Arc<Enrollment>) {
 
 async fn answer(enrollment: &Enrollment, connection: quinn::Connection) {
     let from = connection.remote_address();
-    let shown = connection
-        .peer_identity()
-        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .and_then(|chain| chain.first().map(|certificate| certificate.to_vec()));
+    let shown = device_auth::peer_certificate(&connection);
     let wait = Duration::from_secs(10);
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(wait, connection.accept_bi()).await
     else {
@@ -1303,10 +1300,10 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 /// What the door does with a request, by what the
 /// client showed: a birth certificate from the factory CA enrolls with its
 /// request; the provisioner's certificate asks `code ROLE NAME` for an
-/// enrollment code; no certificate sends `enroll CODE`, a line feed and
-/// its request. Any other certificate is not for this door: a device or
-/// relay with a valid one renews over MoQT. Gives what was done, and the
-/// certificate or the code.
+/// enrollment code, unless it is blocked; no certificate, or one that has
+/// ended, sends `enroll CODE`, a line feed and its request. Any other
+/// certificate is not for this door: a device or relay with a valid one
+/// renews over MoQT. Gives what was done, and the certificate or the code.
 fn door(
     enrollment: &Enrollment,
     shown: Option<&[u8]>,
@@ -1351,6 +1348,8 @@ fn door(
                 return Err("code ROLE NAME".into());
             };
             let role = ServerRole::from_label(role).ok_or("unknown role")?;
+            let full_name = device_auth::server_name(ServerRole::Provisioner, &provisioner);
+            enrollment.not_blocked(&provisioner, &full_name)?;
             let code = enrollment.enrollment_code(role, name)?;
             Ok((
                 format!(

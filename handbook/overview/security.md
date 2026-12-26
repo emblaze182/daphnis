@@ -194,7 +194,7 @@ exchange](../running/relay/post-quantum.md).
 |---|---|---|
 | copies a device's certificate but not its key | nothing | TLS proves the key |
 | steals a device's key | that device's name, until the name is blocked and its last certificate ends | the thief can renew as the device can; renewals through two relays within ten minutes are refused and raise a clone alert |
-| runs a site relay or gateway | the traffic of its own devices; no other device's name or certificate | per-hop encryption; renewals signed by the device; the relay's list of what it serves |
+| runs a site relay or gateway | the traffic of its own devices, and of those the directors send it if it reports to them ([below](#where-the-protection-ends)); no other device's name or certificate | per-hop encryption; renewals signed by the device; the relay's list of what it serves |
 | answers DNS or local discovery falsely | one failed connect | the certificate decides, never the answer |
 | sends a device to a relay of their own | nothing | the device checks the name it was told to find |
 | floods a relay with handshakes | new devices refused while it lasts; those connected, and their calls, go on | limits before the handshake; forged addresses are not filtered ([below](#where-the-protection-ends)) |
@@ -208,6 +208,12 @@ exchange](../running/relay/post-quantum.md).
   through it. What must stay secret even from relays, or be proven to come
   from its sender, must be encrypted or signed by the device and the server
   themselves. Software images are, by their maker.
+- **Directors believe what relays report.** They do not read what a relay's
+  certificate lets it serve. Whoever holds a site relay's key can report to
+  the directors as a near relay with little load, be sent devices of other
+  sites, and see what they send. Going up, the relay above still takes nothing
+  in those devices' names from it. The network is meant for one owner, whose
+  relays are all their own.
 - **Servers are trusted.** A call server's or a director's session is not held
   to a list of names at a relay. Whoever takes one over can publish and
   subscribe under other names there, and can block software updates, though
@@ -218,7 +224,9 @@ exchange](../running/relay/post-quantum.md).
   the devices behind it run out.
 - **Blocking is not immediate.** A blocked device keeps working until its
   certificate ends, up to 30 days (30 for a site relay, 7 for other servers).
-  Shorter lifetimes shorten that, at the cost of more renewals.
+  Shorter lifetimes shorten that, at the cost of more renewals. A blocked
+  provisioner gets no new enrollment codes from that moment on; one it already
+  has works for up to 15 minutes.
 - **A stolen issuer key** is the worst case: every relay and server must be
   given a new issuer's certificate, and every device must enroll again with
   its birth certificate. A spare issuer, trusted in advance so the switch

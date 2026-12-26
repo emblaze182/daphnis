@@ -99,6 +99,10 @@ to learn of each other (see [Adding a director](#adding-a-director)).
 - Only a server with a certificate from the working issuer whose role is
   `core-relay` or `relay` may report. Its name is taken from that
   certificate, never from the report.
+- A relay that reports may be given to any asker: the director does not read
+  what its certificate lets it serve. So a concentrator that reports needs a
+  certificate that covers every device the directors may send it (`serves **`
+  covers all); the relay above refuses the names it does not cover.
 - A relay is forgotten when its session ends, or when it has reported
   nothing for `--silent-after` seconds.
 - A relay that drains is given to no asker.

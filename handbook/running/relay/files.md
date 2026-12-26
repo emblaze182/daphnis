@@ -39,10 +39,19 @@ xx/acme/site7/*       subscribe   xx/acme/site9/**
   `{up:N}` (N levels up). A request for everything under a prefix is
   allowed only by a pattern ending in `**`.
 
+**An announcement covers everything below its name.** `publish xx/acme/site7`
+lets a device publish tracks in exactly that name, but also announce it, and
+the relay then asks that device for the tracks of `xx/acme/site7/d7` too, if
+`d7` has not published or announced them. Write such a rule only for a device
+that may answer for all of them.
+
 Every device may always publish and subscribe in its own name
 (`{self}/**`). The file adds to that, and whatever no rule allows is
-refused. When the file changes, requests it no longer allows are ended.
-Without the file, a device has only its own name. Besides, every device
+refused. When the file changes, requests it no longer allows are ended. A
+track that already flows because a device announced its namespace goes on
+until nobody listens to it any more or the device's session ends; nothing
+new is asked of that device there. Without the file, a device has only its
+own name. Besides, every device
 may subscribe to `.relay/directors`, which a relay that reports to
 directors serves itself (see [Reporting to the directors](relay-options.md#reporting-to-the-directors)).
 

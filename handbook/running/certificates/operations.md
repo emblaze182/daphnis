@@ -10,7 +10,7 @@
 | `issuer.key.pem` | Its key. The most valuable file. Back it up and keep it private |
 | `inventory.txt` | What each server's certificate says. See [Enrollment](enrollment.md#the-inventory) |
 | `servers/<role>/` | The last certificate given to each server, which renewals copy |
-| `blocked.txt` | Names and serials given no certificate any more, at the door or by renewal. The commands run by hand (`issuer server`, `issuer provisioner`) do not check it |
+| `blocked.txt` | Names and serials given no certificate any more, at the door or by renewal, and no enrollment code. The commands run by hand (`issuer server`, `issuer provisioner`) do not check it |
 | `enrolled.log` | Every certificate given to a device, server or provisioner, one line each with how: at the door (`birth`, `code enrollment`, `provisioner renewal`), by renewal over the relays (`renewal`, `server renewal`), and by the `server` (`first`) and `provisioner` commands |
 | `alerts.log` | Alerts, read by `status` |
 | `codes.key` | The key that signs enrollment codes |
@@ -74,12 +74,15 @@ issuer block --network relay-net --dir issuer --reason "lost" xx/acme/site1/d7
 - Blocking twice changes nothing.
 - A server is blocked by its short name in every role: `block c1` stops
   the renewal of `c1.core-relay` and of `c1.location-server` alike.
+- A blocked provisioner gets no enrollment codes from that moment on. A code
+  it got before works until it expires, 15 minutes at most. A server that
+  enrolled with one has a certificate of its own: block it by its own name.
 - To lift a block, delete its line from `blocked.txt`.
-- A `blocked.txt` the issuer cannot read stops every certificate it would give
-  at the door or by renewal, as who is blocked is then not known, and raises an
-  alert, again every hour while requests come. Nothing is cut: certificates in
-  use go on until they end, and requests succeed again once it can be read. A
-  missing file blocks nobody.
+- A `blocked.txt` the issuer cannot read stops every certificate and code it
+  would give at the door or by renewal, as who is blocked is then not known,
+  and raises an alert, again every hour while requests come. Nothing is cut:
+  certificates in use go on until they end, and requests succeed again once it
+  can be read. A missing file blocks nobody.
 
 This is also how a server is taken out of service: block it, and its
 certificate runs out.
@@ -91,7 +94,7 @@ certificate runs out.
 | A new server does not get a certificate with its code | The code is used, or older than 15 minutes, or its role and name are not the server's inventory line |
 | `... is not in the inventory` | Add the server's line before asking for its code |
 | Devices are not renewed | The issuer does not watch the core relay they are on (`--relay`), or not their prefix (`--watch`) |
-| `the block list cannot be read` | The issuer may not open `blocked.txt`, or it is not plain text (UTF-8). No one gets a certificate until it can be read |
+| `the block list cannot be read` | The issuer may not open `blocked.txt`, or it is not plain text (UTF-8). No one gets a certificate or a code until it can be read |
 | A server's change in the inventory does not show | It takes effect at the server's next renewal, after a third of its certificate's life |
 | `status` shows a name renewing from two places | Two machines use one name, or a key was copied. Block it if in doubt |
 | The door's limit alert | More connections than `--door-per-second`, such as after a large outage, or a flood. The rest are refused before the handshake |

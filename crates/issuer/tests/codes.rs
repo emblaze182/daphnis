@@ -361,6 +361,127 @@ async fn the_provisioner_renews_its_own_certificate_at_the_door() {
     assert!(refused.contains("blocked"), "{refused}");
 }
 
+/// A blocked provisioner gets no code, by its name or its full name, and
+/// none is given while the block list cannot be read.
+#[tokio::test]
+async fn a_blocked_provisioner_gets_no_code() {
+    let door = open("provisioner-blocked", Rules::default());
+    let list = door.dir.join("blocked.txt");
+    let full = device_auth::server_name(ServerRole::Provisioner, "automation");
+    for name in ["automation", &full] {
+        issuer::status::block(&door.dir, name, "key stolen").unwrap();
+        let refused = door.code(ServerRole::CoreRelay, "c1").await;
+        assert_eq!(refused, Err(format!("{full} is blocked")), "by {name}");
+        std::fs::remove_file(&list).unwrap();
+    }
+    std::fs::write(&list, b"\xff\n").unwrap();
+    let refused = door.code(ServerRole::CoreRelay, "c1").await;
+    assert_eq!(refused, Err("the block list cannot be read".to_string()));
+    // Another's name on the list is none of its business.
+    std::fs::write(&list, "c1  # lost\n").unwrap();
+    assert!(door.code(ServerRole::CoreRelay, "c1").await.is_ok());
+}
+
+/// One request at the door on a connection of `config`, which keeps the
+/// tickets of the connections before.
+async fn ask_with(
+    config: &quinn::ClientConfig,
+    door: SocketAddr,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    let endpoint = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap();
+    let asking = async {
+        let connection = endpoint
+            .connect_with(config.clone(), door, "localhost")
+            .unwrap()
+            .await
+            .map_err(|error| format!("handshake: {error}"))?;
+        let failed = |error: String| format!("handshake: {error}");
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        send.write_all(request)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        send.finish().unwrap();
+        let answer = recv
+            .read_to_end(16 * 1024)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        connection.close(0u32.into(), b"");
+        match answer.split_first() {
+            Some((0, answer)) => Ok(answer.to_vec()),
+            Some((_, why)) => Err(String::from_utf8_lossy(why).to_string()),
+            None => Err("empty answer".to_string()),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), asking)
+        .await
+        .unwrap()
+}
+
+/// A connection resumed with a ticket skips TLS's check of the
+/// certificate: once it has ended, the provisioner gets nothing with it
+/// all the same.
+#[tokio::test]
+async fn an_expired_provisioner_gets_nothing_on_a_resumed_connection() {
+    let door = open(
+        "provisioner-expired",
+        Rules {
+            server_lifetime: Duration::from_secs(4),
+            ..Rules::default()
+        },
+    );
+    let name = device_auth::server_name(ServerRole::Provisioner, "automation");
+    let key = KeyPair::generate().unwrap();
+    let short = enroll::renew_at_door(
+        door.address,
+        "localhost",
+        door.roots.clone(),
+        (door.provisioner.0.clone(), door.provisioner.1.clone_key()),
+        &request(&name, &key),
+    )
+    .await
+    .unwrap();
+    let (_, ends) = device_auth::validity(&short).unwrap();
+    let config = || {
+        let provider = moqt_quic::provider(moqt_quic::KeyExchange::HybridOrP256);
+        let mut tls = quinn::rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(door.roots.clone())
+            .with_client_auth_cert(
+                vec![CertificateDer::from(short.clone())],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![issuer::alpn()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
+        quinn::ClientConfig::new(Arc::new(crypto))
+    };
+    let with_ticket = config();
+    let code = ask_with(&with_ticket, door.address, b"code core-relay c1").await;
+    assert!(code.is_ok(), "valid: {code:?}");
+
+    while time::OffsetDateTime::now_utc().unix_timestamp() <= ends {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // With no ticket, TLS refuses it.
+    let fresh = ask_with(&config(), door.address, b"code core-relay c1").await;
+    assert!(fresh.unwrap_err().starts_with("handshake: "));
+    // With one, the door does.
+    let code = ask_with(&with_ticket, door.address, b"code core-relay c1").await;
+    let why = code.unwrap_err();
+    assert!(!why.starts_with("handshake: "), "not resumed: {why}");
+    let mut renew = b"renew\n".to_vec();
+    renew.extend(request(&name, &KeyPair::generate().unwrap()));
+    let renewed = ask_with(&with_ticket, door.address, &renew).await;
+    let why = renewed.unwrap_err();
+    assert!(!why.starts_with("handshake: "), "not resumed: {why}");
+}
+
 /// Codes for every server role that renews itself: a call server
 /// enrolls as a relay does, for the servers' lifetime.
 #[tokio::test]

@@ -33,7 +33,9 @@ What the client writes depends on what it shows in the TLS handshake:
 | a provisioner's certificate | `renew`, a line feed, then the request | the provisioner's next certificate |
 
 Anyone else gets `not for this door: with a valid certificate, renew over
-MoQT`. A device's name must come from its serial by the door's
+MoQT`. A provisioner whose name is blocked gets neither code nor certificate.
+A certificate that has ended counts as none, also on a connection resumed with
+a ticket. A device's name must come from its serial by the door's
 `--birth-name` template, and the serial must not be blocked. A serial that
 enrolls from a second IP address within ten minutes is refused, with a clone
 alert; a device whose address changed has to wait that long.

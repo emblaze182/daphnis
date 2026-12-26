@@ -53,7 +53,7 @@ pub fn peer_not_after(connection: &quinn::Connection) -> Option<i64> {
 /// here as well: once expired, it names nobody, ticket or not. Short
 /// lifetimes stand in for revocation lists, which holds only
 /// if an expired certificate locks its holder out.
-fn peer_certificate(connection: &quinn::Connection) -> Option<CertificateDer<'static>> {
+pub fn peer_certificate(connection: &quinn::Connection) -> Option<CertificateDer<'static>> {
     let shown = connection.peer_identity()?;
     let chain = shown.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let certificate = chain.first()?.clone();
@@ -274,7 +274,7 @@ pub fn identity(certificate: &[u8]) -> Option<Identity> {
 
 /// Who the peer on a connection is, if it showed a certificate that is
 /// valid now. A resumed connection's certificate is checked here, as the
-/// TLS check did not run again (see `peer_certificate`).
+/// TLS check did not run again (see [`peer_certificate`]).
 pub fn peer_identity(connection: &quinn::Connection) -> Option<Identity> {
     identity(&peer_certificate(connection)?)
 }
