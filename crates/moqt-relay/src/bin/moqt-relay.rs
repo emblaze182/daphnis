@@ -27,7 +27,7 @@
 //!                    [--cut-off-after SECONDS] [--steady-for SECONDS]]
 //!                   [--lookup ADDRESS[,ADDRESS] --lookup-trust FILE
 //!                    [--lookup-name NAME]
-//!                    [--peer-trust FILE]]
+//!                    [--peer-trust FILE] [--across-regions PREFIX ...]]
 //!                   [--discovery IPV4-ADDRESS|%INDEX ...
 //!                    [--discovery-port PORT] [--discovery-group GROUP ...]]
 //!                   [--drain-to URI [--drain-pace N] [--drain-within SECONDS]]
@@ -292,7 +292,9 @@
 //! at another core relay is subscribed to there, over a link to that relay
 //! at the addresses the location servers give with its name. What sessions
 //! here watch under a prefix is asked of every core relay the location
-//! servers name as of this region. It needs `--name`. `--lookup-trust` and
+//! servers name as of this region; what of it lies under a prefix given by
+//! `--across-regions` (`pool`, repeated for more) also of those of the other
+//! regions. It needs `--name`. `--lookup-trust` and
 //! `--peer-trust` are the certificates (or issuers) of the location servers
 //! and of the peers, in DER form; `--peer-trust` defaults to
 //! `--lookup-trust`. `--lookup-name` is the name in the location servers'
@@ -445,6 +447,7 @@ fn main() -> Result<(), Failure> {
     let mut lookup_trust = None;
     let mut lookup_name = "localhost".to_string();
     let mut peer_trust = None;
+    let mut across: Vec<moqt::Namespace> = Vec::new();
     let mut discovery = moqt_relay::discovery::Discovery::on(Vec::new());
     let mut drain_to: Option<Vec<u8>> = None;
     let mut drain_pace = moqt_relay::DRAIN_PER_SECOND;
@@ -542,6 +545,12 @@ fn main() -> Result<(), Failure> {
             "--lookup-trust" => lookup_trust = Some(value.clone()),
             "--lookup-name" => lookup_name = value.clone(),
             "--peer-trust" => peer_trust = Some(value.clone()),
+            "--across-regions" => {
+                if value.split('/').any(str::is_empty) {
+                    return Err(format!("--across-regions {value}: empty level").into());
+                }
+                across.push(moqt::Namespace::new(value.split('/')));
+            }
             "--rules-reload" => rules_reload = value.parse()?,
             "--location-server-name" => location_server_name = value.clone(),
             "--discovery" => discovery.networks.push(match value.strip_prefix('%') {
@@ -696,6 +705,9 @@ fn main() -> Result<(), Failure> {
 
     if device_issuer.is_some() && name.is_none() {
         return Err("--device-issuer needs --name".into());
+    }
+    if !across.is_empty() && lookup_servers.is_empty() {
+        return Err("--across-regions needs --lookup".into());
     }
     if !discovery.networks.is_empty() && name.is_none() {
         return Err("--discovery needs --name".into());
@@ -1088,6 +1100,7 @@ fn main() -> Result<(), Failure> {
                 lookup_servers,
                 lookup_name,
                 own: None,
+                across,
             }),
             scopes_file,
             rules_file,
@@ -1258,6 +1271,7 @@ fn main() -> Result<(), Failure> {
                 endpoint: linking,
                 config: peer_config,
                 server_name: "localhost".to_string(),
+                across,
             });
         }
         if let Some((config, quiet)) = upstream_config {
@@ -1507,6 +1521,8 @@ struct Locating {
     lookup_name: String,
     /// Where this relay reaches itself: `run_cores` finds it out.
     own: Option<SocketAddr>,
+    /// The prefixes that cross between regions (`--across-regions`).
+    across: Vec<moqt::Namespace>,
 }
 
 /// What the main thread tells the cores, the latest order counting.
@@ -1952,6 +1968,7 @@ fn run_core(
                 endpoint: linking,
                 config: locating.peer_config,
                 server_name: "localhost".to_string(),
+                across: locating.across,
             });
         }
         if let Some(file) = start.scopes_file {

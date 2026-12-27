@@ -100,9 +100,14 @@ other-region = ["10.1.0.5:4460,10.1.0.6:4460", "10.2.0.5:4460,10.2.0.6:4460"]
   follows the region's next one.
 - It then knows every device of every region: plan memory for all of them, 150
   MB a million.
+- It tells its core relays of those of the other regions, which they ask for
+  what crosses ([Watching across
+  regions](relay-options.md#watching-across-regions)). One of a region that is
+  cut off is left out until the region is back.
 - Core relays push to the location servers of their own region only. Relay
   names must differ between regions: `relay NAME pushes in two regions: one is
-  ignored` says that two have the same.
+  ignored` says that two have the same. A core relay that goes to another
+  region gets a new name.
 - While a region is cut off, its devices are still found where they were
   last known, for a day at most. One that connects in another region is found
   there at once.

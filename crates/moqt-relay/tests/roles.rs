@@ -190,6 +190,7 @@ fn locate(pki: &Pki, locations: &Locations, core: &Named, reached_at: Addresses)
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(&core.leaf),
         server_name: "localhost".to_string(),
+        across: Vec::new(),
     });
 }
 

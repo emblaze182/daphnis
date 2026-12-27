@@ -110,11 +110,12 @@
 //!   below. A core relay whose sessions watch tracks under a prefix asks
 //!   every core relay the location servers name as of its region, and
 //!   every other core of its server, for the same, so a server that
-//!   listens hears the devices of the whole region; a track that came from
-//!   a peer is offered to no other peer, as each asks every other itself.
-//!   While a relay below goes from one core relay to another, both offer
-//!   its tracks, in either order: the one that came first is taken from,
-//!   and the other stands by until that one ends.
+//!   listens hears the devices of the whole region; those of other regions
+//!   it asks only for what crosses ([`Locator::across`]). A track that came
+//!   from a peer is offered to no other peer, as each asks every other
+//!   itself. While a relay below goes from one core relay to another, both
+//!   offer its tracks, in either order: the one that came first is taken
+//!   from, and the other stands by until that one ends.
 //!   Requests from a peer core relay are never passed on, so nothing
 //!   loops. A relay below gives its name when it links up, and the relay
 //!   above enters "this relay is below me" in its location feed, so the
@@ -1388,6 +1389,22 @@ fn cover_of(mut asked: Vec<(&Namespace, &Option<Vec<u8>>)>) -> Cover {
     cover
 }
 
+/// What of a cover is asked of the core relays of other regions: what lies
+/// under one of the prefixes that cross between regions, be a watch wider
+/// than they are or narrower.
+fn crossing(cover: &Cover, across: &[Namespace]) -> Cover {
+    let each = cover.iter().flat_map(|(watched, name)| {
+        across.iter().filter_map(move |across| {
+            if across.is_prefix_of(watched) {
+                Some((watched, name))
+            } else {
+                watched.is_prefix_of(across).then_some((across, name))
+            }
+        })
+    });
+    cover_of(each.collect())
+}
+
 /// A session to send our PUBLISH for a track to.
 struct Target {
     session_id: u64,
@@ -2067,6 +2084,10 @@ pub struct Locator {
     /// name as a core relay, `c2.core-relay.relay-net`, and its
     /// certificate must name it so.
     pub server_name: String,
+    /// What crosses between regions: watches of what lies under these
+    /// prefixes are asked of the core relays of every region, all others of
+    /// this region's only.
+    pub across: Vec<Namespace>,
 }
 
 /// A flag others can wait on.
@@ -2256,9 +2277,9 @@ struct Hub {
     /// Where core relays take connections, by name, as the location service
     /// said last.
     servers: RefCell<HashMap<String, Arc<Addresses>>>,
-    /// The core relays of this region, as each location server said last,
+    /// The core relays of every region, as each location server said last,
     /// also one that is gone.
-    region: RefCell<HashMap<SocketAddr, moqt_location::CoreRelays>>,
+    named: RefCell<HashMap<SocketAddr, Vec<moqt_location::NamedRelay>>>,
     /// Sessions to peer core relays, by name and core.
     peers: RefCell<HashMap<Place, (u64, Session)>>,
     /// Sessions that are peer core relays, either way: their requests are
@@ -2271,8 +2292,10 @@ struct Hub {
     /// The links to peers just made, for [`serve_peers`].
     peers_linked: RefCell<Option<mpsc::UnboundedSender<(Place, u64, Session)>>>,
     /// What this relay's sessions ask for with SUBSCRIBE_TRACKS, as asked
-    /// of the relay above and the peers; and whether that asking runs.
+    /// of the relay above and the peers; what of it is asked of those of
+    /// other regions; and whether that asking runs.
     cover: Covered,
+    cover_across: Covered,
     repeating: Cell<bool>,
     /// The peers asked, by name: each on its cores, or, as long as it is not
     /// known to run a relay per core, on whichever it gives.
@@ -2563,7 +2586,8 @@ impl Relay {
                 server_name.to_string(),
                 move |relays| {
                     if let Some(hub) = hub.upgrade() {
-                        hub.region_is(address, relays);
+                        hub.named.borrow_mut().insert(address, relays);
+                        hub.repeat_to_peers();
                     }
                 },
             )));
@@ -2881,6 +2905,7 @@ impl Relay {
             hub.keep(spawn_local(serve_peers(hub.clone(), links)));
             hub.keep(spawn_local(follow_from_silent(hub.clone())));
         }
+        hub.cover_changed();
         hub.repeat_to_peers();
     }
 
@@ -5679,13 +5704,6 @@ impl Hub {
         }
     }
 
-    /// A location server said which core relays this region has. One that is
-    /// new to this relay is asked for what is watched here.
-    fn region_is(self: &Rc<Self>, server: SocketAddr, relays: moqt_location::CoreRelays) {
-        self.region.borrow_mut().insert(server, relays);
-        self.repeat_to_peers();
-    }
-
     /// The session to a peer core relay by name, linking to it first if
     /// there is none: at the first of its addresses to answer, each tried a
     /// moment after the one before. Served like every session, so what it
@@ -5724,10 +5742,11 @@ impl Hub {
         let itself = locator.own.filter(|_| own.as_deref() == Some(name));
         let mut addresses: Vec<SocketAddr> = itself.into_iter().collect();
         {
-            // With a device found there, then in the lists of the region.
-            let (servers, region) = (self.servers.borrow(), self.region.borrow());
-            let listed = region.values().flatten();
-            let listed = listed.filter(|(relay, _)| relay == name).map(|(_, at)| at);
+            // With a device found there, then in the lists of core relays.
+            let (servers, named) = (self.servers.borrow(), self.named.borrow());
+            let listed = named.values().flatten();
+            let listed = listed.filter(|relay| relay.name == name);
+            let listed = listed.map(|relay| &relay.addresses);
             for address in servers
                 .get(name)
                 .into_iter()
@@ -5857,13 +5876,19 @@ impl Hub {
     fn cover_changed(self: &Rc<Self>) {
         let cover = self.state.borrow().cover();
         let wanted = !cover.is_empty();
-        self.cover.0.send_if_modified(|held| {
-            let changed = **held != cover;
-            if changed {
-                *held = Rc::new(cover);
-            }
-            changed
-        });
+        let across = match &*self.locator.borrow() {
+            Some(locator) => crossing(&cover, &locator.across),
+            None => Cover::new(),
+        };
+        for (covered, now) in [(&self.cover, cover), (&self.cover_across, across)] {
+            covered.0.send_if_modified(|held| {
+                let changed = **held != now;
+                if changed {
+                    *held = Rc::new(now);
+                }
+                changed
+            });
+        }
         if wanted && !self.repeating.replace(true) {
             self.keep(spawn_local(repeat_up(self.clone())));
             self.repeat_to_peers();
@@ -5871,18 +5896,20 @@ impl Hub {
     }
 
     /// Asks every core relay of this region and every other core of this
-    /// server for what the watches here want. One asked on some of its cores
-    /// already is asked again as a whole: the search for another core ends
-    /// where no location server names the relay for a while.
+    /// server for what the watches here want, and those of other regions for
+    /// what of it crosses. One asked on some of its cores already is asked
+    /// again as a whole: the search for another core ends where no location
+    /// server names the relay for a while.
     fn repeat_to_peers(self: &Rc<Self>) {
-        if self.locator.borrow().is_none() || !self.repeating.get() {
-            return;
-        }
+        let across = match &*self.locator.borrow() {
+            Some(locator) if self.repeating.get() => !locator.across.is_empty(),
+            _ => return,
+        };
         let own = self.locations.as_ref().map(|locations| &locations.name);
-        for (name, _) in self.region.borrow().values().flatten() {
-            if own != Some(name) {
+        for relay in self.named.borrow().values().flatten() {
+            if own != Some(&relay.name) && (across || !relay.elsewhere) {
                 // Over the link there is, if any: it tells on which cores.
-                self.repeat_to(name, None);
+                self.repeat_to(&relay.name, relay.elsewhere, None);
             }
         }
         if let (Some(own), Some(register)) = (own, self.register.borrow().as_ref()) {
@@ -5890,21 +5917,21 @@ impl Hub {
                 .filter_map(|core| u8::try_from(core).ok())
                 .filter(|core| *core != register.core());
             for core in others {
-                self.repeat_to(own, Some(core));
+                self.repeat_to(own, false, Some(core));
             }
         }
     }
 
-    /// Asks one peer, on one core of it or on whichever it gives, unless it
-    /// is asked there already.
-    fn repeat_to(self: &Rc<Self>, name: &str, core: Option<u8>) {
+    /// Asks one peer, of another region or of this one, on one core of it or
+    /// on whichever it gives, unless it is asked there already.
+    fn repeat_to(self: &Rc<Self>, name: &str, elsewhere: bool, core: Option<u8>) {
         let mut asked = self.asked.borrow_mut();
         if !asked.entry(name.to_string()).or_default().insert(core) {
             return;
         }
         let (hub, name) = (self.clone(), name.to_string());
         self.keep(spawn_local(async move {
-            repeat_to_peer(&hub, &name, core).await;
+            repeat_to_peer(&hub, &name, elsewhere, core).await;
             let mut asked = hub.asked.borrow_mut();
             if let Some(cores) = asked.get_mut(&name) {
                 cores.remove(&core);
@@ -5913,15 +5940,6 @@ impl Hub {
                 }
             }
         }));
-    }
-
-    /// Whether a location server names a core relay as of this region.
-    fn is_in_region(&self, name: &str) -> bool {
-        self.region
-            .borrow()
-            .values()
-            .flatten()
-            .any(|(relay, _)| relay == name)
     }
 
     /// A relay elsewhere could not send us a PUBLISH for a track: the
@@ -5967,14 +5985,17 @@ async fn repeat_up(hub: Rc<Hub>) {
     }
 }
 
-/// Holds what the watches here want at one peer core relay: on one core
-/// of it, or on whichever core its kernel gives. Linked to anew after a
-/// break or a GOAWAY, the old link let go once the new has answered;
-/// tried again while it cannot be reached, as long as a location server says
-/// it is there. A peer that says it runs a relay per core is asked on each,
-/// over a link of its own.
-async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
-    let mut cover = hub.cover.0.subscribe();
+/// Holds what the watches here want at one peer core relay, or what of it
+/// crosses at one of another region: on one core of it, or on whichever core
+/// its kernel gives. Linked to anew after a break or a GOAWAY, the old link
+/// let go once the new has answered; tried again while it cannot be reached,
+/// as long as a location server says it is there. A peer that says it runs a
+/// relay per core is asked on each, over a link of its own.
+async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, elsewhere: bool, core: Option<u8>) {
+    let mut cover = match elsewhere {
+        true => hub.cover_across.0.subscribe(),
+        false => hub.cover.0.subscribe(),
+    };
     let mut wait = ASK_AGAIN;
     let mut previous = None;
     loop {
@@ -5994,7 +6015,10 @@ async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
             .map(|locations| locations.name.clone());
         let here = own.as_deref() == Some(name);
         let Some((_, session)) = hub.peer(&locator, name, core, own).await else {
-            if hub.stopped() || !(here || hub.is_in_region(name)) {
+            let is_named = |relays: &Vec<moqt_location::NamedRelay>| {
+                relays.iter().any(|relay| relay.name == name)
+            };
+            if hub.stopped() || !(here || hub.named.borrow().values().any(is_named)) {
                 return;
             }
             tokio::time::sleep(wait).await;
@@ -6008,10 +6032,10 @@ async fn repeat_to_peer(hub: &Rc<Hub>, name: &str, core: Option<u8>) {
         if !here {
             if cores > 1 {
                 for other in (0..cores).filter_map(|core| u8::try_from(core).ok()) {
-                    hub.repeat_to(name, Some(other));
+                    hub.repeat_to(name, elsewhere, Some(other));
                 }
             } else {
-                hub.repeat_to(name, None);
+                hub.repeat_to(name, elsewhere, None);
             }
             if core.is_some() != (cores > 1) {
                 return;
@@ -10279,6 +10303,7 @@ mod tests {
                     endpoint: client,
                     config,
                     server_name: "localhost".to_string(),
+                    across: Vec::new(),
                 });
                 let addresses = Addresses {
                     internal: vec![address],
@@ -10631,12 +10656,19 @@ mod tests {
                     endpoint,
                     config,
                     server_name: "localhost".to_string(),
+                    across: Vec::new(),
                 });
                 let hub = &relay.hub;
                 hub.repeating.set(true);
-                hub.repeat_to("c2", Some(0));
+                hub.repeat_to("c2", false, Some(0));
+                let c2 = moqt_location::NamedRelay {
+                    name: "c2".to_string(),
+                    addresses: Arc::default(),
+                    elsewhere: false,
+                };
                 let here = SocketAddr::from(([127, 0, 0, 1], 9));
-                hub.region_is(here, vec![("c2".to_string(), Arc::default())]);
+                hub.named.borrow_mut().insert(here, vec![c2]);
+                hub.repeat_to_peers();
                 let asked = hub.asked.borrow()["c2"].clone();
                 assert_eq!(asked, HashSet::from([None, Some(0)]));
             })
@@ -10675,6 +10707,37 @@ mod tests {
             ]
         );
         assert!(cover_of(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn what_crosses_is_what_lies_under_the_prefixes_given() {
+        let ns = |text: &str| Namespace::new(text.split('/'));
+        let named = |name: &str| Some(name.as_bytes().to_vec());
+        let across = [ns("pool/xx"), ns("pool/zz"), ns("news")];
+        for (watched, crosses) in [
+            (vec![(ns("pool/xx/1"), None)], vec![(ns("pool/xx/1"), None)]),
+            (vec![(ns("pool/xx"), None)], vec![(ns("pool/xx"), None)]),
+            (
+                vec![(ns("pool"), named("call"))],
+                vec![
+                    (ns("pool/xx"), named("call")),
+                    (ns("pool/zz"), named("call")),
+                ],
+            ),
+            (vec![(ns("pool/yy"), None), (ns("xx/acme"), None)], vec![]),
+            (vec![(ns("newspaper"), None)], vec![]),
+            (
+                vec![(ns("news/a"), None), (ns("news/b"), named("x"))],
+                vec![(ns("news/a"), None), (ns("news/b"), named("x"))],
+            ),
+        ] {
+            assert_eq!(crossing(&watched, &across), crosses, "{watched:?}");
+            assert_eq!(crossing(&watched, &[]), Cover::new());
+        }
+        // Prefixes given one under the other ask for nothing twice.
+        let nested = [ns("pool"), ns("pool/xx")];
+        let watched = vec![(ns("pool"), None)];
+        assert_eq!(crossing(&watched, &nested), watched);
     }
 
     /// What the cover of the watches here costs to work out, as on every

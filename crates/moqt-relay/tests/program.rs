@@ -452,6 +452,27 @@ fn the_relay_takes_no_list_of_core_relays() {
     assert!(said.contains("unknown option --peer"), "{said}");
 }
 
+/// What crosses between regions is a prefix of whole levels, and of no use to
+/// a relay that finds nothing elsewhere.
+#[test]
+fn what_crosses_between_regions_is_checked() {
+    for (given, says) in [
+        ("pool", "--across-regions needs --lookup"),
+        ("pool/", "--across-regions pool/: empty level"),
+        ("", "--across-regions : empty level"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_moqt-relay"))
+            .args(["--network", device_auth::DEFAULT_NETWORK])
+            .args(["--listen", "127.0.0.1:0", "--name", "c1"])
+            .args(["--across-regions", given])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(says), "{said}");
+    }
+}
+
 /// The certificate the relay showed on a connection.
 fn shown(connection: &quinn::Connection) -> CertificateDer<'static> {
     let chain = connection.peer_identity().unwrap();
@@ -1874,43 +1895,74 @@ async fn a_watch_on_one_core_hears_devices_on_the_other_cores_of_its_relay() {
     .await;
 }
 
+/// Of a core relay in the watcher's own region, and of one in another region,
+/// which its location server hears of from the other one's: there only for
+/// what crosses.
 #[tokio::test]
 async fn a_watch_hears_devices_on_every_core_of_another_core_relay() {
     run(async {
-        let locations = locations(Ipv4Addr::LOCALHOST.into());
-        let trust = locations.trust.to_string_lossy().into_owned();
-        let pushing = [
-            "--location-server",
-            &locations.pushes,
-            "--location-trust",
-            &trust,
-        ];
-        let mut peer_args = vec!["--name", "c2", "--cores", "2"];
-        peer_args.extend(pushing);
-        let peer = start(&peer_args).await;
-        let peer_trust = std::env::temp_dir().join(format!(
-            "moqt-relay-peer-{}-{}.der",
-            std::process::id(),
-            STARTED.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&peer_trust, &peer.certificate).unwrap();
-        let peer_trust_path = peer_trust.to_string_lossy().into_owned();
-        let mut own_args = vec!["--name", "c1", "--lookup", &locations.lookups];
-        // The location server says which core relays the region has.
-        own_args.extend(["--lookup-trust", &trust]);
-        own_args.extend(["--peer-trust", &peer_trust_path]);
-        own_args.extend(pushing);
-        let own = start(&own_args).await;
-        let watcher = server_on(&own, 0).await;
-        let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
-            .await
-            .unwrap();
-        for core in 0..2 {
-            let name = format!("xx/acme/b{core}");
-            let device = device_on(&peer, &name, Some(core)).await;
-            heard(&device, &name, 6, &watcher).await;
+        for elsewhere in [false, true] {
+            let own_region = locations(Ipv4Addr::LOCALHOST.into());
+            let other_region = locations(Ipv4Addr::LOCALHOST.into());
+            let trust = own_region.trust.to_string_lossy().into_owned();
+            let other_trust = other_region.trust.to_string_lossy().into_owned();
+            let mut roots = RootCertStore::empty();
+            let certificate = std::fs::read(&other_region.trust).unwrap();
+            roots.add(CertificateDer::from(certificate)).unwrap();
+            let limits = transport(4, 4, WAIT, None).unwrap();
+            spawn_local(own_region.server.follow_regions(
+                Endpoint::client(([127, 0, 0, 1], 0).into()).unwrap(),
+                client_config(roots, limits).unwrap(),
+                vec![vec![other_region.pushes.parse().unwrap()]],
+                "localhost".to_string(),
+                WAIT,
+            ));
+            let mut peer_args = vec!["--name", "c2", "--cores", "2"];
+            peer_args.extend(match elsewhere {
+                false => ["--location-server", &own_region.pushes],
+                true => ["--location-server", &other_region.pushes],
+            });
+            peer_args.extend([
+                "--location-trust",
+                if elsewhere { &other_trust } else { &trust },
+            ]);
+            let peer = start(&peer_args).await;
+            let peer_trust = temporary("peer");
+            std::fs::write(&peer_trust, &peer.certificate).unwrap();
+            let peer_trust_path = peer_trust.to_string_lossy().into_owned();
+            let mut own_args = vec!["--name", "c1", "--lookup", &own_region.lookups];
+            // The location server says which core relays there are.
+            own_args.extend(["--lookup-trust", &trust]);
+            own_args.extend(["--peer-trust", &peer_trust_path]);
+            own_args.extend(["--location-server", &own_region.pushes]);
+            own_args.extend(["--location-trust", &trust]);
+            if elsewhere {
+                own_args.extend(["--across-regions", "pool", "--across-regions", "xx/acme"]);
+            }
+            let own = start(&own_args).await;
+            let watcher = server_on(&own, 0).await;
+            let _watch = within(watcher.subscribe_tracks(ns("xx"), Parameters::default()))
+                .await
+                .unwrap();
+            for core in 0..2 {
+                let name = format!("xx/acme/b{core}");
+                let device = device_on(&peer, &name, Some(core)).await;
+                heard(&device, &name, 6, &watcher).await;
+                // What does not cross is asked of none of the cores.
+                if elsewhere {
+                    let (other, none) = (ns("xx/beta/b"), Parameters::default());
+                    let offered = device.publish(other, b"out".to_vec(), 7, none, Vec::new());
+                    let answer = within(offered).await;
+                    assert!(
+                        matches!(&answer, Err(moqt_quic::Error::Refused(error))
+                            if error.code == moqt::request_error::UNINTERESTED),
+                        "core {core}: {:?}",
+                        answer.map(|_| "taken")
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&peer_trust);
         }
-        let _ = std::fs::remove_file(&peer_trust);
     })
     .await;
 }

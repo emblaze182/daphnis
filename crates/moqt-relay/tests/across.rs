@@ -179,6 +179,7 @@ fn locator(pki: &Pki, locations: &Locations, core: &Named) {
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
         server_name: "localhost".to_string(),
+        across: Vec::new(),
     });
 }
 

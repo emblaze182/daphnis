@@ -75,10 +75,16 @@ tracks along, and the server loses nothing they say.
 `a_watch_goes_on_without_a_location_server`,
 `a_watch_loses_nothing_while_a_relay_below_hops`,
 `a_device_signal_below_reaches_the_session_above_that_asked_for_tracks`,
-`a_watch_is_still_heard_at_peers_after_a_wider_one_ends`.
+`a_watch_is_still_heard_at_peers_after_a_wider_one_ends`; across regions
+`a_call_put_into_a_pool_is_answered_from_another_region`,
+`a_call_is_taken_over_by_another_region_once_nobody_has_it`,
+`only_what_crosses_is_watched_in_another_region`,
+`a_region_that_comes_back_is_watched_again`, and with real distances
+`./run moqt-regions-test`.
 
-**Built:** yes, inside one region. A server that watches devices of several
-regions subscribes at a core relay of each.
+**Built:** yes, inside one region; across regions for the prefixes that are to
+cross ([Watching across
+regions](../running/relay/relay-options.md#watching-across-regions)).
 
 ### 4. A call between two devices of one site stays at the site
 

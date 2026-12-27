@@ -85,6 +85,7 @@ counts: the publisher loses the track then.
 | `relay/<name>` or `relay/<name>/<core>` | `locations` | a core relay; a relay below | Which devices it has, to the location servers and to the relay above ([Location](location-protocol.md)) |
 | `location-server` | `locations` | a location server | Its whole table, to another one that starts ([Filling](location-protocol.md#filling-a-location-server-port-4460)) |
 | `location-server/own` | `locations` | a location server | What the relays that push to it have, to those of other regions ([The other regions](location-protocol.md#the-other-regions-port-4460)) |
+| `location-server/every-core-relay` | `locations` | a location server | Which core relays there are, in its region and in others, to those of its region ([The core relays there are](location-protocol.md#the-core-relays-there-are-port-4460)) |
 | `.director/state`, `.director/state/<core>` | `state` | a relay | Its region, addresses, load and draining, to the directors ([Director](director-protocol.md)) |
 | `.director/times`, `.director/times/<core>` | `times` | a relay | Round-trip times to its devices' networks |
 | `.director/directors` | `directors` | a director | The directors of the network |

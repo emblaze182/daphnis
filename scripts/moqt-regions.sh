@@ -27,7 +27,7 @@ for fault in $FAULTS; do
     ip link set lo up
     fault=$1 limit=$2 out=$3; shift 3
     timeout "$limit" "$BIN/moqt-idle-load" --part regions --fault "$fault" --files "/tmp/$fault" \
-      --devices 40 --below 10 --sample 8 --calls 5 --keepalive 4 --idle 12 \
+      --devices 40 --below 10 --sample 8 --calls 5 --pools 4 --keepalive 4 --idle 12 \
       --settle 8 --steady 4 --down 42 --after 12 "$@" >"$out.txt" 2>"$out.log" ||
       echo "FAILED or timed out: $(tail -n 1 "$out.log")" >>"$out.txt"
   ' trial "$fault" "$LIMIT" "$OUT/$fault" "$@" &

@@ -476,12 +476,13 @@ fn located(server: &LocationServer, line: &[u8]) -> Option<(String, u64, Vec<u16
     ))
 }
 
-/// The core relays a server would name, each with its port.
-fn core_relays(server: &LocationServer) -> BTreeMap<String, Vec<u16>> {
+/// The core relays a server would name, each with its port and whether it
+/// is another region's.
+fn core_relays(server: &LocationServer) -> BTreeMap<String, (Vec<u16>, bool)> {
     let directory = server.inner.directory.borrow();
-    let relays = directory.core_relays().map(|(name, addresses)| {
+    let relays = directory.core_relays().map(|(name, addresses, elsewhere)| {
         let ports = addresses.each().map(|address| address.port());
-        (name.to_string(), ports.collect())
+        (name.to_string(), (ports.collect(), elsewhere))
     });
     relays.collect()
 }
@@ -568,8 +569,10 @@ fn servers_that_tell_each_other_while_everything_moves_end_with_the_truth() {
                 assert_eq!(found, *truth, "seed {seed}: {line} at the {which} server");
             }
         }
-        for (server, relays) in [(0, 0..RELAYS), (1, 0..RELAYS), (FAR, ELSEWHERE..RELAYS + 1)] {
-            let there = relays.map(|relay| (name(relay), vec![world.ports[relay]]));
+        for (server, relays) in [(0, 0..RELAYS), (1, 0..RELAYS), (FAR, 0..RELAYS + 1)] {
+            let elsewhere = |relay| (relay == ELSEWHERE) != (server == FAR);
+            let there =
+                relays.map(|relay| (name(relay), (vec![world.ports[relay]], elsewhere(relay))));
             let named = core_relays(&world.servers[server]);
             assert_eq!(named, there.collect(), "seed {seed}: server {server}");
         }

@@ -23,6 +23,11 @@
 //! every 20 ms both ways, and a ring every second to each of `--sample`
 //! devices and as many below: a track published to the device and an
 //! object heard there. The server knows the device's name and nothing else.
+//! With `--pools`, that many devices a region and as many below put a call
+//! into a pool, for a second, again and again; every server session watches
+//! the pool, whose name crosses between the regions (`--across-regions` of
+//! the relays). The lines `POOL` say how long after the call began a region
+//! saw it, by the region of the device, and which calls were not seen there.
 //!
 //! `--fault`, once everything stands, strikes the first region:
 //!
@@ -55,7 +60,7 @@
 //!            [--devices N] [--below N] [--calls N] [--sample N]
 //!            [--keepalive S] [--idle S] [--silence S] [--valid-for S]
 //!            [--rate N] [--settle S] [--steady S] [--down S] [--after S]
-//!            [--hold S] [--files DIR]
+//!            [--hold S] [--pools N] [--files DIR]
 //!
 //! `--ways` are the round trips of regions 1 and 2, 1 and 3, 2 and 3, and
 //! so on for more. With `--silence`, a device in a call that has heard
@@ -82,7 +87,7 @@ use device_auth::pki::{Issuer, Leaf};
 use device_auth::{server_name, ServerRole};
 use director::ask::Answered;
 use moqt::session::Role;
-use moqt::{publish_done, KeyValue, Namespace, ObjectContent, ObjectDatagram, Parameters};
+use moqt::{publish_done, KeyValue, Message, Namespace, ObjectContent, ObjectDatagram, Parameters};
 use moqt_location::lookup::{self, Answer, LookupClient};
 use moqt_quic::{shared_port, transport, Credentials, Event, Session, Subscription};
 use quinn::rustls::pki_types::CertificateDer;
@@ -129,6 +134,10 @@ const GOAWAY_RETRY: Duration = Duration::from_secs(2);
 /// that was heard is repeated after the second.
 const RING_LIMIT: Duration = Duration::from_secs(3);
 const RING_EVERY: Duration = Duration::from_secs(1);
+/// How long a call stays in the pool, and how soon one that nobody saw at its
+/// relay is offered again.
+const POOL_HELD: Duration = Duration::from_secs(1);
+const POOL_AGAIN: Duration = Duration::from_millis(100);
 /// What waits in a network's delay at most, in packets.
 const DELAYED: u32 = 200_000;
 /// Where a device is when it is at its region's local relay; below it, the
@@ -177,6 +186,7 @@ struct Plan {
     loss: [f64; 2],
     after: Duration,
     hold: Duration,
+    pools: usize,
     files: PathBuf,
 }
 
@@ -467,6 +477,14 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
     let factory = Issuer::new("regions-factory").map_err(|error| error.to_string())?;
     std::fs::write(files.join("factory.der"), factory.certificate())?;
     let factory = file("factory.der");
+    std::fs::write(files.join("rules"), "xx/** publish pool/*\n")?;
+    let (rules, across) = match plan.pools {
+        0 => (String::new(), ""),
+        _ => (
+            format!(" --rules {}", file("rules")),
+            " --across-regions pool",
+        ),
+    };
     let shown = |name: &str, leaf: &Leaf| -> Result<Vec<String>, Failure> {
         let (certificate, key) = (format!("{name}.der"), format!("{name}.key"));
         std::fs::write(files.join(&certificate), &leaf.certificate)?;
@@ -571,7 +589,7 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
                  --reset-key {} --device-issuer {trust} --location-server {} \
                  --location-trust {trust} --location-server-name {ls} --lookup {} \
                  --lookup-trust {trust} --lookup-name {ls} --region r{} \
-                 --director d{}={} --director-trust {trust}",
+                 --director d{}={} --director-trust {trust}{rules}{across}",
                 plan.cores,
                 file(&format!("{name}.reset")),
                 both(location_at, region),
@@ -600,7 +618,7 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
         let host = server_name(ServerRole::Relay, &name);
         let serves = format!("xx/site{}/**", region + 1);
         let leaf = issuer
-            .relay_serving(&name, &host, &[&serves], &[])
+            .relay_serving(&name, &host, &[&serves, "pool/**"], &[])
             .map_err(failed)?;
         let directors: String = (0..regions)
             .map(|step| (region + step) % regions)
@@ -608,7 +626,7 @@ fn programs(plan: &Plan, issuer: &Issuer) -> Result<Vec<Program>, Failure> {
             .collect();
         let more = format!(
             "--name {name} --listen {} --stats 1 --device-issuer {trust} --upstream directors \
-             --upstream-trust {trust} --director-trust {trust}{directors}",
+             --upstream-trust {trust} --director-trust {trust}{directors}{rules}",
             local_relay_at(region),
         );
         add(
@@ -646,6 +664,8 @@ struct Device {
     leg: Option<usize>,
     /// Its place among those rung, for `World::rings`.
     rung: Option<usize>,
+    /// It puts calls into the pool.
+    pools: bool,
     /// Where it has a session, and since when.
     at: AtomicU8,
     up: AtomicU64,
@@ -721,6 +741,16 @@ struct Ring {
     refused: Mutex<BTreeMap<String, (u64, u64, u64)>>,
 }
 
+/// A call that was in the pool, in ms of the trial.
+struct Pooled {
+    device: usize,
+    began: u64,
+    /// How long until each region saw it.
+    seen: Vec<Option<u64>>,
+    /// Its device took it out: its session was there to the end.
+    whole: bool,
+}
+
 struct World {
     plan: Plan,
     start: Instant,
@@ -730,6 +760,7 @@ struct World {
     legs: Vec<Leg>,
     /// Device `rung` by region `server`, at `rung * regions + server`.
     rings: Vec<Ring>,
+    pooled: Mutex<Vec<Pooled>>,
     /// The devices' sockets, by region.
     sockets: Vec<Vec<Endpoint>>,
     /// The servers' sessions, by region and core relay, and with `--hold`
@@ -1039,6 +1070,9 @@ fn hold(world: &Arc<World>, index: usize, session: &Session, count: u64) {
             offer(&session, namespace, b"out".to_vec(), voice).await
         });
     }
+    if device.pools {
+        tokio::spawn(pool(world.clone(), index, session.clone()));
+    }
     let (world, session) = (world.clone(), session.clone());
     tokio::spawn(async move {
         while let Ok(datagram) = session.read_datagram().await {
@@ -1064,6 +1098,79 @@ fn hold(world: &Arc<World>, index: usize, session: &Session, count: u64) {
             }
         }
     });
+}
+
+/// Puts one call after another into the pool, for as long as the device's
+/// session lasts and is to stay.
+async fn pool(world: Arc<World>, index: usize, session: Session) {
+    let namespace = Namespace::new(["pool".to_string(), format!("d{index}")]);
+    let there = || session.connection().close_reason().is_none() && session.goaway().is_none();
+    while there() && !world.stop.load(Relaxed) {
+        tokio::time::sleep(spread(index, world.now(), RING_EVERY * 2)).await;
+        let Some(number) = world.pooled.lock().ok().map(|mut pooled| {
+            pooled.push(Pooled {
+                device: index,
+                began: world.now(),
+                seen: vec![None; world.plan.ways.len()],
+                whole: false,
+            });
+            pooled.len() - 1
+        }) else {
+            return;
+        };
+        while there() {
+            let alias = NEXT_ALIAS.fetch_add(1, Relaxed);
+            let name = number.to_string().into_bytes();
+            let offered = session.publish(
+                namespace.clone(),
+                name,
+                alias,
+                Parameters::default(),
+                vec![],
+            );
+            let Ok(publication) = offered.await else {
+                tokio::time::sleep(POOL_AGAIN).await;
+                continue;
+            };
+            tokio::time::sleep(POOL_HELD).await;
+            let done = publication.done(publish_done::TRACK_ENDED, 0, "").await;
+            if let (Ok(()), Ok(mut pooled)) = (done, world.pooled.lock()) {
+                pooled[number].whole = there();
+            }
+            break;
+        }
+    }
+}
+
+/// A server's watch of the pool on one of its sessions in `region`: when it
+/// sees each call.
+async fn watch_pool(world: Arc<World>, region: usize, session: Session) {
+    let asked = session.subscribe_tracks(Namespace::new(["pool"]), Parameters::default());
+    let Ok(_watch) = asked.await else {
+        return;
+    };
+    while let Ok(incoming) = session.accept_request().await {
+        let world = world.clone();
+        tokio::spawn(async move {
+            let Ok(Some(request)) = incoming.request().await else {
+                return;
+            };
+            let Message::Publish { name, .. } = &request.message else {
+                return;
+            };
+            let number = std::str::from_utf8(name).ok();
+            let number = number.and_then(|number| number.parse::<usize>().ok());
+            if let (Some(number), Ok(mut pooled)) = (number, world.pooled.lock()) {
+                if let Some(call) = pooled.get_mut(number) {
+                    let took = world.now() - call.began;
+                    call.seen[region].get_or_insert(took);
+                }
+            }
+            if let Ok(mut subscription) = request.accept_publish().await {
+                let _ = subscription.done().await;
+            }
+        });
+    }
 }
 
 /// Waits for a track on `session`, again each time it ends. With `call`,
@@ -1281,6 +1388,9 @@ async fn serve(world: Arc<World>, region: usize, seat: usize, twin: bool) -> Res
         };
         world.opened.fetch_add(u64::from(!twin), Relaxed);
         held.send_replace(Some(session.clone()));
+        if world.plan.pools > 0 && !twin {
+            tokio::spawn(watch_pool(world.clone(), region, session.clone()));
+        }
         while let Ok(datagram) = session.read_datagram().await {
             if let (Some((VOICE, leg, group, sent)), false) = (read(&datagram), twin) {
                 if let Some(leg) = world.legs.get(leg) {
@@ -1511,6 +1621,7 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
         loss: [100.0, 0.0],
         after: Duration::from_secs(40),
         hold: Duration::ZERO,
+        pools: 0,
         files: std::env::temp_dir().join("regions"),
     };
     for pair in arguments.chunks(2) {
@@ -1553,6 +1664,7 @@ fn options(arguments: &[String]) -> Result<Plan, Failure> {
             }
             "--after" => plan.after = seconds()?,
             "--hold" => plan.hold = seconds()?,
+            "--pools" => plan.pools = value.parse()?,
             "--files" => plan.files = value.into(),
             other => return Err(format!("unknown option {other}").into()),
         }
@@ -1593,6 +1705,7 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
             name,
             leg: None,
             rung: None,
+            pools: false,
             at: AtomicU8::new(0),
             up: AtomicU64::new(0),
             sessions_lost: AtomicU64::new(0),
@@ -1610,6 +1723,7 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
                 new.rung = Some(rung);
                 rung += 1;
             }
+            new.pools = place < plan.pools;
             devices.push(new);
         }
         // Every region calls `--calls` of these devices, of which each fifth
@@ -1642,6 +1756,7 @@ fn world(plan: Plan, issuer: Issuer) -> Result<World, Failure> {
         devices,
         legs,
         rings: (0..rung * regions).map(|_| Ring::default()).collect(),
+        pooled: Mutex::default(),
         sockets: (0..regions)
             .map(|region| (0..8).map(|_| in_network(region, true)).collect())
             .collect::<Result<_, _>>()?,
@@ -2127,6 +2242,46 @@ fn report(
                 );
             }
         }
+    }
+
+    // The calls in the pool, by whose they were and where they were seen:
+    // one that began before the fault, and one that began after it.
+    for (region, server) in (0..regions).flat_map(|a| (0..regions).map(move |b| (a, b))) {
+        let Ok(pooled) = world.pooled.lock() else {
+            continue;
+        };
+        let calls = || {
+            let each = pooled.iter().filter(|call| call.whole);
+            each.filter(|call| devices[call.device].region == region && call.began >= steady_at)
+        };
+        if calls().next().is_none() {
+            continue;
+        }
+        let seen = |after: bool| {
+            let calls = calls().filter(move |call| (call.began >= fault) == after);
+            spread_of(calls.filter_map(|call| call.seen[server]).collect())
+        };
+        let unseen = |after: bool| {
+            let calls = calls().filter(move |call| (call.began >= fault) == after);
+            let calls = calls.filter(|call| call.seen[server].is_none());
+            calls.map(|call| call.began).collect::<Vec<u64>>()
+        };
+        let missed = unseen(true);
+        let at = |began: Option<&u64>| began.map_or("-".to_string(), |at| (at - fault).to_string());
+        println!(
+            "POOL of=r{} seen_in=r{} before calls={} unseen={} ms {} | after calls={} unseen={} \
+             first_ms={} last_ms={} ms {}",
+            region + 1,
+            server + 1,
+            calls().filter(|call| call.began < fault).count(),
+            unseen(false).len(),
+            seen(false),
+            calls().filter(|call| call.began >= fault).count(),
+            missed.len(),
+            at(missed.first()),
+            at(missed.last()),
+            seen(true),
+        );
     }
 
     // The calls, by what the fault took from them.

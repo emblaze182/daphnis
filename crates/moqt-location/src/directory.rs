@@ -837,27 +837,29 @@ impl Directory {
         Record::Server { source, addresses }
     }
 
-    /// The core relays of this region, each once however many of its cores
-    /// tell, with where it is reached: as the core said whose snapshot began
-    /// last. One that died and is back with other cores has both here until
-    /// its silence is noticed.
-    pub(crate) fn core_relays(&self) -> impl Iterator<Item = (&str, &Addresses)> {
-        use Told::{Before, ByCopy, ByItself, Soon};
-        let mut relays: Vec<&RelayState> = Vec::new();
+    /// The core relays of every region, each once however many of its cores
+    /// tell, with where it is reached, as the core said whose snapshot began
+    /// last, and whether it is another region's. One that died and is back
+    /// with other cores has both here until its silence is noticed. One of
+    /// another region that is only last known is left out.
+    pub(crate) fn core_relays(&self) -> impl Iterator<Item = (&str, &Addresses, bool)> {
+        let mut relays: Vec<(&RelayState, bool)> = Vec::new();
         let mut places = HashMap::new();
         for relay in &self.relays {
-            if !matches!(relay.told, ByItself | Soon | ByCopy | Before) {
-                continue;
-            }
+            let elsewhere = match relay.told {
+                Told::ByItself | Told::Soon | Told::ByCopy | Told::Before => false,
+                Told::ByRegion | Told::RegionSoon => true,
+                Told::ByNobody | Told::LastKnown { .. } => continue,
+            };
             let place = *places.entry(&*relay.name).or_insert(relays.len());
             match relays.get_mut(place) {
-                Some(named) if named.began < relay.began => *named = relay,
-                Some(_) => {}
-                None => relays.push(relay),
+                Some((named, _)) if named.began >= relay.began => {}
+                Some(named) => *named = (relay, elsewhere),
+                None => relays.push((relay, elsewhere)),
             }
         }
         let named = relays.into_iter();
-        named.map(|relay| (&*relay.name, &*relay.addresses))
+        named.map(|(relay, elsewhere)| (&*relay.name, &*relay.addresses, elsewhere))
     }
 
     /// Says where a source takes connections: to another region what is

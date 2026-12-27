@@ -46,7 +46,7 @@ pub use addresses::{Addresses, ADDRESSES_OPTION, MAX_ADDRESSES};
 pub use directory::{Applied, Directory, DirectoryStats, Found};
 pub use feed::{Feed, PORTION};
 pub use hash::{NameHasher, NameMap};
-pub use server::relays::CoreRelays;
+pub use server::relays::NamedRelay;
 pub use server::{Followed, Located, LocationServer, FILL_TIME};
 
 use moqt::session::Role;
@@ -80,7 +80,7 @@ pub struct CoreRelay {
 /// GOAWAY, as when the location server renews its certificate, it
 /// moves make before break: it pushes over a new session first, and the
 /// old one goes a moment later, so the server never loses the devices.
-/// `told` is given the core relays of the region, this one among them, as
+/// `told` is given the core relays of every region, this one among them, as
 /// the server says them: at once, and whenever that changes.
 /// Dropped, it ends the push and closes its session at once.
 /// Says on stderr when it does not reach the server, and when it does
@@ -92,7 +92,7 @@ pub async fn push_to(
     config: quinn::ClientConfig,
     address: SocketAddr,
     server_name: String,
-    told: impl Fn(CoreRelays) + Clone + 'static,
+    told: impl Fn(Vec<NamedRelay>) + Clone + 'static,
 ) {
     let server = format!("location server {server_name}");
     let connect = || async {

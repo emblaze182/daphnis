@@ -55,7 +55,9 @@ PUBLISH a track in the device's namespace (`xx/acme/site1/d7`, `in`) at a core
 relay. The relay offers it wherever the device holds a subscription for it,
 at this core relay or another, and follows the device when it moves. If
 nobody takes it, the PUBLISH is refused (UNINTERESTED, "nobody listens"):
-offer it again later. If others take it while the device cannot be found, it
+offer it again later. A device of another region that has just connected gets
+the same answer until it is known here, a tenth of a second and the way between
+the regions later. If others take it while the device cannot be found, it
 goes to the device once it is. A track the device took and then lost, as when its
 relay died, is kept for up to 6 minutes while the relay looks for the device,
 then ended. What is sent meanwhile is lost; only the track is kept.
@@ -75,7 +77,9 @@ not limited by this, only sending the same track to it.
 
 - A server that vanishes without closing its session keeps the track until its
   relay gives the session up, after the idle time the two agreed on
-  (`--idle`, or the server's own if that is shorter).
+  (`--idle`, or the server's own if that is shorter). Then another one may
+  publish it, in any region, and the device hears that one on the subscription
+  it has.
 - Who it is, the certificate says. The same name at another core relay is the
   same server on the move, and is not refused: publish there, and once that is
   accepted end the track at the old relay. What the new one sends before that
@@ -86,7 +90,10 @@ not limited by this, only sending the same track to it.
 - **SUBSCRIBE_TRACKS** on a prefix (`xx/acme`): the relay offers, by PUBLISH,
   every track published under the prefix, at every core relay of its region and
   the relays below them, as each appears. The relay learns of the others from
-  its location servers; tracks at relays of other regions are not offered. A
+  its location servers. Tracks at relays of other regions are offered only under
+  the prefixes the core relays are told to ask there
+  ([Watching across
+  regions](../running/relay/relay-options.md#watching-across-regions)). A
   track goes on while the device's relay changes from one core relay to another.
   With our parameter TRACK_NAME (`0x3F30`) only tracks of that name, such as
   every device's `out`. One request watches a whole customer.

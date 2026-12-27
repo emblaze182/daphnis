@@ -1,6 +1,6 @@
-//! The core relays of this server's region, and where each is reached: given
-//! to each of them, so that it can ask all the others for what is watched
-//! there.
+//! The core relays of every region, and where each is reached: given to
+//! those of this server's region, so that each can ask all the others for
+//! what is watched there.
 //!
 //! A track beside the one a relay pushes, on the same session. Each group is
 //! the whole list as one object, and another one follows when it changes: it
@@ -19,8 +19,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The core relays of a region, by name.
-pub type CoreRelays = Vec<(String, Arc<Addresses>)>;
+/// A core relay as a location server names it to the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedRelay {
+    pub name: String,
+    pub addresses: Arc<Addresses>,
+    /// It is of another region than the location server.
+    pub elsewhere: bool,
+}
 
 /// The Track Alias of the list: the relay's own track has another.
 const LIST_ALIAS: u64 = 2;
@@ -30,7 +36,7 @@ const LIST_ALIAS: u64 = 2;
 const GATHER: Duration = Duration::from_millis(100);
 
 fn list() -> Namespace {
-    Namespace::new(["location-server", "core-relays"])
+    Namespace::new(["location-server", "every-core-relay"])
 }
 
 /// Whether a request asks for the list.
@@ -41,19 +47,29 @@ pub(super) fn asked(request: &Request) -> bool {
     )
 }
 
-fn put_relay(out: &mut Vec<u8>, name: &str, addresses: &Addresses) {
+fn put_relay(out: &mut Vec<u8>, name: &str, addresses: &Addresses, elsewhere: bool) {
     varint::put(out, name.len() as u64);
     out.extend_from_slice(name.as_bytes());
+    out.push(u8::from(elsewhere));
     put_addresses(out, addresses);
 }
 
-fn read_relays(mut rest: &[u8]) -> Result<CoreRelays, &'static str> {
+fn read_relays(mut rest: &[u8]) -> Result<Vec<NamedRelay>, &'static str> {
     let mut relays = Vec::new();
     while !rest.is_empty() {
         let (name, after) = read_bytes(rest).ok_or("cut relay name")?;
         let name = std::str::from_utf8(name).map_err(|_| "a relay name not in UTF-8")?;
+        let (elsewhere, after) = match after {
+            [0, after @ ..] => (false, after),
+            [1, after @ ..] => (true, after),
+            _ => return Err("neither this region nor another"),
+        };
         let (addresses, used) = read_addresses(after)?.ok_or("cut addresses")?;
-        relays.push((name.to_string(), Arc::new(addresses)));
+        relays.push(NamedRelay {
+            name: name.to_string(),
+            addresses: Arc::new(addresses),
+            elsewhere,
+        });
         rest = &after[used..];
     }
     Ok(relays)
@@ -72,8 +88,8 @@ impl LocationServer {
         let changes = *self.inner.relays.borrow();
         if written.0 != changes {
             let mut now = Vec::with_capacity(written.1.len());
-            for (name, addresses) in self.inner.directory.borrow().core_relays() {
-                put_relay(&mut now, name, addresses);
+            for (name, addresses, elsewhere) in self.inner.directory.borrow().core_relays() {
+                put_relay(&mut now, name, addresses, elsewhere);
             }
             written.0 = changes;
             if *written.1 != now {
@@ -149,7 +165,7 @@ impl LocationServer {
 
 /// Asks a location server for the list, and gives `told` each it sends. Goes
 /// on until it is dropped, as the relay's push beside it does without.
-pub(crate) async fn follow(session: &Session, told: impl Fn(CoreRelays)) -> Infallible {
+pub(crate) async fn follow(session: &Session, told: impl Fn(Vec<NamedRelay>)) -> Infallible {
     let asked = session
         .subscribe(list(), TRACK_NAME.to_vec(), Parameters::default())
         .await;
@@ -177,21 +193,23 @@ mod tests {
 
     #[test]
     fn a_list_reads_back_as_written_and_a_cut_one_is_refused() {
-        let at = |address: &str| {
-            Arc::new(Addresses {
-                internal: vec![address.parse().unwrap()],
+        let relay = |name: &str, internal: &[&str], elsewhere| NamedRelay {
+            name: name.to_string(),
+            addresses: Arc::new(Addresses {
+                internal: internal.iter().map(|at| at.parse().unwrap()).collect(),
                 public: Vec::new(),
-            })
+            }),
+            elsewhere,
         };
-        let relays: CoreRelays = vec![
-            ("c1".to_string(), at("10.0.1.10:17443")),
-            ("c2".to_string(), Arc::default()),
-            ("c3".to_string(), at("[fd00::a]:17443")),
+        let relays = [
+            relay("c1", &["10.0.1.10:17443"], false),
+            relay("c2", &[], false),
+            relay("e1", &["[fd00::a]:17443"], true),
         ];
         let mut bytes = Vec::new();
         let mut ends = vec![0];
-        for (name, addresses) in &relays {
-            put_relay(&mut bytes, name, addresses);
+        for relay in &relays {
+            put_relay(&mut bytes, &relay.name, &relay.addresses, relay.elsewhere);
             ends.push(bytes.len());
         }
         for cut in 0..=bytes.len() {

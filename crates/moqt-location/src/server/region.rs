@@ -1,7 +1,9 @@
 //! Knowing the devices of the other regions too. A location server asks one
 //! location server of each other region what that region's own relays have,
-//! and follows it. Nobody passes on what another region told it, so nothing
-//! goes round in circles, and the relays have nothing to do with it.
+//! and follows it. Nobody passes on to another region what one told it, so
+//! nothing goes round in circles. The relays have nothing to do with it, but
+//! that each is told which relays there are in the other regions
+//! ([`relays`](super::relays)).
 //!
 //! A region that cannot be reached is not a region without devices: what it
 //! told stays as last known, and a device that connects elsewhere has a
@@ -162,6 +164,7 @@ impl LocationServer {
     pub(super) fn region_gone(&self, link: Link) {
         let mut directory = self.inner.directory.borrow_mut();
         directory.region_gone(link.region, Instant::now());
+        self.core_relays_changed();
     }
 
     pub(super) fn take_region(&self, mut rest: &[u8], link: &mut Link) -> Result<(), &'static str> {
@@ -179,6 +182,8 @@ impl LocationServer {
                     if applied == Applied::Here {
                         self.wake(&change.device);
                     }
+                    // Changes no relay's place in the list of them.
+                    continue;
                 }
                 Record::Source {
                     source,
@@ -206,6 +211,7 @@ impl LocationServer {
                     (link.telling, link.told) = (false, true);
                 }
             }
+            self.core_relays_changed();
         }
         Ok(())
     }

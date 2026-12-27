@@ -99,6 +99,12 @@ meanwhile and how often a local relay moved, which a bad line alone should
 not cause.
 `--silence` tries devices that leave a relay once their call
 has been silent that long.
+`--pools` lets that many devices a region, and as many at its local relay, put
+one call after another into a pool that every server session watches, across
+the regions. `POOL` gives, by the region of the device and the one that
+watches, how long after a call began it was seen (`ms`), how many were not
+(`unseen`), and how long after the fault the first and the last of those began
+(`first_ms`, `last_ms`).
 `--hold` holds every call that long before the fault: its server pauses
 its subscription to the device's voice, and then resumes it. In about half
 the calls of each pair of regions a second session of the server at the same

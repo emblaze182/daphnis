@@ -254,9 +254,10 @@ A core relay tells its location servers where others reach it, and they say so
 with each of its devices, in every region. So any core relay that can ask a
 location server reaches any device, and a new core relay is known everywhere as
 soon as it has connected to its location servers. They also tell each core relay
-which others its region has: once a server watches devices by prefix at one of
-them, that one holds a link to each core of every other, and asks for them
-there.
+which others there are: once a server watches devices by prefix at one of
+them, that one holds a link to each core of every other of its region, and asks
+for them there; of another region only for [what
+crosses](#watching-across-regions).
 
 | Option | Default | What it does |
 |---|---|---|
@@ -280,6 +281,40 @@ there.
 | `--lookup-trust FILE` | | Their certificate, or issuer, DER |
 | `--lookup-name NAME` | `localhost` | The name in their certificates, one for all of them |
 | `--peer-trust FILE` | `--lookup-trust` | The certificate of the other core relays, or its issuer, DER. Which they are and where, the location servers say |
+| `--across-regions PREFIX` | none | What is watched under this prefix, such as `pool`, is asked of the core relays of every region. Repeat for more ([below](#watching-across-regions)) |
+
+### Watching across regions
+
+A server that watches a prefix at a core relay hears what is published under it
+in that relay's region. Under a prefix given with `--across-regions` it hears
+every region:
+
+```
+--across-regions pool
+```
+
+So a call put into `pool/41` in one region is seen in each, and whoever answers
+first has it, wherever they are ([Sending to a
+device](../building/server.md#sending-to-a-device)).
+
+- Give it to every core relay where servers watch: the relay of the watcher
+  asks, and one that is asked needs no option.
+- Only what lies under the prefix crosses, also for a watch that is wider: of a
+  watch of `pool`, `--across-regions pool/xx` asks the other regions for
+  `pool/xx` alone.
+- Keep it to names where little is published. For each track published under
+  it, a core relay with a watcher is sent a PUBLISH by the region it is in, and
+  what is sent on the track once a watcher takes it: about 320 bytes for a call
+  that is offered, taken and ended, both ways together. A whole tree of devices
+  brings every signal of theirs across.
+- A core relay links to those of other regions once something under the prefix
+  is watched there, one link to each of their cores, at their
+  [`--announce`](#where-a-core-relay-is-reached) addresses. A link without a
+  call costs about 40 KB an hour.
+- A call is seen one way between the regions later than at home: 0.12 s for a
+  round trip of 220 ms, with 10 ms from the device to its relay. When a region is
+  cut off, its calls are not seen in the others, nor theirs there; about 2 s after the
+  line is back they are again.
 
 ## Links up
 

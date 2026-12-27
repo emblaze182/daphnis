@@ -7,7 +7,7 @@ mod servers;
 use device_auth::ServerRole;
 use moqt::session::Role;
 use moqt_location::lookup::Answer;
-use moqt_location::{push_to, Addresses, CoreRelay, CoreRelays};
+use moqt_location::{push_to, Addresses, CoreRelay, NamedRelay};
 use quinn::Endpoint;
 use servers::{asker, close, device, loopback, run, until, within, Network, Relay, Server, LONG};
 use std::cell::RefCell;
@@ -133,11 +133,12 @@ async fn devices_that_come_at_once_are_not_held_up_on_the_way_to_another_region(
     .await;
 }
 
-/// A relay that pushes, and the core relays it was told of last, by name.
+/// A relay that pushes, and the core relays it was told of last, by name:
+/// those of its region, and those of others.
 struct Pushing {
     endpoint: Endpoint,
     _task: JoinHandle<()>,
-    told: Rc<RefCell<BTreeMap<String, Addresses>>>,
+    told: Rc<RefCell<[BTreeMap<String, Addresses>; 2]>>,
 }
 
 impl Pushing {
@@ -146,8 +147,14 @@ impl Pushing {
         self.endpoint.close(0u32.into(), b"gone");
     }
 
+    /// Whether it was told of these of its region.
     fn knows(&self, relays: &[(&str, &Addresses)]) -> bool {
-        let told = self.told.borrow();
+        self.told_of(false, relays)
+    }
+
+    /// Whether it was told of these of its region, or of others.
+    fn told_of(&self, elsewhere: bool, relays: &[(&str, &Addresses)]) -> bool {
+        let told = &self.told.borrow()[usize::from(elsewhere)];
         let told = told.iter().map(|(name, addresses)| (&**name, addresses));
         told.eq(relays.iter().copied())
     }
@@ -160,7 +167,7 @@ fn push_from(relay: &Relay, core: Option<u8>, to: &Server, reached: Addresses) -
         core,
         addresses: reached,
     };
-    let told = Rc::new(RefCell::new(BTreeMap::new()));
+    let told = Rc::new(RefCell::new([BTreeMap::new(), BTreeMap::new()]));
     let telling = told.clone();
     let endpoint = Endpoint::client(loopback()).unwrap();
     let task = spawn_local(push_to(
@@ -170,13 +177,14 @@ fn push_from(relay: &Relay, core: Option<u8>, to: &Server, reached: Addresses) -
         relay.config.clone(),
         to.pushed,
         "localhost".to_string(),
-        move |relays: CoreRelays| {
-            let count = relays.len();
-            let relays = relays
-                .into_iter()
-                .map(|(name, addresses)| (name, (*addresses).clone()));
-            *telling.borrow_mut() = relays.collect();
-            assert_eq!(telling.borrow().len(), count, "each once");
+        move |relays: Vec<NamedRelay>| {
+            let mut told = [BTreeMap::new(), BTreeMap::new()];
+            for relay in relays {
+                let told = &mut told[usize::from(relay.elsewhere)];
+                let before = told.insert(relay.name, (*relay.addresses).clone());
+                assert!(before.is_none(), "each once");
+            }
+            *telling.borrow_mut() = told;
         },
     ));
     Pushing {
@@ -246,7 +254,7 @@ async fn every_region_knows_where_a_core_relay_is_reached() {
 /// A core relay is told which others its own region has, and where each is
 /// reached, each once however many cores it has: those that push to the same
 /// server, and those a neighbour filled it with. It hears of each that comes,
-/// goes, or is reached elsewhere, and of none in another region.
+/// goes, or is reached elsewhere.
 #[tokio::test]
 async fn a_core_relay_is_told_of_the_others_of_its_region() {
     run(async {
@@ -284,6 +292,50 @@ async fn a_core_relay_is_told_of_the_others_of_its_region() {
         cores[0].end();
         until(|| again.knows(&[("w1", &nowhere), ("w3", &moved)])).await;
         until(|| there.knows(&[("w1", &nowhere), ("w3", &w3_at)])).await;
+    })
+    .await;
+}
+
+/// A core relay is told of those of the other regions too, as such, and
+/// where each is reached from there; of each that comes, goes, or is reached
+/// elsewhere, and of none any more that is only last known.
+#[tokio::test]
+async fn a_core_relay_is_told_of_those_of_other_regions() {
+    run(async {
+        let two = Two::new().await;
+        let nowhere = Addresses::default();
+        let here = push_from(
+            &Relay::new(&two.network, "w2"),
+            None,
+            &two.west,
+            nowhere.clone(),
+        );
+        until(|| here.told_of(true, &[("e1", &nowhere)])).await;
+        until(|| here.knows(&[("w1", &nowhere), ("w2", &nowhere)])).await;
+
+        let e2 = Relay::new(&two.network, "e2");
+        let placed = |port: u16| {
+            let public = format!("203.0.113.2:{port}");
+            [
+                addresses(&["10.0.2.2:17443"], &[&public]),
+                addresses(&[], &[&public]),
+            ]
+        };
+        let [reached, from_here] = placed(1);
+        let first = push_from(&e2, None, &two.east, reached);
+        until(|| here.told_of(true, &[("e1", &nowhere), ("e2", &from_here)])).await;
+        let [reached, from_here] = placed(2);
+        let again = push_from(&e2, None, &two.east, reached);
+        until(|| here.told_of(true, &[("e1", &nowhere), ("e2", &from_here)])).await;
+        again.end();
+        first.end();
+        until(|| here.told_of(true, &[("e1", &nowhere)])).await;
+
+        // The way to the region is lost: its devices are last known.
+        two.east.end();
+        until(|| here.told_of(true, &[])).await;
+        assert_eq!(two.west.knows(1_500), at("e1", 10));
+        assert!(here.knows(&[("w1", &nowhere), ("w2", &nowhere)]));
     })
     .await;
 }
@@ -369,7 +421,7 @@ async fn no_other_server_is_told_of_the_core_relays() {
             let session = moqt_quic::Session::start(connection, Role::Client, options);
             let session = within(session).await.unwrap();
             let asked = session.subscribe(
-                moqt::Namespace::new(["location-server", "core-relays"]),
+                moqt::Namespace::new(["location-server", "every-core-relay"]),
                 b"locations".to_vec(),
                 moqt::Parameters::default(),
             );
@@ -750,7 +802,7 @@ fn measure_one_more_core_relay() {
                     network.shows(ServerRole::CoreRelay, &name),
                     to,
                     "localhost".to_string(),
-                    move |relays: CoreRelays| telling.borrow_mut()[number] = relays.len(),
+                    move |relays: Vec<NamedRelay>| telling.borrow_mut()[number] = relays.len(),
                 ))
             };
             let all_know = |relays: usize| {

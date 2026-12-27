@@ -166,7 +166,9 @@ async fn link(pki: &Pki, below: &Named, above: &Named) {
     until(|| below.relay.upstream_connected()).await;
 }
 
-fn locator(pki: &Pki, locations: &Locations, core: &Named) {
+/// The core relay finds devices elsewhere, and asks the other regions for
+/// what is watched under the prefixes `across`.
+fn locator(pki: &Pki, locations: &Locations, core: &Named, across: &[&str]) {
     let lookups = LookupClient::new(
         Endpoint::client(loopback()).unwrap(),
         lookup::client_config(pki.roots()).unwrap(),
@@ -179,6 +181,7 @@ fn locator(pki: &Pki, locations: &Locations, core: &Named) {
         endpoint: Endpoint::client(loopback()).unwrap(),
         config: pki.client(),
         server_name: "localhost".to_string(),
+        across: across.iter().copied().map(ns).collect(),
     });
 }
 
@@ -276,9 +279,9 @@ async fn network_where_c3_pushes(pushes: bool) -> Network {
     let c1 = relay(&pki, Some(&locations), "c1");
     let c2 = relay(&pki, Some(&locations), "c2");
     let c3 = relay(&pki, pushes.then_some(&locations), "c3");
-    locator(&pki, &locations, &c1);
-    locator(&pki, &locations, &c2);
-    locator(&pki, &locations, &c3);
+    locator(&pki, &locations, &c1, &[]);
+    locator(&pki, &locations, &c2, &[]);
+    locator(&pki, &locations, &c3, &[]);
     let l2 = relay(&pki, None, "l2");
     let l3 = relay(&pki, None, "l3");
     let l4 = relay(&pki, None, "l4");
@@ -1109,7 +1112,7 @@ async fn a_watch_hears_every_core_relay_of_the_region() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c1, &[]);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1187,6 +1190,69 @@ async fn watch(watcher: &Session, prefix: &str) -> moqt_quic::TrackWatch {
         .unwrap()
 }
 
+/// Waits until these location servers know where the device is: one of
+/// another region hears of a device that connects a moment later.
+async fn known_at(locations: &[&Locations], device: &str) {
+    let knows = |at: &&Locations| at.server.lookup(device.as_bytes()).is_some();
+    until(|| locations.iter().all(knows)).await;
+}
+
+/// A device at `at` puts its call into a pool at `place`, where `server`
+/// watches: the server sees it, reaches the caller under the device's own
+/// name, and the two hear each other. `core` is the core relay the device is
+/// at or below, and `locations` the location servers there are.
+async fn called_and_answered(
+    pki: &Pki,
+    locations: &[&Locations],
+    server: &Session,
+    at_server: &RefCell<HashMap<(u64, u64), u32>>,
+    [at, core]: [&Named; 2],
+    [name, place]: [&str; 2],
+) {
+    let count = moqt_location::next_connect_count(0);
+    let voice_name = format!("audio-out.{count:x}");
+    let device = device(pki, at, name, count).await;
+    // It waits for who speaks to it, as a device does all the time.
+    let waiting_before = core.relay.stats().waiting;
+    let incoming = waiting_for(&device, name, b"audio-in");
+    until(|| core.relay.stats().waiting > waiting_before).await;
+    known_at(locations, name).await;
+    let (call, (seen_at, caller, voice, mut in_pool)) = tokio::join!(
+        call_into(place, &device, name, voice_name.as_bytes()),
+        next_call(server)
+    );
+    assert_eq!((seen_at, &*caller), (ns(place), name));
+
+    // It asks for the caller's voice and speaks into its name; the
+    // caller, hearing that it is answered, offers its voice.
+    let from_caller = waiting_for(server, &caller, &voice);
+    let _speaking = speak_into(server, &caller).await.unwrap();
+    let _incoming = within(incoming).await.unwrap().unwrap();
+    let _out = offer_voice(&device, name, count, 6).await;
+    let from_caller = within(from_caller).await.unwrap().unwrap();
+    let at_device = listen(&device);
+    let stop = Rc::new(Cell::new(false));
+    let device_sent = speak(&device, 6, stop.clone());
+    let server_sent = speak(server, 9, stop.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.set(true);
+    let (device_sent, server_sent) = (device_sent.await.unwrap(), server_sent.await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alias = from_caller.track_alias;
+    let once = |group| at_server.borrow().get(&(alias, group)) == Some(&1);
+    assert!(
+        device_sent > 0 && (0..device_sent).all(once),
+        "the device's voice"
+    );
+    heard_all(&at_device, server_sent).expect("the server's voice");
+
+    within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+        .await
+        .unwrap();
+    let done = within(in_pool.done()).await.unwrap();
+    assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+}
+
 /// Devices of two trees call into one pool, by a track in the pool that
 /// says whose call it is. A server that watches the pool at another core
 /// relay sees both, reaches the caller under the device's own name, and
@@ -1197,8 +1263,6 @@ async fn a_call_put_into_a_pool_is_answered_from_another_core_relay() {
         let net = network().await;
         let server = server(&net.pki, &net.c1).await;
         let _watch = watch(&server, "pool").await;
-        let count = moqt_location::next_connect_count(0);
-        let voice_name = format!("audio-out.{count:x}");
         let at_server = listen_tracks(&server);
         for (at, core, name, place) in [
             (&net.c2, &net.c2, "xx/acme/site7/d1", "pool/xx/41"),
@@ -1206,51 +1270,227 @@ async fn a_call_put_into_a_pool_is_answered_from_another_core_relay() {
             (&net.c3, &net.c3, "xx/acme/site7/d3", "pool/xx/43"),
             (&net.l2, &net.c1, "yy/globex/site1/d4", "pool/yy/44"),
         ] {
-            let device = device(&net.pki, at, name, count).await;
-            // It waits for who speaks to it, as a device does all the time.
-            let incoming = waiting_for(&device, name, b"audio-in");
-            until(|| core.relay.stats().waiting == 1).await;
-            let (call, (seen_at, caller, voice, mut in_pool)) = tokio::join!(
-                call_into(place, &device, name, voice_name.as_bytes()),
-                next_call(&server)
-            );
-            assert_eq!((seen_at, &*caller), (ns(place), name));
-
-            // It asks for the caller's voice and speaks into its name; the
-            // caller, hearing that it is answered, offers its voice.
-            let from_caller = waiting_for(&server, &caller, &voice);
-            let into = (ns(&caller), b"audio-in".to_vec());
-            let _speaking =
-                within(server.publish(into.0, into.1, 9, Parameters::default(), properties()))
-                    .await
-                    .unwrap();
-            let _incoming = within(incoming).await.unwrap().unwrap();
-            let _out = offer_voice(&device, name, count, 6).await;
-            let from_caller = within(from_caller).await.unwrap().unwrap();
-            let at_device = listen(&device);
-            let stop = Rc::new(Cell::new(false));
-            let device_sent = speak(&device, 6, stop.clone());
-            let server_sent = speak(&server, 9, stop.clone());
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            stop.set(true);
-            let (device_sent, server_sent) =
-                (device_sent.await.unwrap(), server_sent.await.unwrap());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let alias = from_caller.track_alias;
-            let once = |group| at_server.borrow().get(&(alias, group)) == Some(&1);
-            assert!(
-                device_sent > 0 && (0..device_sent).all(once),
-                "the device's voice"
-            );
-            heard_all(&at_device, server_sent).expect("the server's voice");
-
-            within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
-                .await
-                .unwrap();
-            let done = within(in_pool.done()).await.unwrap();
-            assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+            let (locations, called) = ([&net.locations], [name, place]);
+            called_and_answered(
+                &net.pki,
+                &locations,
+                &server,
+                &at_server,
+                [at, core],
+                called,
+            )
+            .await;
         }
         let _ = &net.l4;
+    })
+    .await;
+}
+
+/// Two regions, `c1` and `c2` with `l1` below c1 in one, `e1` with `m1`
+/// below it in the other, each with a location server that follows the
+/// other's.
+struct Regions {
+    pki: Pki,
+    west: Locations,
+    east: Locations,
+    c1: Named,
+    c2: Named,
+    l1: Named,
+    e1: Named,
+    m1: Named,
+}
+
+/// The regions, where what lies under the prefixes `across` crosses.
+async fn regions(across: &[&str]) -> Regions {
+    let pki = Pki::new();
+    let (west, east) = (location_server(&pki), location_server(&pki));
+    for (server, other) in [(&west, &east), (&east, &west)] {
+        spawn_local(server.server.follow_regions(
+            Endpoint::client(loopback()).unwrap(),
+            pki.client(),
+            vec![vec![other.pushed]],
+            "localhost".to_string(),
+            WAIT,
+        ));
+    }
+    let [c1, c2] = ["c1", "c2"].map(|name| relay(&pki, Some(&west), name));
+    let e1 = relay(&pki, Some(&east), "e1");
+    for (core, locations) in [(&c1, &west), (&c2, &west), (&e1, &east)] {
+        locator(&pki, locations, core, across);
+    }
+    let [l1, m1] = ["l1", "m1"].map(|name| relay(&pki, None, name));
+    link(&pki, &l1, &c1).await;
+    link(&pki, &m1, &e1).await;
+    until(|| [&west, &east].map(|at| at.server.stats().devices) == [2; 2]).await;
+    Regions {
+        pki,
+        west,
+        east,
+        c1,
+        c2,
+        l1,
+        e1,
+        m1,
+    }
+}
+
+/// A call in a pool is seen and answered in every region, from wherever
+/// there the pool is watched.
+#[tokio::test]
+async fn a_call_put_into_a_pool_is_answered_from_another_region() {
+    run(async {
+        let net = regions(&["pool"]).await;
+        let mut number = 0;
+        for (watched_at, places) in [
+            (&net.c1, [[&net.e1; 2], [&net.m1, &net.e1]]),
+            (&net.l1, [[&net.e1; 2], [&net.m1, &net.e1]]),
+            (&net.m1, [[&net.c2; 2], [&net.l1, &net.c1]]),
+        ] {
+            let server = server(&net.pki, watched_at).await;
+            let _watch = watch(&server, "pool").await;
+            let at_server = listen_tracks(&server);
+            for place in places {
+                number += 1;
+                let name = format!("xx/acme/site7/d{number}");
+                let called = [&*name, &format!("pool/xx/{number}")];
+                let locations = [&net.west, &net.east];
+                called_and_answered(&net.pki, &locations, &server, &at_server, place, called).await;
+            }
+        }
+    })
+    .await;
+}
+
+/// A call is watched in its own region and in another one, and both answer
+/// it at the same moment: one has it, the other is told so. When the one that
+/// has it is gone, the other region can take the call over.
+#[tokio::test]
+async fn a_call_is_taken_over_by_another_region_once_nobody_has_it() {
+    run(async {
+        let net = regions(&["pool"]).await;
+        for (number, at) in [&net.e1, &net.m1].into_iter().enumerate() {
+            let servers = [
+                server(&net.pki, &net.e1).await,
+                server(&net.pki, &net.c1).await,
+            ];
+            let mut watches = Vec::new();
+            for server in &servers {
+                watches.push(watch(server, "pool").await);
+            }
+            let name = format!("xx/acme/site7/d{number}");
+            let caller = device(&net.pki, at, &name, moqt_location::next_connect_count(0)).await;
+            let incoming = waiting_for(&caller, &name, b"audio-in");
+            until(|| net.e1.relay.stats().waiting == 1).await;
+            known_at(&[&net.west, &net.east], &name).await;
+            let place = format!("pool/xx/{number}");
+            let (_call, here, elsewhere) = tokio::join!(
+                call_into(&place, &caller, &name, b"audio-out"),
+                next_call(&servers[0]),
+                next_call(&servers[1])
+            );
+            assert_eq!([&here.1, &elsewhere.1], [&name; 2]);
+
+            let answers = tokio::join!(
+                speak_into(&servers[0], &name),
+                speak_into(&servers[1], &name)
+            );
+            let mut incoming = within(incoming).await.unwrap().unwrap();
+            let has_it = usize::from(answers.0.is_err());
+            let (taken, refused) = match has_it {
+                0 => (&answers.0, &answers.1),
+                _ => (&answers.1, &answers.0),
+            };
+            assert!(taken.is_ok() && told_taken(refused), "{number}");
+            let other = &servers[1 - has_it];
+            assert!(told_taken(&speak_into(other, &name).await), "{number}");
+
+            // It is gone without a word on the call, and the caller, who has
+            // not asked again, hears the other one.
+            servers[has_it].close(0, "gone");
+            let taking_over = async {
+                loop {
+                    if let Ok(speaking) = speak_into(other, &name).await {
+                        return speaking;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let speaking = within(taking_over).await;
+            signal(other, 9, 0, b"I have you now").await;
+            assert_eq!(received(&caller).await, b"I have you now");
+            within(speaking.done(moqt::publish_done::TRACK_ENDED, 1, "over"))
+                .await
+                .unwrap();
+            let done = within(incoming.done()).await.unwrap();
+            assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
+        }
+    })
+    .await;
+}
+
+/// Only what lies under the prefixes given is asked of another region, also
+/// for a watch that is wider than they are; and no link goes there before
+/// something is.
+#[tokio::test]
+async fn only_what_crosses_is_watched_in_another_region() {
+    run(async {
+        let net = regions(&["pool/xx", "pool/zz"]).await;
+        let server = server(&net.pki, &net.c1).await;
+        let _devices = watch(&server, "xx/acme").await;
+        let _at_c2 = heard_from(&net.pki, &net.c2, "xx/acme/d1", &server).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(net.e1.relay.stats().sessions, 1, "m1 alone");
+
+        let _pool = watch(&server, "pool").await;
+        let count = moqt_location::next_connect_count(0);
+        let caller = device(&net.pki, &net.e1, "xx/acme/d2", count).await;
+        let calling = call_into("pool/xx/1", &caller, "xx/acme/d2", b"audio-out");
+        let (_call, seen) = tokio::join!(calling, next_call(&server));
+        assert_eq!(seen.0, ns("pool/xx/1"));
+        // Its own track, and a call in another part of the pool.
+        for (place, track) in [("xx/acme/d2", "out"), ("pool/yy/2", "call")] {
+            let none = Parameters::default();
+            let offered = caller.publish(ns(place), track.into(), 7, none, properties());
+            let answer = within(offered).await;
+            assert!(
+                matches!(&answer, Err(moqt_quic::Error::Refused(error))
+                    if error.code == moqt::request_error::UNINTERESTED),
+                "{place}: {:?}",
+                answer.map(|_| "taken")
+            );
+        }
+        // In the server's own region that part is seen.
+        let near = device(&net.pki, &net.c2, "xx/acme/d3", count).await;
+        let calling = call_into("pool/yy/3", &near, "xx/acme/d3", b"audio-out");
+        let (_near, seen) = tokio::join!(calling, next_call(&server));
+        assert_eq!(seen.0, ns("pool/yy/3"));
+        let _ = (&net.l1, &net.west, &net.east);
+    })
+    .await;
+}
+
+/// A core relay of another region that is gone and comes back elsewhere is
+/// asked again for what is watched, as soon as the location servers name it.
+#[tokio::test]
+async fn a_region_that_comes_back_is_watched_again() {
+    run(async {
+        let net = regions(&["pool"]).await;
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = watch(&server, "pool").await;
+        let count = moqt_location::next_connect_count(0);
+        let first = device(&net.pki, &net.e1, "xx/acme/d1", count).await;
+        let calling = call_into("pool/1", &first, "xx/acme/d1", b"audio-out");
+        let (_first, mut seen) = tokio::join!(calling, next_call(&server));
+        net.e1.relay.shutdown();
+        let done = within(seen.3.done()).await.unwrap();
+        assert_eq!(done.status, moqt::publish_done::GOING_AWAY);
+
+        let back = relay(&net.pki, Some(&net.east), "e1");
+        let second = device(&net.pki, &back, "xx/acme/d1", count + 1).await;
+        let calling = call_into("pool/2", &second, "xx/acme/d1", b"audio-out");
+        let (_second, seen) = tokio::join!(calling, next_call(&server));
+        assert_eq!(seen.0, ns("pool/2"));
+        let _ = (&net.c2, &net.l1, &net.m1);
     })
     .await;
 }
@@ -1321,34 +1561,134 @@ async fn a_call_in_a_pool_is_seen_by_every_watcher_and_its_end_too() {
     .await;
 }
 
+/// What crosses between two regions for a pool that one of them watches in
+/// the other: for the watch itself, for each call, one at a time, and for an
+/// hour in which nothing happens, in bytes of UDP there (from the relay that
+/// watches) and back.
+/// `CALLS=300 cargo test --release -p moqt-relay --test moves
+/// measure_a_pool_across_regions -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn measure_a_pool_across_regions() {
+    run(async {
+        let calls: usize = std::env::var("CALLS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(300);
+        let net = regions(&["pool"]).await;
+        let e2 = relay(&net.pki, None, "e2");
+        let way = path(e2.address);
+        let seen_there = Named {
+            relay: e2.relay.clone(),
+            address: way.address,
+        };
+        push(&net.pki, &net.east, &seen_there);
+        // As the program links to its peers.
+        let idle = Duration::from_secs(30);
+        let limits = transport(1024, 1024, idle, Some(Duration::from_secs(5))).unwrap();
+        net.c1.relay.set_locator(Locator {
+            lookups: LookupClient::new(
+                Endpoint::client(loopback()).unwrap(),
+                lookup::client_config(net.pki.roots()).unwrap(),
+                vec![net.west.lookups],
+                "localhost",
+            ),
+            own: None,
+            endpoint: Endpoint::client(loopback()).unwrap(),
+            config: client_config(net.pki.roots(), limits).unwrap(),
+            server_name: "localhost".to_string(),
+            across: vec![ns("pool")],
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(way.passed.get(), [[0; 2]; 2], "nobody watches yet");
+        let since = |before: [[u64; 2]; 2]| {
+            let now = way.passed.get();
+            [0, 1].map(|way| [0, 1].map(|what| (now[way][what] - before[way][what]) as f64))
+        };
+
+        let server = server(&net.pki, &net.c1).await;
+        let _watch = watch(&server, "pool").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let link = since([[0; 2]; 2]);
+        let name = "xx/acme/site7/d1";
+        let count = moqt_location::next_connect_count(0);
+        let caller = device(&net.pki, &e2, name, count).await;
+        let voice = format!("audio-out.{count:x}");
+        let (before, mut times) = (way.passed.get(), Vec::new());
+        for number in 0..calls {
+            let place = format!("pool/xx/{number}");
+            let began = std::time::Instant::now();
+            let (call, mut seen) =
+                tokio::join!(call_into(&place, &caller, name, voice.as_bytes()), async {
+                    let seen = next_call(&server).await;
+                    times.push(began.elapsed());
+                    seen
+                });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+                .await
+                .unwrap();
+            within(seen.3.done()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let each = since(before).map(|way| way.map(|all| all / calls as f64));
+        let before = way.passed.get();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let quiet = since(before).map(|way| way.map(|all| all * 180.0));
+        times.sort();
+        println!(
+            "RESULT calls={calls} watch_bytes={:.0},{:.0} call_bytes={:.0},{:.0} \
+             call_datagrams={:.1},{:.1} quiet_hour_bytes={:.0},{:.0} seen_p50_us={} seen_p99_us={}",
+            link[0][1],
+            link[1][1],
+            each[0][1],
+            each[1][1],
+            each[0][0],
+            each[1][0],
+            quiet[0][1],
+            quiet[1][1],
+            times[calls / 2].as_micros(),
+            times[calls * 99 / 100].as_micros()
+        );
+    })
+    .await;
+}
+
 /// A call stays in its pool while its device moves to another core relay,
-/// make before break: who watches sees one call, not an end and a new one.
+/// also one of another region, make before break: who watches sees one call,
+/// not an end and a new one.
 #[tokio::test]
 async fn a_call_stays_in_its_pool_while_its_device_moves() {
     run(async {
-        let net = network().await;
+        let net = regions(&["pool"]).await;
+        let c3 = relay(&net.pki, Some(&net.west), "c3");
+        locator(&net.pki, &net.west, &c3, &["pool"]);
         let server = server(&net.pki, &net.c1).await;
         let _watch = watch(&server, "pool").await;
-        let (name, count) = ("xx/acme/site7/d1", moqt_location::next_connect_count(0));
-        let old = device(&net.pki, &net.c2, name, count).await;
-        let (_call, (.., mut in_pool)) = tokio::join!(
-            call_into("pool/41", &old, name, b"audio-out"),
-            next_call(&server)
-        );
-        let new = device(&net.pki, &net.c3, name, count + 1).await;
-        let call = call_into("pool/41", &new, name, b"audio-out").await;
-        old.close(0, "moved");
-        tokio::select! {
-            ended = in_pool.done() => panic!("the call ended: {ended:?}"),
-            again = server.accept_request() => panic!("seen again: {}", again.is_ok()),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        let moves = [[&net.c2, &c3], [&net.e1, &net.c2], [&net.c2, &net.m1]];
+        for (number, [from, to]) in moves.into_iter().enumerate() {
+            let (name, place) = (format!("xx/acme/d{number}"), format!("pool/{number}"));
+            let count = moqt_location::next_connect_count(0);
+            let old = device(&net.pki, from, &name, count).await;
+            let (_call, (.., mut in_pool)) = tokio::join!(
+                call_into(&place, &old, &name, b"audio-out"),
+                next_call(&server)
+            );
+            let new = device(&net.pki, to, &name, count + 1).await;
+            let call = call_into(&place, &new, &name, b"audio-out").await;
+            old.close(0, "moved");
+            tokio::select! {
+                ended = in_pool.done() => panic!("{number}: the call ended: {ended:?}"),
+                again = server.accept_request() => panic!("{number}: seen again: {}", again.is_ok()),
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
+                .await
+                .unwrap();
+            let done = within(in_pool.done()).await.unwrap();
+            assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
         }
-        within(call.done(moqt::publish_done::TRACK_ENDED, 0, "over"))
-            .await
-            .unwrap();
-        let done = within(in_pool.done()).await.unwrap();
-        assert_eq!(done.status, moqt::publish_done::TRACK_ENDED);
-        let _ = (&net.l2, &net.l3, &net.l4);
+        let _ = (&net.l1, &net.east);
     })
     .await;
 }
@@ -1857,7 +2197,7 @@ async fn a_watch_goes_on_without_a_location_server() {
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c1, &[]);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -1897,7 +2237,7 @@ async fn a_core_relay_that_is_gone_is_asked_no_more() {
         let locations = location_server(&pki);
         let silent = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
         let c1 = relay(&pki, Some(&locations), "c1");
-        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c1, &[]);
         let watcher = server(&pki, &c1).await;
         let _watch = within(watcher.subscribe_tracks(ns("xx/acme"), Parameters::default()))
             .await
@@ -2184,8 +2524,8 @@ async fn a_track_kept_for_a_device_that_does_not_come_back_goes_after_the_hold()
         };
         let c1 = relay_with(&pki, Some(&locations), "c1", limits);
         let c2 = relay(&pki, Some(&locations), "c2");
-        locator(&pki, &locations, &c1);
-        locator(&pki, &locations, &c2);
+        locator(&pki, &locations, &c1, &[]);
+        locator(&pki, &locations, &c2, &[]);
         let target = device(&pki, &c2, TARGET, moqt_location::next_connect_count(0)).await;
         until(|| locations.server.locate(TARGET.as_bytes()).is_some()).await;
         let held = waiting_for(&target, TARGET, b"in");
@@ -2222,7 +2562,7 @@ async fn a_track_whose_sender_left_is_not_kept_for_its_device() {
         let pki = Pki::new();
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
-        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c1, &[]);
         let target = device(&pki, &c1, TARGET, moqt_location::next_connect_count(0)).await;
         until(|| locations.server.locate(TARGET.as_bytes()).is_some()).await;
         let held = waiting_for(&target, TARGET, b"in");
@@ -3499,6 +3839,8 @@ async fn a_server_that_moves_during_a_call_is_taken_once_its_old_track_ends() {
 struct Path {
     address: SocketAddr,
     cut: Rc<Cell<bool>>,
+    /// Datagrams and their bytes that came, there and back, also while cut.
+    passed: Rc<Cell<[[u64; 2]; 2]>>,
 }
 
 fn path(to: SocketAddr) -> Path {
@@ -3510,12 +3852,22 @@ fn path(to: SocketAddr) -> Path {
     let (front, back) = (bind(), bind());
     let address = front.local_addr().unwrap();
     let cut = Rc::new(Cell::new(false));
+    let passed = Rc::new(Cell::new([[0; 2]; 2]));
+    let counting = passed.clone();
+    let count = move |way: usize, length: usize| {
+        let mut passed = counting.get();
+        passed[way][0] += 1;
+        passed[way][1] += length as u64;
+        counting.set(passed);
+    };
     let client: Rc<Cell<Option<SocketAddr>>> = Rc::new(Cell::new(None));
     {
         let (front, back, client, cut) = (front.clone(), back.clone(), client.clone(), cut.clone());
+        let count = count.clone();
         spawn_local(async move {
             let mut buffer = vec![0; 65536];
             while let Ok((length, from)) = front.recv_from(&mut buffer).await {
+                count(0, length);
                 client.set(Some(from));
                 if !cut.get() {
                     let _ = back.send_to(&buffer[..length], to).await;
@@ -3528,13 +3880,18 @@ fn path(to: SocketAddr) -> Path {
         spawn_local(async move {
             let mut buffer = vec![0; 65536];
             while let Ok((length, _)) = back.recv_from(&mut buffer).await {
+                count(1, length);
                 if let Some(client) = client.get().filter(|_| !cut.get()) {
                     let _ = front.send_to(&buffer[..length], client).await;
                 }
             }
         });
     }
-    Path { address, cut }
+    Path {
+        address,
+        cut,
+        passed,
+    }
 }
 
 /// How long a link between the core relays here may be silent: short, so
@@ -3575,7 +3932,7 @@ async fn voice_goes_on_when_its_device_moved(whole: bool) {
     };
     push(&pki, &locations, &through(&across));
     for core in [&c1, &c2, &c3] {
-        locator(&pki, &locations, core);
+        locator(&pki, &locations, core, &[]);
     }
     let l = relay(&pki, None, "l");
     l.relay.hold_links(
@@ -3744,6 +4101,7 @@ async fn call_across(listener: bool) -> CallAcross {
             endpoint: Endpoint::client(loopback()).unwrap(),
             config: config.clone(),
             server_name: "localhost".to_string(),
+            across: Vec::new(),
         });
     }
     let call_server = server(&pki, &c2).await;
@@ -4013,6 +4371,7 @@ async fn a_track_accepted_while_its_device_is_not_found_reaches_it() {
                 endpoint: Endpoint::client(loopback()).unwrap(),
                 config: net.pki.client(),
                 server_name: "localhost".to_string(),
+                across: Vec::new(),
             });
         }
         let sender = server(&net.pki, &net.c1).await;
@@ -4025,7 +4384,7 @@ async fn a_track_accepted_while_its_device_is_not_found_reaches_it() {
         if device_away {
             arrived = Some(arrive().await);
         } else {
-            locator(&net.pki, &net.locations, &net.c1);
+            locator(&net.pki, &net.locations, &net.c1, &[]);
         }
         let _sent = within(publishing).await.unwrap();
         let (_target, held) = arrived.unwrap();
@@ -4072,7 +4431,7 @@ async fn a_peer_that_closes_every_link_is_not_linked_to_without_a_pause() {
         let pki = Pki::new();
         let locations = location_server(&pki);
         let c1 = relay(&pki, Some(&locations), "c1");
-        locator(&pki, &locations, &c1);
+        locator(&pki, &locations, &c1, &[]);
         let endpoint = Endpoint::server(pki.server(), loopback()).unwrap();
         let c2 = Named {
             relay: Relay::with_locations(Limits::default(), "c2"),

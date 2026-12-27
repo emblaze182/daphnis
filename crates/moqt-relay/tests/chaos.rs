@@ -897,6 +897,7 @@ impl Network {
                     config: self.pki.server_client(ServerRole::CoreRelay, named.name),
                     // Unused: peers are reached by their own names.
                     server_name: String::new(),
+                    across: Vec::new(),
                 });
             }
             return;
