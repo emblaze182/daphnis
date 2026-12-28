@@ -295,7 +295,7 @@ every region:
 
 So a call put into `pool/41` in one region is seen in each, and whoever answers
 first has it, wherever they are ([Sending to a
-device](../building/server.md#sending-to-a-device)).
+device](../../building/server.md#sending-to-a-device)).
 
 - Give it to every core relay where servers watch: the relay of the watcher
   asks, and one that is asked needs no option.

@@ -142,20 +142,20 @@ flowchart LR
 
 ## Built on MoQT, written from the draft
 
-The wire format and the session are this project's own code for `draft-ietf-moq-transport-23`, on the `quinn` QUIC library, in crates that keep the wire format apart from everything else ([How the code is built](handbook/inside/architecture.md)). Where the draft leaves room, the project adds a few extensions in the ranges the draft keeps free; [What daphnis adds to MoQT](handbook/building/extensions.md) lists every one.
+The wire format and the session are this project's own code for `draft-ietf-moq-transport-23`, on the `quinn` QUIC library, in crates that keep the wire format apart from everything else ([How the code is built](manual/inside/architecture.md)). Where the draft leaves room, the project adds a few extensions in the ranges the draft keeps free; [What daphnis adds to MoQT](manual/building/extensions.md) lists every one.
 
 ## The handbook
 
-The [handbook](handbook/README.md) has everything else:
+The [handbook](manual/README.md) has everything else:
 
-1. **[What it is and why](handbook/README.md#part-1-what-it-is-and-why):** the problem, every use case with the test and measurement behind it, the reasons for each design decision, the security concept, operations, capacity, how it is checked, and what is not done.
-2. **[Running it](handbook/README.md#part-2-running-it):** starting relays, location servers, directors and the issuer; every option and file; draining, renewal and problems.
-3. **[Building on it](handbook/README.md#part-3-building-on-it):** writing a device or a server for it; every extension to MoQT and every protocol beside it, byte by byte.
-4. **[Inside](handbook/README.md#part-4-inside):** the code's layout, building and testing, the load tools, every counter.
+1. **[What it is and why](manual/README.md#part-1-what-it-is-and-why):** the problem, every use case with the test and measurement behind it, the reasons for each design decision, the security concept, operations, capacity, how it is checked, and what is not done.
+2. **[Running it](manual/README.md#part-2-running-it):** starting relays, location servers, directors and the issuer; every option and file; draining, renewal and problems.
+3. **[Building on it](manual/README.md#part-3-building-on-it):** writing a device or a server for it; every extension to MoQT and every protocol beside it, byte by byte.
+4. **[Inside](manual/README.md#part-4-inside):** the code's layout, building and testing, the load tools, every counter.
 
 ## In figures
 
-Measured with the project's own tools; the commands, the machines and every figure are in [Capacity and cost](handbook/overview/capacity.md).
+Measured with the project's own tools; the commands, the machines and every figure are in [Capacity and cost](manual/overview/capacity.md).
 
 - **Voice:** one relay core forwards voice for about 6,000 devices talking at once, at 3.2 µs a datagram, on loopback. On AWS's Graviton4, on older code, a datagram cost 9.3 µs on one core, and a third more, 12.6 µs, with all sixteen busy.
 - **Idle devices:** a device costs the relay 23.5 KB, 31 KB with a waiting subscription, and one keep-alive of 8 to 26 µs of CPU.
@@ -167,11 +167,11 @@ Measured with the project's own tools; the commands, the machines and every figu
 
 ## How it is checked
 
-812 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](handbook/overview/quality.md).
+812 saved tests on every change, most over real QUIC on loopback, including a randomised chaos test of a whole network while a call runs and firmware is fetched; coverage-guided fuzzing of the certificates, MoQT messages, streams and datagrams a relay reads; dependency checks on every lint; and figures before and after for every change to a hot path. See [How it is checked](manual/overview/quality.md).
 
 ## Not built yet
 
-Among others: a relay of several cores cannot link up to a relay above; a server in a call is not moved when its relay drains; MoQT's priorities, delivery timeouts of streams and authorization tokens are not handled. A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side is not built. The whole list: [Where it stands](handbook/overview/status.md).
+Among others: a relay of several cores cannot link up to a relay above; a server in a call is not moved when its relay drains; MoQT's priorities, delivery timeouts of streams and authorization tokens are not handled. A call server that uses this network is a separate project, [telesto](https://github.com/emblaze182/telesto); its side is not built. The whole list: [Where it stands](manual/overview/status.md).
 
 ## Building and testing
 
@@ -185,7 +185,7 @@ Everything runs inside Docker through one script, so Rust need not be installed.
 ./run fuzz wire 600      fuzz the MoQT readers for ten minutes
 ```
 
-`./run` alone lists every command; [Building and testing](handbook/inside/building-and-testing.md) says more. The relay, the location server, the director and `issuer serve` take their options on the command line or from a TOML file given with `-f` ([A configuration file](handbook/running/relay/relay-options.md#a-configuration-file)).
+`./run` alone lists every command; [Building and testing](manual/inside/building-and-testing.md) says more. The relay, the location server, the director and `issuer serve` take their options on the command line or from a TOML file given with `-f` ([A configuration file](manual/running/relay/relay-options.md#a-configuration-file)).
 
 Three dependencies are used as patched copies: `quinn-proto` with an upstream change that is in no release yet and three of our own; `quinn` with our own changes, by which one task drives all connections of an endpoint and hands the kernel many packets at a time; and `rustls` with our own changes, which shrink what it keeps for each connection; see [vendor/README.md](vendor/README.md).
 
