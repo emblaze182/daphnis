@@ -39,6 +39,33 @@ the certificate the relay shows, swapped for all of them at a renewal. A core
 that looks devices up (`--lookup`) reaches those of another core as a peer,
 over QUIC, like another core relay; without lookups it does not reach them.
 
+### The relay's files
+
+All of them work on the one `Hub` in `lib.rs`. In `crates/moqt-relay/src/`:
+
+| File | Holds |
+|---|---|
+| `lib.rs` | What the relay does, its limits and counters, the `Hub`, starting and stopping |
+| `tracks.rs` | The tracks, their subscribers and those who wait: the data, and what keeps its parts in step |
+| `sessions.rs` | A connection from the handshake to its end: requests, streams, datagrams |
+| `identity.rs` | Who a session is by its certificate, and what it may ask for |
+| `rules.rs` | The rules on the name tree and the scopes of relays below |
+| `subscribe.rs` | Subscriptions, both ways: joining a track here, subscribing where its publisher is |
+| `publish.rs` | PUBLISH and PUBLISH_NAMESPACE, and the sessions that watch for them |
+| `streams.rs` | The hot path: datagrams and subgroup streams to the subscribers |
+| `fetch.rs` | FETCH and the cache |
+| `follow.rs` | A device's tracks when it leaves, goes silent or turns up elsewhere |
+| `moves.rs` | Moving live tracks to another session, make before break |
+| `uplinks.rs` | The links to the relay above: holding, judging, hopping |
+| `links.rs` | The rules those links are judged by |
+| `peers.rs` | The other core relays: finding a device there, asking them for what is watched here |
+| `below.rs` | The location feed: devices here and at the relays below |
+| `directors.rs` | Reports to the directors, and links taken from their answers |
+| `drain.rs` | Sending sessions elsewhere before maintenance |
+| `discovery.rs`, `probe.rs` | Answers to devices looking for a local relay, and to NAT probes |
+| `cores.rs`, `turns.rs`, `renewal.rs` | The cores' shared register, tasks that take turns, the certificate's renewal |
+| `tests.rs` | The tests that look inside |
+
 ## What happens to a datagram
 
 1. quinn's driver reads a batch from the socket, gives each packet to its

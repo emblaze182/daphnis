@@ -17,8 +17,10 @@
 //! source is silent for [`SOURCE_SILENT`] gives it back too, until there
 //! is something to write.
 
+use crate::identity::Guard;
 use crate::rules::Pattern;
-use crate::{add, going_away, not_understood, Guard, Hub, Relay, TrackName};
+use crate::tracks::TrackName;
+use crate::{add, going_away, not_understood, Hub, Relay};
 use bytes::Bytes;
 use moqt::session::is_reserved;
 use moqt::{
