@@ -2088,6 +2088,157 @@ async fn a_watch_goes_back_to_where_a_device_is_after_a_late_offer() {
     .await;
 }
 
+/// A watch that begins while a device's track still goes over from the core
+/// relay it left to the one it came to has it from there as well: for a
+/// moment neither says it is its own.
+#[tokio::test]
+async fn a_watch_that_begins_while_a_track_goes_over_is_offered_it() {
+    run(async {
+        let net = network().await;
+        let (first, second) = (
+            server(&net.pki, &net.c1).await,
+            server(&net.pki, &net.c2).await,
+        );
+        let asked = first.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _first_watch = within(asked).await.unwrap();
+        let at_c1 = hears(&first);
+        let count = moqt_location::next_connect_count(0);
+        let old = device(&net.pki, &net.c3, "xx/acme/d1", count).await;
+        let _there = offer_out(&old, "xx/acme/d1").await;
+        heard_by_all(&old, "from c3", std::slice::from_ref(&at_c1)).await;
+        // It comes to c1 and says nothing yet, so c1 waits before it lets
+        // c3 go. Its old session is still there.
+        let new = device(&net.pki, &net.c1, "xx/acme/d1", count + 1).await;
+        let _here = offer_out(&new, "xx/acme/d1").await;
+        let asked = second.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _second_watch = within(asked).await.unwrap();
+        let at_c2 = hears(&second);
+        heard_by_all(&old, "still from c3", std::slice::from_ref(&at_c2)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        old.close(0, "moved");
+        heard_by_all(&new, "from c1", &[at_c1, at_c2]).await;
+    })
+    .await;
+}
+
+/// A device that comes to a second core relay and at once to a third, silent
+/// all the while, is heard at the second: that one refuses the third's offer
+/// while its own track still goes over, and is offered it again.
+#[tokio::test]
+async fn a_watch_hears_a_device_that_moves_twice_at_once() {
+    run(async {
+        let net = network().await;
+        let (mut servers, mut watches) = (Vec::new(), Vec::new());
+        for at in [&net.c1, &net.c2] {
+            let server = server(&net.pki, at).await;
+            let asked = server.subscribe_tracks(ns("xx/acme"), Parameters::default());
+            let watch = within(asked).await.unwrap();
+            watches.push(hears(&server));
+            servers.push((server, watch));
+        }
+        let count = moqt_location::next_connect_count(0);
+        let first = device(&net.pki, &net.c3, "xx/acme/d1", count).await;
+        let _first = offer_out(&first, "xx/acme/d1").await;
+        heard_by_all(&first, "from c3", &watches).await;
+        let (second, third) = (
+            device(&net.pki, &net.c2, "xx/acme/d1", count + 1).await,
+            device(&net.pki, &net.c1, "xx/acme/d1", count + 2).await,
+        );
+        let _second = offer_out(&second, "xx/acme/d1").await;
+        let _third = offer_out(&third, "xx/acme/d1").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        first.close(0, "moved");
+        second.close(0, "moved");
+        heard_by_all(&third, "from c1", &watches).await;
+    })
+    .await;
+}
+
+/// A track that two core relays have while its device moves from one to the
+/// other is offered once to a server that watches at a third: a second offer
+/// before the first is answered would name the same alias again, and end the
+/// server's session (3.1.3).
+#[tokio::test]
+async fn a_track_from_two_core_relays_is_offered_once_before_the_answer() {
+    run(async {
+        let net = network().await;
+        let count = moqt_location::next_connect_count(0);
+        let mut there = Vec::new();
+        for (at, count) in [(&net.c3, count), (&net.c1, count + 1)] {
+            let server = server(&net.pki, at).await;
+            let asked = server.subscribe_tracks(ns("xx/acme"), Parameters::default());
+            let watch = within(asked).await.unwrap();
+            let heard = hears(&server);
+            let device = device(&net.pki, at, "xx/acme/d1", count).await;
+            let publication = offer_out(&device, "xx/acme/d1").await;
+            heard_by_all(&device, "here", &[heard]).await;
+            there.push((server, watch, device, publication));
+        }
+        let watcher = server(&net.pki, &net.c2).await;
+        let asked = watcher.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _watch = within(asked).await.unwrap();
+        let offers = Rc::new(Cell::new(0));
+        let (counted, taking) = (offers.clone(), watcher.clone());
+        spawn_local(async move {
+            while let Ok(incoming) = taking.accept_request().await {
+                let counted = counted.clone();
+                spawn_local(async move {
+                    let request = incoming.request().await.unwrap().expect("a request");
+                    counted.set(counted.get() + 1);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Ok(mut subscription) = request.accept_publish().await {
+                        let _ = subscription.done().await;
+                    }
+                });
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let closed = watcher.connection().close_reason();
+        assert!(closed.is_none(), "the server's session: {closed:?}");
+        assert_eq!(offers.get(), 1, "offers");
+    })
+    .await;
+}
+
+/// A server that ends its watch and begins another while it has yet to
+/// answer an offer, and refuses that one then, is offered the track under
+/// the new watch.
+#[tokio::test]
+async fn a_server_that_refuses_an_offer_and_watches_again_is_offered_it_again() {
+    run(async {
+        let pki = Pki::new();
+        let c1 = relay(&pki, None, "c1");
+        // Another server takes the track, so the device offers it once.
+        let other = server(&pki, &c1).await;
+        let asked = other.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _other_watch = within(asked).await.unwrap();
+        let _heard = hears(&other);
+        let watcher = server(&pki, &c1).await;
+        let asked = watcher.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let first = within(asked).await.unwrap();
+        let count = moqt_location::next_connect_count(0);
+        let device = device(&pki, &c1, "xx/acme/d1", count).await;
+        let _publication = offer_out(&device, "xx/acme/d1").await;
+        let incoming = within(watcher.accept_request()).await.unwrap();
+        let unanswered = within(incoming.request()).await.unwrap().unwrap();
+        drop(first);
+        let asked = watcher.subscribe_tracks(ns("xx/acme"), Parameters::default());
+        let _second = within(asked).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let refused = moqt::RequestError {
+            code: moqt::request_error::UNINTERESTED,
+            retry_interval: 0,
+            reason: "of the watch before".to_string(),
+            details: Vec::new(),
+        };
+        unanswered.reject(refused).await.unwrap();
+        let (namespace, _subscription) = taken(&watcher).await;
+        assert_eq!(namespace, ns("xx/acme/d1"));
+        assert!(watcher.connection().close_reason().is_none());
+    })
+    .await;
+}
+
 /// A publisher that lets go of a track without a word has not ended it: not
 /// when it takes an offer back that nobody had answered, nor when it drops
 /// one that was taken. Who waits for the track has it once it is offered

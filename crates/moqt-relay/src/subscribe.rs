@@ -643,7 +643,7 @@ impl Hub {
         if waiting {
             !track.subscribers.iter().any(|subscriber| subscriber.waits)
         } else {
-            track.subscribers.is_empty() && track.offers == 0
+            track.subscribers.is_empty() && track.offers.is_empty()
         }
     }
 

@@ -11,8 +11,8 @@ use crate::subscribe::{
     asked_wait, datagram_wait, ends, no_end, went_away, Ending, TIMEOUT_PROPERTIES,
 };
 use crate::tracks::{
-    offering, Downstream, NamespaceChange, Publisher, Skips, Status, Target, Track, TrackName,
-    TrackWatcher, Watcher, WATCH_BACKLOG, WATCH_WRITE_TIMEOUT,
+    offering, Downstream, NamespaceChange, Offer, Publisher, Skips, Status, Target, Track,
+    TrackName, TrackWatcher, Watcher, WATCH_BACKLOG, WATCH_WRITE_TIMEOUT,
 };
 use crate::{add, not_understood, request_ok, Hub, UPSTREAM_TIMEOUT};
 use moqt::message::{PUBLISHER_PROPERTY, TAKEN_DETAIL};
@@ -81,19 +81,38 @@ impl Hub {
     }
 
     /// Sends our PUBLISH for a track to each target, each in its own task.
+    /// For one that has yet to answer another it waits for that answer: two
+    /// relays may bring us the track at once, and a second offer of it
+    /// names an alias in use, which ends a server's session (3.1.3). One
+    /// whose answer is waited for goes out all the same: it is to a relay,
+    /// which refuses a second.
     pub(crate) fn offer(
         self: &Rc<Self>,
         track_id: u64,
         properties: &[KeyValue],
         targets: Vec<Target>,
     ) {
-        let name = {
+        let (name, targets) = {
             let mut state = self.state.borrow_mut();
             let Some(mut track) = state.tracks.get_mut(&track_id) else {
                 return;
             };
-            track.offers += targets.len() as u32;
-            track.name.clone()
+            let offers = &mut track.offers;
+            let now = targets.into_iter().filter_map(|target| {
+                let session_id = target.session_id;
+                let before = offers
+                    .iter_mut()
+                    .find(|offer| offer.session_id == session_id);
+                if let Some(before) = before.filter(|_| target.answered.is_none()) {
+                    before.next = Some(Box::new(target));
+                    return None;
+                }
+                let next = None;
+                offers.push(Offer { session_id, next });
+                Some(target)
+            });
+            let now: Vec<Target> = now.collect();
+            (track.name.clone(), now)
         };
         for target in targets {
             let offering = offer(
@@ -107,19 +126,23 @@ impl Hub {
         }
     }
 
-    /// One of our PUBLISH requests was answered. Accepted, its session
+    /// Our PUBLISH request to `session_id` was answered. Accepted, its session
     /// becomes a subscriber, unless the track is gone or the session is
-    /// subscribed already. With nobody left to take the track, it goes.
+    /// subscribed already. With nobody left to take the track, it goes. Also
+    /// returns the offer to send the session now, if one waited and the
+    /// session does not have the track.
     fn offer_answered(
         &self,
         track_id: u64,
+        session_id: u64,
         accepted: Option<Downstream>,
-    ) -> Option<watch::Receiver<Status>> {
+    ) -> (Option<watch::Receiver<Status>>, Option<Box<Target>>) {
         let mut state = self.state.borrow_mut();
         let mut joined = None;
-        let unwanted = {
-            let mut track = state.tracks.get_mut(&track_id)?;
-            track.offers -= 1;
+        let (unwanted, next) = {
+            let Some(mut track) = state.tracks.get_mut(&track_id) else {
+                return (None, None);
+            };
             if let Some(downstream) = accepted {
                 let twice = track
                     .subscribers
@@ -131,14 +154,25 @@ impl Hub {
                     joined = Some(track.status.subscribe());
                 }
             }
-            self.is_unwanted(&track)
+            let mut subscribers = track.subscribers.iter();
+            let has = subscribers.any(|subscriber| subscriber.session_id == session_id);
+            let mut offers = track.offers.iter();
+            let answered = offers.position(|offer| offer.session_id == session_id);
+            let answered = answered.expect("there since it was sent");
+            let next = track.offers[answered].next.take().filter(|_| !has);
+            // The next one takes its place.
+            if next.is_none() {
+                track.offers.swap_remove(answered);
+            }
+            (self.is_unwanted(&track), next)
         };
         if unwanted && !kept_for_device(&state, track_id) {
             if let Some(track) = state.remove_track(track_id) {
                 track.cancel.notify_one();
             }
+            return (joined, None);
         }
-        joined
+        (joined, next)
     }
 
     /// The refusal of a track that somebody else publishes; a relay is told
@@ -590,7 +624,11 @@ async fn offer(
         streams: streams.clone(),
         evicted: evicted.clone(),
     });
-    let joined = hub.offer_answered(track_id, accepted);
+    let (joined, next) = hub.offer_answered(track_id, target.session_id, accepted);
+    if let Some(next) = next {
+        let (hub, name, properties) = (hub.clone(), name.clone(), properties.clone());
+        spawn_local(offer(hub, track_id, name, properties, *next));
+    }
     if let Some(answered) = target.answered {
         let has = joined.is_some()
             || publication.is_some() && hub.subscribes(track_id, target.session_id);
@@ -726,7 +764,7 @@ pub(crate) async fn watch_tracks(
             .find(|watcher| watcher.id == watcher_id)
             .expect("registered above");
         let elsewhere = |track: &Track| {
-            track.uplink.is_some_and(|(publisher, _)| {
+            track.publisher().is_some_and(|publisher| {
                 publisher != session_id && !(routes && hub.routes_itself(publisher))
             })
         };

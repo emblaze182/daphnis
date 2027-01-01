@@ -74,13 +74,13 @@ const _: () = assert!(std::mem::size_of::<Downstream>() == 40);
 #[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<Downstream>() <= 40);
 
-// One for each track a relay holds: on 64 bits 24 bytes more since a
-// track knows until when it is looked for and by whom, 400 before.
+// One for each track a relay holds: on 64 bits 16 bytes more since a
+// track knows whose answers to an offer are awaited, 424 before.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Track>() == 424);
+const _: () = assert!(std::mem::size_of::<Track>() == 440);
 
 #[cfg(not(target_pointer_width = "64"))]
-const _: () = assert!(std::mem::size_of::<Track>() <= 424);
+const _: () = assert!(std::mem::size_of::<Track>() <= 440);
 
 pub(crate) struct Track {
     pub(crate) name: TrackName,
@@ -96,7 +96,7 @@ pub(crate) struct Track {
     pub(crate) largest: Option<Location>,
     pub(crate) subscribers: Vec<Downstream>,
     /// Our PUBLISH requests for this track that are not answered yet.
-    pub(crate) offers: u32,
+    pub(crate) offers: Vec<Offer>,
     /// The longest a datagram of it may wait to be sent, in milliseconds,
     /// as its publisher says.
     pub(crate) datagram_wait: u32,
@@ -193,6 +193,13 @@ pub(crate) struct Retired {
 }
 
 impl Track {
+    /// The session that publishes the track here. While it goes over from
+    /// one to another that is the new one, which is sure to bring it: what
+    /// is asked of the track then holds when it has switched.
+    pub(crate) fn publisher(&self) -> Option<u64> {
+        self.incoming.or(self.uplink).map(|(session, _)| session)
+    }
+
     /// What to do with an object on `uplink` at `at`: false to drop it as
     /// one the track's other uplink brings. The first object on the incoming
     /// uplink switches the track over to it first, in `Tracks::take`: from
@@ -369,6 +376,17 @@ pub(crate) fn crossing(cover: &Cover, across: &[Namespace]) -> Cover {
     });
     cover_of(each.collect())
 }
+
+/// A PUBLISH request of ours that is not answered yet.
+pub(crate) struct Offer {
+    pub(crate) session_id: u64,
+    /// Another offer of the track to the same session, which goes out if it
+    /// does not take this one.
+    pub(crate) next: Option<Box<Target>>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Offer>() == 16);
 
 /// A session to send our PUBLISH for a track to.
 pub(crate) struct Target {
@@ -891,7 +909,7 @@ impl State {
                 uplink: None,
                 largest: None,
                 subscribers: Vec::new(),
-                offers: 0,
+                offers: Vec::new(),
                 datagram_wait: u32::MAX,
                 source: None,
                 wait: None,

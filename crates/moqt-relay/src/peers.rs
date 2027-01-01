@@ -109,8 +109,8 @@ impl Hub {
         state.tracks.get(&track_id).is_some_and(|track| {
             let has = |subscriber: &Downstream| subscriber.session_id == session_id;
             let own = track
-                .uplink
-                .is_some_and(|(from, _)| !self.routes_itself(from));
+                .publisher()
+                .is_some_and(|from| !self.routes_itself(from));
             own && !track.subscribers.iter().any(has)
                 && state.track_watchers.iter().any(|watcher| {
                     watcher.routes && watcher.session_id == session_id && watcher.wants(&track.name)

@@ -1661,16 +1661,26 @@ async fn offer(session: Session, namespace: Namespace, name: Vec<u8>) {
 /// The devices' tracks a watcher has been offered, by namespace and name.
 type Offered = Rc<RefCell<HashSet<(Namespace, Vec<u8>)>>>;
 
+/// How many sessions of watchers ended as a track was offered again before
+/// they had answered its first offer.
+type Twice = Rc<Cell<u32>>;
+
 /// A server at one core relay that watches every device by prefix,
 /// connecting again after every break.
-async fn watch(config: quinn::ClientConfig, address: SocketAddr, host: String, offered: Offered) {
+async fn watch(
+    config: quinn::ClientConfig,
+    address: SocketAddr,
+    host: String,
+    offered: Offered,
+    twice: Twice,
+) {
     let endpoint = Endpoint::client(loopback()).unwrap();
     loop {
         if let Some(session) = connected(&endpoint, &config, address, &host).await {
             let watching = session.subscribe_tracks(ns("xx/acme"), Parameters::default());
             if let Ok(_watch) = watching.await {
                 while let Ok(incoming) = session.accept_request().await {
-                    spawn_local(take_track(incoming, offered.clone()));
+                    spawn_local(take_track(incoming, offered.clone(), twice.clone()));
                 }
             }
         }
@@ -1679,7 +1689,7 @@ async fn watch(config: quinn::ClientConfig, address: SocketAddr, host: String, o
 }
 
 /// Takes a track a device offers, and leaves those servers send to devices.
-async fn take_track(incoming: moqt_quic::Incoming, offered: Offered) {
+async fn take_track(incoming: moqt_quic::Incoming, offered: Offered, twice: Twice) {
     let Ok(Some(request)) = incoming.request().await else {
         return;
     };
@@ -1693,9 +1703,16 @@ async fn take_track(incoming: moqt_quic::Incoming, offered: Offered) {
             return;
         }
     };
-    if let Ok(mut subscription) = request.accept_publish().await {
-        offered.borrow_mut().insert(track);
-        let _ = subscription.done().await;
+    match request.accept_publish().await {
+        Ok(mut subscription) => {
+            offered.borrow_mut().insert(track);
+            let _ = subscription.done().await;
+        }
+        // Ended by us, with the reason of `alias_add`.
+        Err(moqt_quic::Error::Closed(why)) if why == "track alias already in use" => {
+            twice.set(twice.get() + 1);
+        }
+        Err(_) => {}
     }
 }
 
@@ -1892,13 +1909,15 @@ async fn chaos(steps: u64) {
         }
     }
     // And a watch at each, on one of its cores.
+    let twice = Twice::default();
     let watches: Vec<(Offered, JoinHandle<()>)> = net.relays[..CORES]
         .iter()
         .map(|named| {
             let offered = Offered::default();
             let core = seed as usize % net.cores_each;
             let config = net.server_config("ws1", core);
-            let watching = watch(config, named.address, named.host(), offered.clone());
+            let (address, host) = (named.address, named.host());
+            let watching = watch(config, address, host, offered.clone(), twice.clone());
             (offered, spawn_local(watching))
         })
         .collect();
@@ -2041,6 +2060,11 @@ async fn chaos(steps: u64) {
     for (_, watching) in watches {
         watching.abort();
     }
+    let twice = twice.get();
+    assert_eq!(
+        twice, 0,
+        "sessions of watchers ended by a second offer (CHAOS_SEED={seed})"
+    );
 
     // Every device fetches the whole image, trying again while a firmware
     // server reconnects, and following GOAWAY as everywhere else: a relay
